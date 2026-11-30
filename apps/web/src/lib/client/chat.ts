@@ -1,6 +1,9 @@
 // The session's text messages on a device: what it has, and what its person hasn't seen.
 import type { ChatMessage } from "@tapry/shared";
 
+/** How long after a failed fetch of new messages the device asks again. */
+export const CHAT_RETRY_MS = 3000;
+
 /** `more` added to `have`: each message once, in order. */
 export function mergeMessages(have: ChatMessage[], more: ChatMessage[]): ChatMessage[] {
   if (more.length === 0) return have;

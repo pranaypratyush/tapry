@@ -6,37 +6,59 @@
 import { CHAT_MAX_CHARS, type ChatMessage, type SessionTicket } from "@tapry/shared";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { apiFetch, ApiRequestError } from "@/lib/client/api";
-import { mergeMessages, unreadCount } from "@/lib/client/chat";
+import { CHAT_RETRY_MS, mergeMessages, unreadCount } from "@/lib/client/chat";
 import { useT } from "@/lib/i18n/client";
 import { cn } from "@/components/ui";
 import { Icon, ICON } from "./icons";
 
 /**
  * This device's copy of the session's messages. `chatSeq` is the newest message's number from
- * the live session state: when it is ahead of what we have, the missing ones are fetched, so a
- * device that was offline catches up by itself.
+ * the live session state: when it is ahead of what the server has handed us (`synced`), the
+ * missing ones are fetched, so a device that was offline catches up by itself. A message this
+ * person sends is shown at once but doesn't move `synced`: the others' messages numbered before
+ * it may not have been fetched yet, and counting it as "have everything up to here" lost them.
  */
 export function useChat(ticket: SessionTicket, chatSeq: number, open: boolean) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [readSeq, setReadSeq] = useState(0);
+  const [synced, setSynced] = useState(0);
+  const [retry, setRetry] = useState(0);
   const have = messages.at(-1)?.seq ?? 0;
   const fetching = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (chatSeq <= have || fetching.current) return;
+    if (chatSeq < synced) {
+      // The server's numbers started again (it restarted): what we hold is from before.
+      setMessages([]);
+      setReadSeq(0);
+      setSynced(0);
+      return;
+    }
+    if (chatSeq === synced || fetching.current) return;
     fetching.current = true;
-    let gone = false;
-    apiFetch<{ messages: ChatMessage[] }>(`/sessions/${ticket.sessionId}/chat?after=${have}`, { token: ticket.token })
-      .then((r) => !gone && setMessages((m) => mergeMessages(m, r.messages)))
-      .catch(() => {})
+    // Never dropped when something changes meanwhile: merging is safe to do late or twice.
+    apiFetch<{ messages: ChatMessage[] }>(`/sessions/${ticket.sessionId}/chat?after=${synced}`, { token: ticket.token })
+      .then((r) => {
+        if (!alive.current) return;
+        setMessages((m) => mergeMessages(m, r.messages));
+        setSynced((s) => Math.max(s, r.messages.at(-1)?.seq ?? chatSeq));
+        // A newer number may have arrived while this ran: look again once this one is done.
+        setTimeout(() => alive.current && setRetry((n) => n + 1), 0);
+      })
+      .catch(() => {
+        if (alive.current) setTimeout(() => alive.current && setRetry((n) => n + 1), CHAT_RETRY_MS);
+      })
       .finally(() => {
         fetching.current = false;
       });
-    return () => {
-      gone = true;
-      fetching.current = false;
-    };
-  }, [chatSeq, have, ticket.sessionId, ticket.token]);
+  }, [chatSeq, synced, retry, ticket.sessionId, ticket.token]);
 
   // Seen: whatever is there while the panel is open.
   useEffect(() => {
