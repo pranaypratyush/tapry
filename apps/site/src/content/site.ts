@@ -60,13 +60,16 @@ export const LEGAL = {
 export const GET_STARTED = HAS_CLOUD ? SIGNUP_URL : "/pricing/";
 
 /** A page's metadata: title, description, canonical address (with its trailing slash) and the same for link previews. */
+/** The picture shown when a page is shared (X, Slack, LinkedIn): public/og.png, 1200 x 630. */
+export const OG_IMAGE = { url: "/og.png", width: 1200, height: 630, alt: "Tapry: the remote recording studio you own. A studio with three people being recorded." };
+
 export function pageMeta({ title, description, path, index = true }: { title: string; description: string; path: string; index?: boolean }): Metadata {
   return {
     title,
     description,
     alternates: { canonical: path },
-    openGraph: { type: "website", siteName: "Tapry", title, description, url: path },
-    twitter: { card: "summary", title, description },
+    openGraph: { type: "website", siteName: "Tapry", title, description, url: path, images: [OG_IMAGE] },
+    twitter: { card: "summary_large_image", title, description, images: [OG_IMAGE] },
     ...(index ? {} : { robots: { index: false } }),
   };
 }

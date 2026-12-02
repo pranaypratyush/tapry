@@ -5,6 +5,7 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./site.css";
 import { SIGNED_IN_SCRIPT } from "@/components/account-links";
+import { OG_IMAGE } from "@/content/site";
 
 const title = "Tapry: record any guest in studio quality";
 const description =
@@ -15,8 +16,8 @@ export const metadata: Metadata = {
   metadataBase: process.env.NEXT_PUBLIC_SITE_URL ? new URL(process.env.NEXT_PUBLIC_SITE_URL) : undefined,
   title,
   description,
-  openGraph: { type: "website", siteName: "Tapry", title, description },
-  twitter: { card: "summary", title, description },
+  openGraph: { type: "website", siteName: "Tapry", title, description, images: [OG_IMAGE] },
+  twitter: { card: "summary_large_image", title, description, images: [OG_IMAGE] },
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, themeColor: "#ffffff" };
