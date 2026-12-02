@@ -4,10 +4,13 @@ Studio-quality remote recording you can host yourself. Guests join from a link i
 browser; everyone is recorded **on their own device** at full quality, uploaded while you talk,
 and turned into separate tracks you can edit. Open source, with recordings in your own storage.
 
-> **Status: 0.3, early.** The full recording flow works and is tested end to end, including an
-> hour-long two-person recording in Chromium and with Safari as the guest: nothing lost, no
-> drift (see [what's tested](docs/browser-support.md)). It has had little use by real people
-> on real networks yet, so expect rough edges and please [report them](../../issues).
+> **Status: 0.3, early.** The full recording flow works and is tested end to end in Chrome,
+> Firefox and Safari's engine, with test cameras and microphones. That includes an hour-long
+> two-person recording in Chromium (nothing lost, no drift) and an hour with real Safari as
+> the guest (every second of Safari's sound in its file); see
+> [what's tested](docs/browser-support.md). No real phone, Edge or real Safari camera has been
+> tested, and it has had little use by real people on real networks yet, so expect rough
+> edges and please [report them](../../issues).
 > Everything that's built, and what hasn't been tried for real: [docs/features.md](docs/features.md).
 
 ## What it does
@@ -20,7 +23,7 @@ and turned into separate tracks you can edit. Open source, with recordings in yo
 - **Problems shown while you record.** The host sees, per guest, a distorting, silent or too
   quiet mic, echo from speakers, an upload falling behind, low disk space or a tab sent to the
   background, and each guest gets advice for their own. Plus each person's share of the talking.
-- **Guests need nothing.** A link, a browser (Chrome, Edge, Firefox, Safari), no account, no
+- **Guests need nothing.** A link, a desktop browser (Chrome, Firefox or Safari), no account, no
   install. A green room checks their camera, microphone and storage first; a tech-check link
   lets them test their setup days before, and the host sees how it went.
 - **Consent kept properly:** each studio sets what guests agree to; every guest's agreement is
@@ -43,8 +46,8 @@ and turned into separate tracks you can edit. Open source, with recordings in yo
 - **AI notes that stay home:** a summary, chapters and quotes written by a model on your own
   server (Ollama). An outside model is used only if the account's owner turns it on.
 - **For teams:** members and viewers, comments, an activity log, API keys and signed webhooks.
-- **Yours:** recordings live in your S3-compatible storage (SeaweedFS included; R2, AWS,
-  Backblaze work). Storage usage per studio; deleting removes the files.
+- **Yours:** recordings live in your S3-compatible storage (SeaweedFS included and tested; other
+  S3-compatible storage such as R2, AWS S3 or Backblaze B2 hasn't been tried yet). Storage usage per studio; deleting removes the files.
 
 ## Compared to
 

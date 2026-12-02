@@ -15,7 +15,7 @@ const SAME: Array<[string, string]> = [
   ["Everyone is recorded on their own device", "The recording is made in each person’s browser at full quality, not taken from the call. A weak connection blurs the live picture, never the file."],
   ["Uploads while you talk", "The recording leaves each device in small pieces during the session, and what’s left is sent when someone comes back after a drop or a crash."],
   ["A separate file per person", "Sound and video for each participant, lined up to the same start, plus one video of everyone."],
-  ["Guests join from a link", "No account and nothing to install, in Chrome, Edge, Firefox or Safari."],
+  ["Guests join from a link", "No account and nothing to install, in desktop Chrome, Firefox or Safari."],
 ];
 
 const OURS: Array<[string, string]> = [
@@ -31,7 +31,7 @@ const OURS: Array<[string, string]> = [
 const THEIRS: Array<[string, string]> = [
   ["Live streaming, webinars and audience features", "Not built, and not planned. Riverside and StreamYard do this."],
   ["An editor", "Tapry cuts clips and exports timelines for your editor; it has no text-based or timeline editor. Riverside and Descript do."],
-  ["Mobile and desktop apps", "Tapry runs in the browser only, phones included. Riverside and Zencastr have apps."],
+  ["Mobile and desktop apps", "Tapry runs in the browser only, and hasn’t been tested on real phones yet. Riverside and Zencastr have apps."],
   ["Removing filler words; live captions", "Tapry removes long pauses in exported timelines, not “um” and “uh”, and shows no captions during the session."],
   ["Intro and outro, name-and-title lower thirds, background images", "The combined video carries names and your logo; backgrounds can be blurred, not replaced."],
   ["Delivery to Google Drive or Dropbox", "Tapry offers downloads, a zip, your own bucket and webhooks."],

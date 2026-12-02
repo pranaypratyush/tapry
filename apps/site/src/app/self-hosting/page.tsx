@@ -119,7 +119,7 @@ export default function SelfHostingPage() {
         <div style={{ margin: "0 auto", display: "grid", maxWidth: 1180, gap: "40px 64px", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,400px),1fr))" }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 14, borderTop: "1px solid #0b0b0f", paddingTop: 20 }}>
             <h3 style={h3}>Use your own bucket</h3>
-            <p style={p}>Skip SeaweedFS and point Tapry at S3-compatible storage such as AWS S3, Cloudflare R2 or Backblaze B2. It must accept signed uploads. Set the endpoint, bucket, region and keys in docker-compose.yml, and restart.</p>
+            <p style={p}>Skip SeaweedFS and point Tapry at S3-compatible storage such as AWS S3, Cloudflare R2 or Backblaze B2. It must accept signed uploads. Tapry is tested with SeaweedFS; the others haven’t been tried yet. Set the endpoint, bucket, region and keys in docker-compose.yml, and restart.</p>
             <OutlineBtn href="/docs/storage/" style={{ alignSelf: "flex-start" }}>
               Storage docs
             </OutlineBtn>
