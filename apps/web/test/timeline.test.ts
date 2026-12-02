@@ -13,6 +13,7 @@ const recording = (over: Partial<RecordingSummary> = {}): RecordingSummary => ({
   notes: "off",
   notesError: null,
   skippedTracks: [],
+  revision: 1,
   transcript: "off",
   startedAt: T - 30 * 60_000,
   stoppedAt: T,

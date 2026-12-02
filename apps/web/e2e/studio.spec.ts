@@ -324,11 +324,11 @@ test("host and guest: green room, join, Record/Stop, end session", async ({ page
         for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
         return { name: res.headers.get("content-disposition") ?? "", base64: btoa(binary) };
       }, href);
-      expect(got.name).toMatch(/filename="E2E Studio \w+ - \d{4}-\d\d-\d\d \d\d\.\d\d UTC\.zip"/);
+      expect(got.name).toMatch(/filename="E2E Studio \w+ - \d{4}-\d\d-\d\d \d\d\.\d\d UTC - r\d+\.zip"/);
       writeFileSync(file, Buffer.from(got.base64, "base64"));
     } else {
       const [download] = await Promise.all([studioPage.waitForEvent("download"), recording.getByTestId("download-zip").click()]);
-      expect(download.suggestedFilename()).toMatch(/^E2E Studio \w+ - \d{4}-\d\d-\d\d \d\d\.\d\d UTC\.zip$/);
+      expect(download.suggestedFilename()).toMatch(/^E2E Studio \w+ - \d{4}-\d\d-\d\d \d\d\.\d\d UTC - r\d+\.zip$/);
       await download.saveAs(file);
     }
     // Python's zipfile checks every CRC and lists what's inside.
@@ -339,8 +339,9 @@ test("host and guest: green room, join, Record/Stop, end session", async ({ page
       file,
     ]).toString();
     // Every file, then the consent record (who agreed, when, to what).
-    // The media, then the timeline projects for editors, and last the consent record.
-    expect(JSON.parse(listed)).toEqual([...names, "Timeline.otio", "Timeline.fcpxml", "Timeline.rpp", "Consent record - Recording 1.txt"]);
+    // First the note of which revision this is and who is in it, then the media, the timeline
+    // projects for editors, and last the consent record.
+    expect(JSON.parse(listed)).toEqual(["About these files.txt", ...names, "Timeline.otio", "Timeline.fcpxml", "Timeline.rpp", "Consent record - Recording 1.txt"]);
     await studioPage.close();
   });
 

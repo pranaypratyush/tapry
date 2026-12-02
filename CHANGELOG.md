@@ -5,6 +5,12 @@ version is 0.x, a minor release can change behaviour or configuration (the notes
 
 ## Unreleased
 
+- **The zip says which set of files it is, and who is missing.** Files are made again when a
+  late upload arrives, and two downloads of one recording used to look the same. Each set now
+  has a revision number: the zip is named `… - r2.zip`, or `… - r1 - missing Ines.zip` when
+  someone's recording wasn't in yet, and it opens with "About these files.txt" listing who is
+  in the files and whose recording isn't. The recording page shows the revision from 2 on.
+  Suggested by an editor who downloads before guests reconnect.
 - **Fixed: a chat message could go missing on one screen.** If you sent a message while someone
   else's, written just before, was still on its way to your screen, theirs never appeared until
   you reloaded. A failed fetch of new messages is now tried again, too.

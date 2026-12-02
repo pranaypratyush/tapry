@@ -616,4 +616,10 @@ CREATE TABLE filter_changes (
 );
 CREATE INDEX filter_changes_recording ON filter_changes (recording_id, participant_id, at_ms);
 `,
+  // Each set of finished files has a number: 1 for the first render, one more every time the
+  // files are made again (a late upload, Process again). Downloads carry it, so two zips of one
+  // recording can be told apart.
+  `ALTER TABLE recordings ADD COLUMN revision integer NOT NULL DEFAULT 0;
+UPDATE recordings SET revision = 1 WHERE processed_at IS NOT NULL;
+`,
 ];

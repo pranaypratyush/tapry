@@ -321,7 +321,14 @@ function Downloads({ studioId, recording: e }: { studioId: string; recording: Re
     <div className="flex flex-col gap-2">
       <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">
         <span className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 pb-2">
-          <span className="font-medium">Files</span>
+          <span className="font-medium">
+            Files
+            {e.revision > 1 && (
+              <span className="ml-2 font-normal text-muted" data-testid="revision" title="These files were made again, for example after a late upload. Downloads carry this number.">
+                Revision {e.revision}
+              </span>
+            )}
+          </span>
           {e.outputs.length > 1 && (
             <a
               href={`/api/studios/${studioId}/recordings/${e.id}/zip`}

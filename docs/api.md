@@ -33,7 +33,7 @@ Errors are JSON: `{ "error": "<code>", "message": "<words>" }`.
 | `GET /api/recordings/:recordingId` | One recording |
 | `GET /api/recordings/:recordingId/transcript` | The transcript as turns: speaker, start, text |
 | `GET /api/studios/:studioId/recordings/:recordingId/outputs/:outputId` | Redirects (302) to a signed link to the file, valid for a short time. Follow it: `curl -L` |
-| `GET /api/studios/:studioId/recordings/:recordingId/zip` | Every file of the recording as one zip, with the timeline projects and the consent record |
+| `GET /api/studios/:studioId/recordings/:recordingId/zip` | Every file of the recording as one zip, with a note of which revision it is and whose recording is missing, the timeline projects and the consent record |
 | `GET /api/studios/:studioId/recordings/:recordingId/consent` | The consent record as text |
 | `GET /api/studios/:studioId/recordings/:recordingId/timeline/:format` | A timeline project: `otio`, `fcpxml` or `rpp`. Add `?pauses=out` for the version without long pauses |
 | `GET /api/studios/:studioId/recordings/:recordingId/clips` | Its clips |

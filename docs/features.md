@@ -138,7 +138,9 @@ Chosen by each person; the recorder always keeps the original.
 - **A chunk missing from the middle** becomes silence; what follows stays in place.
 - **Processing timeline**: recorded → uploaded → files ready → transcript, with live progress.
 - **"Process now"** to force processing before every upload has finished.
-- **Downloads**: single files by signed link, or everything as a streamed zip.
+- **Downloads**: single files by signed link, or everything as a streamed zip. Every set of
+  finished files has a revision number; the zip's name carries it and says whose recording is
+  missing, if any, and a note inside lists who is in the files.
 
 ## 7. Transcripts and AI notes
 

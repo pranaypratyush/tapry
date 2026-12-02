@@ -488,7 +488,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       return new Response(file.body, { headers: { "content-type": file.contentType, "content-disposition": contentDisposition(file.fileName), "cache-control": "no-store" } });
     }),
     downloadZip: asUser(async (svc, user, req, params) => {
-      const { fileName, files, consent } = await svc.processing.zipContents(user, params.studioId!, params.recordingId!);
+      const { fileName, files, about, consent } = await svc.processing.zipContents(user, params.studioId!, params.recordingId!);
       const storage = svc.storage;
       const consentBytes = new TextEncoder().encode(consent.body);
       // Small text files made on the spot: the timeline projects, then the consent record.
@@ -496,14 +496,17 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
         ...(await svc.timelines.all(user, params.studioId!, params.recordingId!)).map((t) => ({ name: t.fileName, bytes: new TextEncoder().encode(t.body) })),
         { name: consent.fileName, bytes: consentBytes },
       ];
+      // First in the zip: which revision this is, who is in it and whose recording is missing.
+      const aboutBytes = new TextEncoder().encode(about.body);
       // Opened one at a time, when the zip reaches each file; the consent record goes last.
       async function* entries() {
+        yield { name: about.fileName, size: aboutBytes.byteLength, lastModified: new Date(), input: aboutBytes };
         for (const f of files) {
           yield { name: f.name, size: f.size, lastModified: f.lastModified, input: await storage.openRead(f.key, req.signal) };
         }
         for (const m of made) yield { name: m.name, size: m.bytes.byteLength, lastModified: new Date(), input: m.bytes };
       }
-      const metadata = [...files.map((f) => ({ name: f.name, size: f.size })), ...made.map((m) => ({ name: m.name, size: m.bytes.byteLength }))];
+      const metadata = [{ name: about.fileName, size: aboutBytes.byteLength }, ...files.map((f) => ({ name: f.name, size: f.size })), ...made.map((m) => ({ name: m.name, size: m.bytes.byteLength }))];
       const zip = downloadZip(entries(), { metadata });
       return new Response(zip.body, {
         headers: {

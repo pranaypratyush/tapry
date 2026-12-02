@@ -64,12 +64,17 @@ describe("zip download", () => {
     const res = await download();
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("application/zip");
-    expect(res.headers.get("content-disposition")).toMatch(/^attachment; filename="My Podcast - \d{4}-\d\d-\d\d \d\d\.\d\d UTC\.zip"/);
+    expect(res.headers.get("content-disposition")).toMatch(/^attachment; filename="My Podcast - \d{4}-\d\d-\d\d \d\d\.\d\d UTC - r1\.zip"/);
     const body = Buffer.from(await res.arrayBuffer());
     // The announced length is exact, so browsers show real progress.
     expect(Number(res.headers.get("content-length"))).toBe(body.length);
 
-    const entries = readZip(body);
+    const [about, ...entries] = readZip(body);
+    // First: which set of files this is and whose recordings are in it.
+    expect(about).toMatchObject({ name: "About these files.txt" });
+    expect(about!.text).toMatch(/^About these files: My Podcast, Recording 1\nRevision 1/);
+    expect(about!.text).toContain("In these files: ");
+    expect(about!.text).toContain("Missing from these files: nothing.");
     expect(entries.slice(0, 3)).toEqual([
       { name: "Combined.mp4", size: 20, text: "combined video bytes" },
       { name: "Zoë - audio.wav", size: 18, text: "RIFF audio of Zoë" },
@@ -81,6 +86,36 @@ describe("zip download", () => {
     expect(entries[6]).toMatchObject({ name: "Consent record - Recording 1.txt", text: expect.stringMatching(/^Consent record: My Podcast, Recording 1/) });
     expect(entries).toHaveLength(7);
     expect(storage.reads).toHaveLength(3);
+  });
+
+  // An editor who downloads before a guest's upload has arrived must be able to tell that zip
+  // from the complete one made later, without opening both.
+  it.skipIf(!hasPython)("says in its name and inside whose recording is missing, and which revision it is", async () => {
+    await processed();
+    // The files were made while the guest's track was still uploading (registered, not complete),
+    // and one track was unreadable.
+    const track = await t.call(`/sessions/${t.sessionId}/tracks`, { recordingId: t.recordingId, kind: "audio", mimeType: "audio/webm;codecs=opus", startedAt: t.now() });
+    expect(track.status).toBe(201);
+    await t.db.query("UPDATE recordings SET revision = 1, skipped_tracks = $2 WHERE id = $1", [t.recordingId, JSON.stringify([{ name: "Host", kind: "video" }])]);
+    const early = await download();
+    const guestName = "Guest";
+    const disposition = decodeURIComponent(early.headers.get("content-disposition")!);
+    expect(disposition).toContain(" UTC - r1 - missing ");
+    expect(disposition).toContain(guestName);
+    const [about] = readZip(Buffer.from(await early.arrayBuffer()));
+    expect(about!.text).toContain("Revision 1");
+    expect(about!.text).toContain("Missing from these files:\n");
+    expect(about!.text).toMatch(/- Guest's audio: its upload hasn't finished/);
+    expect(about!.text).toContain("- Host's video: it couldn't be read");
+
+    // The upload arrives and the files are made again: the next number, and nobody missing.
+    await t.db.query("UPDATE tracks SET status = 'complete' WHERE recording_id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET revision = 2, skipped_tracks = '[]' WHERE id = $1", [t.recordingId]);
+    const later = await download();
+    expect(decodeURIComponent(later.headers.get("content-disposition")!)).toMatch(/ UTC - r2\.zip/);
+    const [aboutLater] = readZip(Buffer.from(await later.arrayBuffer()));
+    expect(aboutLater!.text).toContain("Revision 2");
+    expect(aboutLater!.text).toContain("Missing from these files: nothing.");
   });
 
   it("is refused until the recording has been processed", async () => {

@@ -391,6 +391,8 @@ describe("recording processing", () => {
       const [{ rerun_requested }] = (await t.db.query<{ rerun_requested: boolean }>("SELECT rerun_requested FROM recordings WHERE id = $1", [t.recordingId])) as [{ rerun_requested: boolean }];
       expect(rerun_requested).toBe(false);
       expect(await jobs()).toEqual([{ status: "done" }, { status: "done" }]);
+      // Two sets of files were made: the second, with everyone in it, is revision 2.
+      expect(recordings[0].revision).toBe(2);
     });
 
     it("still renders a track with a lost middle chunk (where it lands: apps/worker/test/pipeline.test.ts)", async () => {

@@ -33,6 +33,8 @@ export interface RecordingSummary {
   processingError: string | null;
   /** People's tracks left out of the files because they couldn't be read. Their uploads are kept. */
   skippedTracks: Array<{ name: string; kind: "audio" | "video" | "screen" }>;
+  /** Which set of files this is: 1 for the first, one more each time they are made again. 0: none yet. */
+  revision: number;
   /** off: transcription not configured on this server. */
   transcript: "off" | "queued" | "processing" | "ready" | "failed";
   /** AI notes (written from the transcript). off: none asked for, or not turned on. */
@@ -260,6 +262,7 @@ export class ProcessingService {
       processing: ProcessingStatus;
       processing_error: string | null;
       skipped_tracks: RecordingSummary["skippedTracks"];
+      revision: number;
       transcript: RecordingSummary["transcript"];
       notes: RecordingSummary["notes"];
       notes_error: string | null;
@@ -277,7 +280,7 @@ export class ProcessingService {
       has_filters: boolean;
       filters_failed: RecordingSummary["filtersFailed"];
     }>(
-      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
+      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
               r.uploaded_at, r.processing_started_at, r.processed_at, r.transcribed_at, r.progress,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask') AS tracks,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS incomplete,
@@ -352,6 +355,7 @@ export class ProcessingService {
       processing: r.processing,
       processingError: r.processing_error,
       skippedTracks: r.skipped_tracks,
+      revision: r.revision,
       transcript: r.transcript,
       notes: r.notes,
       notesError: r.notes_error,
@@ -420,8 +424,11 @@ export class ProcessingService {
   }
 
   async zipContents(owner: User, studioId: string, recordingId: string) {
-    const [rec] = await this.db.query<{ processing: ProcessingStatus; started_at: number; studio_name: string }>(
-      `SELECT r.processing, r.started_at, st.name AS studio_name FROM recordings r
+    const [rec] = await this.db.query<{
+      processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
+      revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
+    }>(
+      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
        WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
       [recordingId, studioId, owner.accountId],
@@ -435,10 +442,46 @@ export class ProcessingService {
        ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
       [recordingId],
     );
+    // Who is in these files, and whose recording isn't: still on its way (the files were made
+    // before their upload finished) or unreadable. Someone downloading before a guest comes
+    // back gets a zip that says so, and the next set of files has the next revision number.
+    const included = await this.db.query<{ display_name: string }>(
+      `SELECT p.display_name FROM participants p
+       WHERE EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = p.id)
+       ORDER BY p.created_at`,
+      [recordingId],
+    );
+    const waiting = await this.db.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+      `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
+       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND t.status <> 'complete'
+       ORDER BY p.display_name, t.kind`,
+      [recordingId],
+    );
+    const missing = [
+      ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hasn't finished" })),
+      ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
+    ];
+    const revision = Math.max(1, rec.revision);
     const started = new Date(rec.started_at).toISOString(); // 2026-10-30T19:59:…Z
+    const who = [...new Set(missing.map((m) => m.name))];
+    const label = who.length === 0 ? "" : ` - missing ${who.length <= 2 ? who.join(" and ") : `${who.length} people`}`;
+    const title = `${rec.studio_name}${rec.number ? `, Recording ${rec.number}` : ""}`;
+    const about = [
+      `About these files: ${title}`,
+      `Revision ${revision}${rec.processed_at ? `, made ${new Date(rec.processed_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}`,
+      "",
+      `In these files: ${included.length ? included.map((p) => p.display_name).join(", ") : "nobody's own files"}`,
+      missing.length ? "Missing from these files:" : "Missing from these files: nothing. Every recording that was made is in them.",
+      ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`),
+      ...(missing.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
+      "",
+      "A revision is one set of finished files. They are made again, with the next number, when a late upload arrives or the recording is processed again: a higher number is newer.",
+      "",
+    ].join("\n");
     return {
-      fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC.zip`,
+      fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC - r${revision}${label}.zip`,
       files: files.map((f) => ({ name: f.file_name, size: f.bytes, key: f.storage_key, lastModified: new Date(f.created_at) })),
+      about: { fileName: "About these files.txt", body: about, missing: missing.length > 0 },
       consent: await this.consentRecord(owner, studioId, recordingId),
     };
   }
