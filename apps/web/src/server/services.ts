@@ -24,6 +24,7 @@ import { MembersService } from "./members";
 import { PaddleBilling, type PaddleOptions } from "./paddle";
 import { OwnStorageService, RoutedStorage, StorageTargets, type MakeStorage } from "./own-storage";
 import { ProcessingService } from "./processing";
+import { ProductEvents, type AnalyticsConfig } from "./analytics";
 import { RecapService } from "./recap";
 import type { Storage } from "./storage";
 import { StudioService } from "./studios";
@@ -74,6 +75,8 @@ export interface Services {
   webhooks: WebhooksService;
   /** The admin health page's checks. */
   health: HealthService;
+  /** Tapry Cloud's product events (PostHog, from this server); does nothing when off. */
+  events: ProductEvents;
   /** Read-only views across a host's studios: the dashboard's Studios, Guests, Transcripts, Storage and Settings. */
   library: LibraryService;
   /** Seats: the people in an account, and inviting more. */
@@ -94,7 +97,7 @@ export function createServices(
   db: Db,
   /** The server's own storage; sessions of accounts with their own bucket are routed past it. */
   serverStorage: Storage,
-  opts: { auth: AuthOptions; now?: () => number; hub?: LiveHub; call?: CallConfig | null; guestPromoUrl?: string | null; mailer?: Mailer | null; /** This server's public address, for links in email. */ appUrl?: string | null; bytesPerSecondCap?: number; speedTestOrigins?: string[]; siteOrigins?: string[]; /** The AI notes models this server has set up, by name. */ notes?: { local?: string | null; outside?: string | null }; health?: Omit<HealthOptions, "call">; serverInfo?: ServerInfo; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig | null; paddle?: PaddleOptions | null; ownStorage?: { serverKey: string | null; allowPrivate?: boolean; make?: MakeStorage; resolve?: (host: string) => Promise<string[]> } } = {
+  opts: { auth: AuthOptions; now?: () => number; hub?: LiveHub; call?: CallConfig | null; guestPromoUrl?: string | null; mailer?: Mailer | null; /** This server's public address, for links in email. */ appUrl?: string | null; bytesPerSecondCap?: number; speedTestOrigins?: string[]; siteOrigins?: string[]; /** The AI notes models this server has set up, by name. */ notes?: { local?: string | null; outside?: string | null }; health?: Omit<HealthOptions, "call">; serverInfo?: ServerInfo; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig | null; paddle?: PaddleOptions | null; ownStorage?: { serverKey: string | null; allowPrivate?: boolean; make?: MakeStorage; resolve?: (host: string) => Promise<string[]> }; /** Product events; only ever given on Tapry Cloud. */ analytics?: AnalyticsConfig | null } = {
     auth: { allowSignup: false },
   },
 ): Services {
@@ -151,6 +154,8 @@ export function createServices(
     webhooks: new WebhooksService(db, { allowPrivate: opts.ownStorage?.allowPrivate, resolve: opts.ownStorage?.resolve, now: opts.now }),
     notes: new NotesService(db, storage, { local: opts.notes?.local ?? null, outside: opts.notes?.outside ?? null, cloud: billing.cloud, now: opts.now, onQueued: () => processing.onEnqueue() }),
     health,
+    // Only on Tapry Cloud: a self-hosted server never sends product events, whatever is set.
+    events: new ProductEvents(db, opts.billing?.cloud ? (opts.analytics ?? null) : null),
     library: new LibraryService(db, storage, studios, processing, health, opts.serverInfo, opts.now),
     members: new MembersService(db, {
       seats: (accountId, q) => billing.seatsOf(accountId, q),

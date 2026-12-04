@@ -92,6 +92,9 @@ const env = z.object({
    * retention (packages/shared PLANS). False (default, every self-hosted server): no plans, no limits.
    */
   TAPRY_CLOUD: bool("false"),
+  /** Tapry Cloud only: PostHog project key and host for product events sent from this server. */
+  POSTHOG_KEY: unsetIfEmpty(z.string().min(8)),
+  POSTHOG_HOST: unsetIfEmpty(z.string().url()),
   /** Who sells the subscriptions. With BILLING_WEBHOOK_SECRET set, POST /api/billing/webhook is on. */
   BILLING_PROVIDER: z.enum(["paddle", "lemonsqueezy"]).default("paddle"),
   BILLING_WEBHOOK_SECRET: unsetIfEmpty(z.string().min(8)),
@@ -173,6 +176,8 @@ export interface Config {
   speedTestOrigins: string[];
   siteOrigins: string[];
   updateRepo: string | null;
+  /** Product events to PostHog: Tapry Cloud with POSTHOG_KEY only, else null. */
+  analytics: { key: string; host: string } | null;
   /** Accounts' own buckets: the key their secrets are encrypted with (null: off). */
   ownStorage: { serverKey: string | null; allowPrivate: boolean };
   /** Tapry Cloud: plans, limits and billing. Null on a self-hosted server. */
@@ -248,6 +253,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     speedTestOrigins: [...new Set(`${cfg.SPEED_TEST_ORIGINS},${cfg.SITE_ORIGINS}`.split(",").map((o) => o.trim()).filter(Boolean))],
     siteOrigins: cfg.SITE_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean),
     updateRepo: cfg.UPDATE_CHECK_REPO ?? null,
+    analytics: cfg.TAPRY_CLOUD && cfg.POSTHOG_KEY ? { key: cfg.POSTHOG_KEY, host: cfg.POSTHOG_HOST ?? "https://eu.i.posthog.com" } : null,
     ownStorage: { serverKey: cfg.STORAGE_SECRET_KEY ?? null, allowPrivate: cfg.OWN_STORAGE_ALLOW_PRIVATE },
     cloud: cfg.TAPRY_CLOUD
       ? ((prices) => ({

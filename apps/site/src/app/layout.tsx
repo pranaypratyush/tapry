@@ -5,6 +5,7 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./site.css";
 import { SIGNED_IN_SCRIPT } from "@/components/account-links";
+import { Analytics } from "@/components/analytics";
 import { OG_IMAGE } from "@/content/site";
 
 const title = "Tapry: record any guest in studio quality";
@@ -34,6 +35,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         </noscript>
         {SIGNED_IN_SCRIPT && <script dangerouslySetInnerHTML={{ __html: SIGNED_IN_SCRIPT }} />}
         {children}
+        <Analytics />
       </body>
     </html>
   );

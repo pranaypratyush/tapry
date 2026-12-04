@@ -188,6 +188,11 @@ Done for v1: studios, invite links, green room, consent text per studio (kept pe
 - Lemon Squeezy webhook (`billing-webhooks.ts` → `BillingEvent` → `BillingService.apply`): signature first, applied once (`billing_events`), an older event never overwrites newer state. The log line says what was done, never whose. Not yet run against a live provider.
 - Not built: extra hours and longer keeping as paid add-ons. Legal texts are drafts in `docs/legal-drafts.md`, not on the website.
 
+## Analytics (Tapry Cloud and the website only)
+- **The app never loads analytics in a browser.** Product events are sent by the server (`src/server/analytics.ts`, `ProductEvents`, `svc.events`) to PostHog, only where `TAPRY_CLOUD=true` and `POSTHOG_KEY` are both set (`POSTHOG_HOST`, default the EU host): `signed_up`, `studio_created`, `studio_opened`, `guest_joined`, `recording_started`, `recording_stopped`, `files_downloaded`. Each carries a hash of the account id (never our id, a name or an email), a few counts, `$process_person_profile: false`; nothing about guests, no media, text or names. Never waits on PostHog, never fails a request, and a self-hosted server sends nothing whatever is set (a test pins it). A new event follows the same rules.
+- **The website** (`components/analytics.tsx`) loads PostHog only when the build sets `NEXT_PUBLIC_POSTHOG_KEY`: page views, clicks, session replays with every input masked, memory persistence (no cookies or storage). The legal page then says so, including the app's server events, so set the site's key only together with the app's.
+- Guest pages, sessions, recordings, share and embed pages: no analytics of any kind.
+
 ## Waitlist and the website's sign-in state
 - Selling is paused (Paddle postponed): the server runs without `BILLING_PADDLE_CLIENT_TOKEN` and `build:site` has no `NEXT_PUBLIC_PADDLE_*`, so paid plans show "Opening soon" with a waitlist button (`HAS_CHECKOUT` in `apps/site/src/content/tiers.ts`). All Paddle code stays. How to switch back: `docs/cloud-billing.md`.
 - `WaitlistService` (`src/server/waitlist.ts`, table `waitlist`): `POST /api/waitlist` `{ email, plan? }`, Tapry Cloud only (404 otherwise), 5 an hour per address, same answer whether or not the address was there; admins list and remove in Settings, Plan. Addresses are never logged.

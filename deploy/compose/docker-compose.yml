@@ -105,6 +105,9 @@ services:
       SITE_ORIGINS: ${SITE_ORIGINS:-}
       # GitHub "owner/name" whose latest release the health page compares with; empty: no check.
       UPDATE_CHECK_REPO: ${UPDATE_CHECK_REPO:-}
+      # Tapry Cloud only (ignored without TAPRY_CLOUD=true): product events to PostHog.
+      POSTHOG_KEY: ${POSTHOG_KEY:-}
+      POSTHOG_HOST: ${POSTHOG_HOST:-}
       LIVEKIT_URL: ${LIVEKIT_WS_SCHEME:-wss}://livekit.${DOMAIN}
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?}

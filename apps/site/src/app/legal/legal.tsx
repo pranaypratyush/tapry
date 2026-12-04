@@ -5,6 +5,7 @@
 // handles data; the fuller texts, with the operator's legal details, are in docs/legal-drafts.md.
 import { CONTACT_EMAIL, HAS_CLOUD, HAS_SPEED_TEST, HAS_WAITLIST, LEGAL } from "@/content/site";
 import { HAS_CHECKOUT, PADDLE_TOKEN } from "@/content/tiers";
+import { POSTHOG } from "@/content/site";
 
 // Who runs the service: shown only when the build was given a name and an address (content/site.ts).
 const OPERATOR = LEGAL.name && LEGAL.address ? `${LEGAL.name}, ${LEGAL.address}` : null;
@@ -20,7 +21,10 @@ type Doc = { id: "privacy" | "terms"; title: string; sections: Array<[string, st
 const CLOUD_PRIVACY: Array<[string, string]> = [
   [
     "Tapry Cloud: your account",
-    "To host recordings on Tapry Cloud you create an account with a name, an email address and a password. The password is stored only as a hash. One cookie keeps you signed in. Tapry Cloud runs no analytics, advertising or tracking.",
+    "To host recordings on Tapry Cloud you create an account with a name, an email address and a password. The password is stored only as a hash. One cookie keeps you signed in. " +
+      (POSTHOG
+        ? "To see where people get stuck, Tapry Cloud’s server tells PostHog, in the EU, when an account takes one of a few main steps: signing up, creating or opening a studio, a guest joining, starting or stopping a recording, downloading files. Each event carries an anonymous id for the account and a few counts, never a name, an email address, a recording or any text. No analytics run in the app’s pages, nothing about guests is sent, and there is no advertising or tracking."
+        : "Tapry Cloud runs no analytics, advertising or tracking."),
   ],
   [
     "Tapry Cloud: recordings",
@@ -32,7 +36,7 @@ const CLOUD_PRIVACY: Array<[string, string]> = [
   ],
   [
     "Who else handles data",
-    "Hetzner hosts the servers and the stored recordings, in Finland. Anthropic writes AI notes from transcript text, only for accounts that switched AI notes on. " + (HAS_CHECKOUT ? "Paddle handles payments. " : "") + "Cloudflare hosts this website and forwards mail sent to our contact address. We don’t sell or share data with anyone else.",
+    "Hetzner hosts the servers and the stored recordings, in Finland. Anthropic writes AI notes from transcript text, only for accounts that switched AI notes on. " + (HAS_CHECKOUT ? "Paddle handles payments. " : "") + (POSTHOG ? "PostHog, in the EU, receives this website’s analytics and the app’s anonymous product events. " : "") + "Cloudflare hosts this website and forwards mail sent to our contact address. We don’t sell or share data with anyone else.",
   ],
   [
     "Your rights",
@@ -55,18 +59,29 @@ const CLOUD_TERMS: Array<[string, string]> = [
   ],
 ];
 
+/** What this website itself does with visitors, from what the build sets. */
+const WEBSITE_PRIVACY = [
+  "This site is a set of static pages. It sets no cookies.",
+  POSTHOG
+    ? "It uses PostHog, hosted in the EU, to count page views and clicks and to record replays of how its pages are used, so we can see where visitors get lost. PostHog stores nothing in your browser: a visit ends when you close the tab. Anything you type into a field, such as an email address for the waitlist, is hidden in the replays."
+    : "It runs no analytics or trackers.",
+  PADDLE_TOKEN
+    ? "The pricing page loads scripts from Paddle, our payment provider, to show prices in your currency. Paddle’s script also loads Paddle Retain, which Paddle uses for payment recovery and cancellation offers and which may set its own cookies, under Paddle’s privacy policy."
+    : "",
+  POSTHOG || PADDLE_TOKEN ? "No other scripts or fonts are loaded from other companies." : "It loads no fonts or scripts from other companies.",
+  HAS_CLOUD ? "To show the right menu, each page asks Tapry Cloud whether this browser is signed in; the answer is only yes or no, and is remembered in this browser." : "",
+  "Like any web server, the host serving it may keep ordinary access logs.",
+]
+  .filter(Boolean)
+  .join(" ");
+
 const DOCS: Doc[] = [
   {
     id: "privacy",
     title: "Privacy Policy",
     sections: [
       ...WHO_PRIVACY,
-      [
-        "This website",
-        PADDLE_TOKEN
-          ? "This site is a set of static pages. It sets no cookies and runs no analytics of its own. One page loads scripts from another company: the pricing page loads Paddle’s, our payment provider, to show prices in your currency. Paddle’s script also loads Paddle Retain, which Paddle uses for payment recovery and cancellation offers and which may set its own cookies, under Paddle’s privacy policy. No other page of this site loads anything from another company. Like any web server, the host serving it may keep ordinary access logs."
-          : `This site is a set of static pages. It sets no cookies, runs no analytics or trackers, and loads no fonts or scripts from other companies.${HAS_CLOUD ? " To show the right menu, each page asks Tapry Cloud whether this browser is signed in; the answer is only yes or no, and is remembered in this browser." : ""} Like any web server, the host serving it may keep ordinary access logs.`,
-      ],
+      ["This website", WEBSITE_PRIVACY],
       [
         "The free tools",
         `The mic and camera test, the voice and video recorder, the consent form generator and the recording data map run entirely in your browser: nothing they hear, see or are told is sent anywhere, and a recording is gone when you close the tab unless you save it to your own computer.${HAS_SPEED_TEST ? " The upload speed test sends throwaway data to a Tapry server, which reads it and discards it; it keeps a short-lived count per network address to limit how much one address can send." : ""}`,

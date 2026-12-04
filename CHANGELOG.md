@@ -5,6 +5,13 @@ version is 0.x, a minor release can change behaviour or configuration (the notes
 
 ## Unreleased
 
+- **Tapry Cloud and the website can count where people get stuck** (PostHog, EU). Off unless
+  set, and never on a self-hosted server. The website, with `NEXT_PUBLIC_POSTHOG_KEY` in its
+  build, records page views, clicks and replays with anything typed hidden, and sets no
+  cookies. The app loads nothing in anyone's browser: with `TAPRY_CLOUD=true` and
+  `POSTHOG_KEY`, its server sends a few anonymous events per account (signed up, created or
+  opened a studio, a guest joined, started or stopped a recording, downloaded files), never
+  names, emails, recordings or text, and nothing about guests. The legal page says so when set.
 - **The zip says which set of files it is, and who is missing.** Files are made again when a
   late upload arrives, and two downloads of one recording used to look the same. Each set now
   has a revision number: the zip is named `… - r2.zip`, or `… - r1 - missing Ines.zip` when

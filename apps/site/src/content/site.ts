@@ -27,6 +27,16 @@ export const HAS_SPEED_TEST = !!SPEED_TEST_URL;
 /** The site's public address (e.g. https://tapry.app), for absolute canonical links and the sitemap. */
 export const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "");
 
+/**
+ * PostHog (product analytics), set in the website's build: page views, clicks and masked session
+ * replays on this site, and the legal page then says so, including that the hosted app's server
+ * sends anonymous product events. Set it only together with the app server's POSTHOG_KEY.
+ * Unset: no analytics anywhere on the site.
+ */
+export const POSTHOG = process.env.NEXT_PUBLIC_POSTHOG_KEY
+  ? { key: process.env.NEXT_PUBLIC_POSTHOG_KEY, host: (process.env.NEXT_PUBLIC_POSTHOG_HOST ?? "https://eu.i.posthog.com").replace(/\/$/, "") }
+  : null;
+
 /** The hosted app (https://studio.tapry.app). Unset: Tapry Cloud is described as planned. */
 export const APP_URL = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "");
 export const HAS_CLOUD = !!APP_URL;

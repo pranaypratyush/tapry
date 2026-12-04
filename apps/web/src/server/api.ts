@@ -121,6 +121,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       // Where addresses must be confirmed, the link goes out with the welcome. A limit or a
       // mail problem here never undoes the sign-up: they can ask again from the dashboard.
       await svc.account.sendVerification(user).catch(() => false);
+      svc.events.capture(user.accountId, "signed_up");
       return withSessionCookie(json(201, { user }), req, token);
     }),
     login: handler(async (svc, req) => {
@@ -193,7 +194,9 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     listStudios: asUser(async (svc, user) => json(200, { studios: await svc.studios.list(user) })),
     createStudio: asUser(async (svc, user, req) => {
       svc.account.requireVerified(user);
-      return json(201, await svc.studios.create(user, await parseBody(req, createStudioBody)));
+      const studio = await svc.studios.create(user, await parseBody(req, createStudioBody));
+      svc.events.capture(user.accountId, "studio_created", { via_api_key: !!user.apiKey });
+      return json(201, studio);
     }, { log: "Created a studio", keys: true }),
     getStudio: asUser(async (svc, user, _req, params) => json(200, await svc.studios.get(user, params.studioId!))),
     updateStudio: asUser(async (svc, user, req, params) =>
@@ -208,7 +211,9 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     /** Host enters the studio → session ticket (host participant token). */
     openStudio: asUser(async (svc, user, _req, params) => {
       svc.account.requireVerified(user);
-      return json(200, await svc.studios.openAsHost(user, params.studioId!));
+      const ticket = await svc.studios.openAsHost(user, params.studioId!);
+      svc.events.capture(user.accountId, "studio_opened");
+      return json(200, ticket);
     }),
 
     // ── Recordings (host) ─────────────────────────────────────────────────────
@@ -236,6 +241,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     /** Redirects to a short-lived signed storage URL, so big files never pass through this server. */
     downloadOutput: asUser(async (svc, user, _req, params) => {
       const url = await svc.processing.downloadUrl(user, params.studioId!, params.recordingId!, params.outputId!);
+      svc.events.capture(user.accountId, "files_downloaded", { what: "one_file" });
       return new Response(null, { status: 302, headers: { location: url, "cache-control": "no-store" } });
     }),
 
@@ -489,6 +495,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     }),
     downloadZip: asUser(async (svc, user, req, params) => {
       const { fileName, files, about, consent } = await svc.processing.zipContents(user, params.studioId!, params.recordingId!);
+      svc.events.capture(user.accountId, "files_downloaded", { what: "zip", files: files.length, missing: about.missing });
       const storage = svc.storage;
       const consentBytes = new TextEncoder().encode(consent.body);
       // Small text files made on the spot: the timeline projects, then the consent record.
@@ -519,7 +526,12 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     }, { log: "Downloaded all files of a recording" }),
 
     // ── Guests ─────────────────────────────────────────────────────────────────
-    join: handler(async (svc, req) => json(201, await svc.studios.join(await parseBody(req, joinBody)))),
+    join: handler(async (svc, req) => {
+      const ticket = await svc.studios.join(await parseBody(req, joinBody));
+      // Counted for the studio's account; nothing about the guest is sent.
+      void svc.events.captureForSession(ticket.sessionId, "guest_joined");
+      return json(201, ticket);
+    }),
     /** Tech check: test data for the upload-speed check, read and thrown away. */
     speedTest: handler(async (svc, req, params) =>
       json(200, await svc.studios.speedTest(params.inviteCode!, req.body, SPEED_TEST_MAX_BYTES)),
@@ -562,10 +574,16 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     }),
     sessionState: asParticipant(async (svc, p) => json(200, await svc.live.state(p.sessionId))),
     sessionEvents: asParticipant(async (svc, p, req) => sseResponse(req, (send) => svc.live.subscribe(p.sessionId, send))),
-    startRecording: asParticipant(async (svc, p) => json(201, await svc.live.startRecording(p))),
-    stopRecording: asParticipant(async (svc, p, _req, params) =>
-      json(200, await svc.live.stopRecording(p, params.recordingId!)),
-    ),
+    startRecording: asParticipant(async (svc, p) => {
+      const started = await svc.live.startRecording(p);
+      void svc.events.captureForSession(p.sessionId, "recording_started", { solo: p.solo });
+      return json(201, started);
+    }),
+    stopRecording: asParticipant(async (svc, p, _req, params) => {
+      const stopped = await svc.live.stopRecording(p, params.recordingId!);
+      void svc.events.captureForSession(p.sessionId, "recording_stopped", { solo: p.solo });
+      return json(200, stopped);
+    }),
     endSession: asParticipant(async (svc, p) => json(200, await svc.live.endSession(p))),
     /** A device's quality report: alert codes and upload lag, no media. Every few seconds. */
     telemetry: asParticipant(async (svc, p, req) => {
