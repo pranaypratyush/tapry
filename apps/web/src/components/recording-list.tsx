@@ -210,7 +210,7 @@ function RecordingRow({
           {/* Who is still sending: while recording, and until processing starts. */}
           {e.processing === "pending" && e.people.length > 0 && <PeopleProgress recording={e} />}
 
-          {e.processing === "ready" && <Downloads studioId={studioId} recording={e} />}
+          {(e.processing === "ready" || (e.processing === "failed" && e.revision > 0 && e.outputs.length > 0)) && <Downloads studioId={studioId} recording={e} />}
 
           {e.processing === "ready" && e.hasFilters && (
             <RecordingFilters studioId={studioId} recordingId={e.id} applyFilters={e.applyFilters} filtersFailed={e.filtersFailed} rawDeleted={e.rawDeleted} onQueued={onFiltersQueued} />
@@ -329,7 +329,7 @@ function Downloads({ studioId, recording: e }: { studioId: string; recording: Re
               </span>
             )}
           </span>
-          {e.outputs.length > 1 && (
+          {e.zipAvailable && e.outputs.length > 1 && (
             <a
               href={`/api/studios/${studioId}/recordings/${e.id}/zip`}
               className="inline-flex h-[34px] items-center gap-[7px] rounded-md bg-ink px-3 text-sm font-medium whitespace-nowrap text-ink-text transition-colors hover:bg-ink-hover"
