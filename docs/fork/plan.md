@@ -69,4 +69,4 @@ Implement this as independent topics that can be upstreamed apart from exports.
 
 ## Active execution
 
-The public fork is `pranaypratyush/tapry`, with four upstream drafts at `tapry/tapry#1-4`. The published fork includes archive presets, retry and late-upload profile snapshots, and actual encoder metadata. Continue direct source alignment and measured GPU composition only after the parity gates above pass. The qualified release scope remains subject to the live Docker account gates. YouTube ingest requires separate authorization and synthetic media.
+The public fork is `pranaypratyush/tapry`, with four upstream drafts at `tapry/tapry#1-4`. The published fork includes archive presets, retry and late-upload profile snapshots, and actual encoder metadata. Continue direct source alignment and measured GPU composition. Verify the parity gates above before enabling either. GitHub Actions reported an account lock due to a billing issue. Compose deployment and GPU qualification are separate. YouTube ingest requires separate authorization and synthetic media.
