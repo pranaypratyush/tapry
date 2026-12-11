@@ -75,7 +75,7 @@ export interface RecordingSummary {
     completeTracks: number;
     bytes: number;
   }>;
-  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip"; fileName: string; contentType: string; bytes: number; durationMs: number | null }>;
+  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip" | "audio_delivery"; fileName: string; contentType: string; bytes: number; durationMs: number | null }>;
 }
 
 /** A recording seen across all of a host's studios (the dashboard's Recordings, Guests, Transcripts). */
@@ -509,8 +509,8 @@ export class ProcessingService {
     );
     const downloads = !!studio && studioSettings.parse(studio.settings).guestDownloads;
     if (!downloads) return { downloads: false, recordings: [], promoUrl };
-    const recordings = await this.db.query<{ id: string; number: number; processing: OwnRecordings["recordings"][number]["processing"] }>(
-      `SELECT r.id, r.number, r.processing FROM recordings r
+    const recordings = await this.db.query<{ id: string; number: number; processing: OwnRecordings["recordings"][number]["processing"]; revision: number }>(
+      `SELECT r.id, r.number, r.processing, r.revision FROM recordings r
        WHERE r.session_id = $1 AND r.deleted_at IS NULL
          AND EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = r.id AND t.participant_id = $2 AND t.kind <> 'mask')
        ORDER BY r.started_at`,
@@ -518,12 +518,13 @@ export class ProcessingService {
     );
     const out: OwnRecordings["recordings"] = [];
     for (const r of recordings) {
+      // The processing state is for the current job. Previously published files remain available.
       const files =
-        r.processing !== "ready"
+        r.processing !== "ready" && r.revision === 0
           ? []
           : await this.db.query<{ kind: "audio" | "video" | "screen"; file_name: string; content_type: string; storage_key: string; bytes: string }>(
-              `SELECT kind, file_name, content_type, storage_key, bytes FROM outputs
-               WHERE recording_id = $1 AND participant_id = $2 AND kind IN ('audio', 'video', 'screen') ORDER BY kind, ${ORIGINAL_LAST.replace("o.", "")}`,
+              `SELECT CASE WHEN kind = 'audio_delivery' THEN 'audio' ELSE kind END AS kind, file_name, content_type, storage_key, bytes FROM outputs
+               WHERE recording_id = $1 AND participant_id = $2 AND kind IN ('audio', 'video', 'screen', 'audio_delivery') ORDER BY outputs.kind, ${ORIGINAL_LAST.replace("o.", "")}`,
               [r.id, p.id],
             );
       out.push({

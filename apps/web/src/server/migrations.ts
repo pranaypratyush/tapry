@@ -622,4 +622,9 @@ CREATE INDEX filter_changes_recording ON filter_changes (recording_id, participa
   `ALTER TABLE recordings ADD COLUMN revision integer NOT NULL DEFAULT 0;
 UPDATE recordings SET revision = 1 WHERE processed_at IS NOT NULL;
 `,
+  `
+-- Optional audio downloads carry their own kind so they cannot become an editing or transcription source.
+ALTER TABLE outputs DROP CONSTRAINT outputs_kind_check;
+ALTER TABLE outputs ADD CONSTRAINT outputs_kind_check CHECK (kind IN ('audio', 'video', 'screen', 'combined', 'transcript', 'notes', 'clip', 'audio_delivery'));
+`,
 ];

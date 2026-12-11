@@ -245,7 +245,7 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
               )}
             </div>
           )}
-          {ready && sound && <ShareCard studioId={r.studioId} recordingId={r.id} initial={share} hasTranscript={r.transcript === "ready"} video={sound.contentType.startsWith("video/")} />}
+          {(ready || r.revision > 0) && sound && <ShareCard studioId={r.studioId} recordingId={r.id} initial={share} hasTranscript={r.transcript === "ready"} video={sound.contentType.startsWith("video/")} />}
           <CommentsCard recordingId={r.id} comments={comments} />
           {r.transcript === "ready" && transcript.turns && transcript.turns.length > 0 && <SafeTranscript recordingId={r.id} />}
           {ready && combined && <ClipsCard
