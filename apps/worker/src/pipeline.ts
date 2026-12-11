@@ -110,6 +110,8 @@ export interface PipelineOptions {
   loudness?: LoudnessTarget | null;
   /** Audio files as WAV (default) or FLAC (lossless, about half the size). */
   audioFormat?: "wav" | "flac";
+  /** Also publish the aligned audio tracks and mix as standalone AAC in M4A. */
+  aacAudio?: boolean;
   /** Told before each file is rendered: how many are done, of how many, and which one is next. */
   onProgress?: (p: { done: number; total: number; current: string }) => void;
 }
@@ -134,7 +136,7 @@ export interface LoudnessMeasurement {
 }
 
 export interface OutputFile {
-  kind: "audio" | "video" | "screen" | "combined";
+  kind: "audio" | "video" | "screen" | "combined" | "audio_delivery";
   /** A shared screen: when it was shared, in seconds from the recording's start. */
   intervals?: Array<[number, number]>;
   trackId?: string;
@@ -148,6 +150,9 @@ export interface OutputFile {
   /** The person's sound before noise removal ("Sam - audio (original).wav"), kept next to the cleaned file. */
   original?: boolean;
 }
+
+/** The source tracks were rendered, but a requested AAC download couldn't be made. */
+export class AudioDeliveryError extends Error {}
 
 /** The frame rate of the video files unless the studio chose another. */
 const FPS = "30";
@@ -782,6 +787,15 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     if (!(err instanceof FfmpegError)) throw err;
     opts.onSkipped?.({ kind: "combined", reason: failureReason(err) });
   }
+  if (opts.aacAudio) {
+    const audio = outputs.filter((o) => o.kind === "audio" && !o.original);
+    if (audio.length) {
+      const mixed = outputs.find((o) => o.kind === "combined");
+      // A requested mix is required for this export. Retry the job before replacing its old files.
+      if (!mixed) throw new AudioDeliveryError("Could not make the standalone AAC mix because the combined output failed");
+      for (const source of [...audio, mixed]) outputs.push(await toAac(source, opts, timeoutMs));
+    }
+  }
   // FLAC last, from the finished WAVs: alignment and levelling are done once, the same either way.
   if (opts.audioFormat === "flac") {
     for (const o of outputs) if (o.contentType === "audio/wav") await toFlac(o, opts, timeoutMs);
@@ -790,6 +804,35 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
 }
 
 const failureReason = (err: FfmpegError) => `${err.message}: ${err.stderrTail.split("\n").slice(-3).join(" ")}`;
+
+/** Publish a delivery copy without replacing the aligned source used by editing and transcripts. */
+async function toAac(source: OutputFile, opts: PipelineOptions, timeoutMs: number): Promise<OutputFile> {
+  const path = source.path.replace(/\.[^.]+$/, ".m4a");
+  try {
+    // The video mix already has AAC. Copy its packets when the configured video profile uses it.
+    const copy = source.contentType.startsWith("video/") && (await run(
+      opts.ffprobe,
+      ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", source.path],
+      { timeoutMs },
+    )).trim() === "aac";
+    const encode = copy ? ["-c:a", "copy"] : ["-c:a", "aac", "-profile:a", "aac_low", "-ar", "48000", "-b:a", "192k"];
+    await run(opts.ffmpeg, ["-y", "-hide_banner", "-nostdin", "-i", source.path, "-map", "0:a:0", ...encode, "-movflags", "+faststart", path], { timeoutMs });
+  } catch (err) {
+    if (!(err instanceof FfmpegError)) throw err;
+    throw new AudioDeliveryError("Could not make the standalone AAC audio", { cause: err });
+  }
+  const durationMs = await probeDurationMs(opts.ffprobe, path);
+  if (durationMs === null) throw new AudioDeliveryError("Could not verify the standalone AAC audio");
+  return {
+    kind: "audio_delivery",
+    trackId: source.trackId,
+    participantId: source.participantId,
+    path,
+    fileName: source.fileName.replace(/\.[^.]+$/, ".m4a"),
+    contentType: "audio/mp4",
+    durationMs,
+  };
+}
 
 /** Replace a finished WAV output with the same sound as FLAC (lossless). */
 async function toFlac(o: OutputFile, opts: PipelineOptions, timeoutMs: number) {

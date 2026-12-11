@@ -1,5 +1,6 @@
 export {
   alignmentFilters,
+  AudioDeliveryError,
   audioCleanFilters,
   backgroundBlurGraph,
   MASK_MAX_GAP_MS,

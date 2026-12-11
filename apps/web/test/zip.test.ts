@@ -88,6 +88,22 @@ describe("zip download", () => {
     expect(storage.reads).toHaveLength(3);
   });
 
+  it.skipIf(!hasPython)("includes AAC delivery files in downloads and uses editing audio in the project", async () => {
+    await processed();
+    await addOutput("out_aac", "audio_delivery", "Zoë - audio.m4a", "guest AAC bytes");
+    await addOutput("out_mix_aac", "audio_delivery", "Combined.m4a", "mixed AAC bytes");
+    const res = await download();
+    expect(res.status).toBe(200);
+    const entries = readZip(Buffer.from(await res.arrayBuffer()));
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "Zoë - audio.m4a", text: "guest AAC bytes" }),
+      expect.objectContaining({ name: "Combined.m4a", text: "mixed AAC bytes" }),
+    ]));
+    const reaper = entries.find((entry) => entry.name === "Timeline.rpp")!.text;
+    expect(reaper).toContain('FILE "Zoë - audio.wav"');
+    expect(reaper).not.toContain(".m4a");
+  });
+
   // An editor who downloads before a guest's upload has arrived must be able to tell that zip
   // from the complete one made later, without opening both.
   it.skipIf(!hasPython)("says in its name and inside whose recording is missing, and which revision it is", async () => {

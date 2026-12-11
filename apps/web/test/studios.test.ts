@@ -138,6 +138,7 @@ describe("studios", () => {
       guestDownloads: true,
       consentText: "",
       audioFormat: "wav",
+      aacAudio: false,
       frameRate: "30",
       deleteAfterDays: null,
       nameLabels: true,
@@ -145,6 +146,8 @@ describe("studios", () => {
     });
     expect(updated.body.name).toBe("Weekly Studio");
 
+    const withAac = await browser.patch(`/studios/${id}`, { settings: { aacAudio: true } });
+    expect(withAac.body.settings).toMatchObject({ aacAudio: true, audioFormat: "wav" });
     expect((await browser.patch(`/studios/${id}`, { settings: { maxGuests: 50 } })).status).toBe(400);
     expect((await browser.get("/studios")).body.studios.map((s: { id: string }) => s.id)).toEqual([id]);
   });

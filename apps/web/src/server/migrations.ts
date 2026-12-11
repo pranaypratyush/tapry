@@ -636,4 +636,9 @@ CREATE TABLE youtube_broadcasts (
 CREATE UNIQUE INDEX youtube_broadcast_destination ON youtube_broadcasts ((true))
   WHERE state IN ('starting', 'live', 'stopping');
 `,
+  `
+-- Optional audio downloads carry their own kind so they cannot become an editing or transcription source.
+ALTER TABLE outputs DROP CONSTRAINT outputs_kind_check;
+ALTER TABLE outputs ADD CONSTRAINT outputs_kind_check CHECK (kind IN ('audio', 'video', 'screen', 'combined', 'transcript', 'notes', 'clip', 'audio_delivery'));
+`,
 ];

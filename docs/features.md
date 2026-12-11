@@ -127,6 +127,8 @@ Chosen by each person; the recorder always keeps the original.
 - **Combined video** (1920×1080): everyone side by side, or **following the speaker** (studio
   setting). A shared screen fills the frame with the sharer's camera in the corner.
 - **Combined audio** instead, when nobody had a camera.
+- **Standalone AAC downloads** optionally add M4A copies of the per-person audio and the combined
+  mix. The WAV or FLAC files are still available for editing.
 - **Names on the combined video** (studio setting), in Inter, with a fallback font for other
   scripts.
 - **The studio's logo** on the combined video.
@@ -180,7 +182,7 @@ Chosen by each person; the recorder always keeps the original.
 
 ## 10. Studio settings
 
-Video quality · frame rate · audio-only · audio format (WAV/FLAC) · loudness levelling ·
+Video quality · frame rate · audio-only · audio format (WAV/FLAC) · standalone AAC downloads · loudness levelling ·
 combined video layout (side by side / follows the speaker) · names on the combined video ·
 consent text · guest downloads · guide · solo link, prompt and time limit · branding (accent,
 logo, logo on video) · delete recordings after N days.

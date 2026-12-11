@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ffmpegFrameRate, filterTimeline, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
 import {
+  AudioDeliveryError,
   CancelledError,
   concatChunks,
   FfmpegError,
@@ -426,10 +427,13 @@ export class JobRunner {
         finalAttempt ? [job.id, reason.slice(0, 2000)] : [job.id, reason.slice(0, 2000), 30 * job.attempts],
       );
       if (job.type === "process_recording") {
+        const message = err instanceof AudioDeliveryError
+          ? "Could not make the standalone AAC audio. Try again or turn off standalone AAC downloads in the studio settings."
+          : "Processing failed. Try again, or check the server logs.";
         await this.db.query("UPDATE recordings SET processing = $2, processing_error = $3 WHERE id = $1", [
           rec.id,
           finalAttempt ? "failed" : "queued",
-          finalAttempt ? "Processing failed. Try again, or check the server logs." : null,
+          finalAttempt ? message : null,
         ]);
         // A track that finished during this run may be what it needed.
         if (finalAttempt) await this.rerunIfRequested(rec.id);
@@ -1045,6 +1049,7 @@ export class JobRunner {
       logoPath: await this.logoFor(rec.id, work),
       loudness: settings.levelLoudness ? PODCAST_LOUDNESS : null,
       audioFormat: settings.audioFormat,
+      aacAudio: settings.aacAudio,
       onProgress: (p) => void this.progress(rec, { stage: "rendering", ...p }),
     });
 

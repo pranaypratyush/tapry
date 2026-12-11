@@ -304,6 +304,41 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     }
   });
 
+  it.each([false, true])("adds standalone AAC alongside lossless editing audio (video: %s)", async (withVideo) => {
+    const tracks: TrackInput[] = [
+      { trackId: "trk_aac_a", participantId: "par_a", participantName: "Ana", kind: "audio", rawPath: audioWebm, offsetMs: 0 },
+      { trackId: "trk_aac_b", participantId: "par_b", participantName: "Ben", kind: "audio", rawPath: audioWebm, offsetMs: 500 },
+    ];
+    if (withVideo) tracks.push({ trackId: "trk_aac_v", participantId: "par_a", participantName: "Ana", kind: "video", rawPath: videoWebm, offsetMs: 0 });
+    const outputs = await renderRecording(tracks, {
+      ffmpeg, ffprobe, workDir: join(dir, `aac-${withVideo}`), durationMs: 3000, videoQuality: "720p", aacAudio: true, audioFormat: "flac", loudness: PODCAST_LOUDNESS,
+    });
+    expect(outputs.filter((o) => o.kind === "audio").map((o) => o.fileName)).toEqual(["Ana - audio.flac", "Ben - audio.flac"]);
+    const aac = outputs.filter((o) => o.kind === "audio_delivery");
+    expect(aac.map((o) => [o.fileName, o.contentType, o.participantId])).toEqual([
+      ["Ana - audio.m4a", "audio/mp4", "par_a"],
+      ["Ben - audio.m4a", "audio/mp4", "par_b"],
+      ["Combined.m4a", "audio/mp4", undefined],
+    ]);
+    for (const o of aac) {
+      expect(probe(o.path, "stream=codec_name,sample_rate")).toBe("aac,48000");
+      expect(o.durationMs).toBeCloseTo(3000, -2);
+    }
+    const decoded = join(dir, `aac-ben-${withVideo}.wav`);
+    execFileSync(ffmpeg, ["-y", "-loglevel", "error", "-i", aac[1]!.path, "-c:a", "pcm_s16le", decoded]);
+    expect(peak(samples(decoded), 0, 0.45)).toBeLessThan(100);
+    expect(peak(samples(decoded), 0.55, 1.5)).toBeGreaterThan(1000);
+    const combined = outputs.find((o) => o.kind === "combined")!;
+    if (withVideo) {
+      const hash = (path: string) => execFileSync(ffmpeg, ["-v", "error", "-i", path, "-map", "0:a:0", "-c:a", "copy", "-f", "streamhash", "-"]).toString();
+      expect(hash(aac[2]!.path)).toBe(hash(combined.path));
+    } else {
+      expect(combined.fileName).toBe("Combined.flac");
+      const loudness = async (path: string) => (await measureLoudness(ffmpeg, path, 10_000)).integrated!;
+      expect(Math.abs(await loudness(aac[2]!.path) - await loudness(combined.path))).toBeLessThan(0.5);
+    }
+  });
+
   it("levels everyone to podcast loudness, the video's sound and the combined mix too", async () => {
     // A quiet guest (about -32 LUFS), a louder host, and a guest whose mic was muted throughout.
     const quiet = join(dir, "quiet.webm");
