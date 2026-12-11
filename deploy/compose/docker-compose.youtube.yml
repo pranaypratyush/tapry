@@ -1,0 +1,47 @@
+# Optional YouTube Live services. Use with docker-compose.yml.
+services:
+  web:
+    environment:
+      YOUTUBE_STREAM_KEY: ${YOUTUBE_STREAM_KEY:-}
+      LIVEKIT_EGRESS_API_URL: ${LIVEKIT_EGRESS_API_URL:-}
+
+  livekit:
+    environment:
+      REDIS_HOST: 127.0.0.1:${YOUTUBE_REDIS_PORT:-6380}
+    depends_on:
+      egress-redis:
+        condition: service_healthy
+
+  egress-redis:
+    image: redis:7.4-alpine
+    network_mode: host
+    restart: unless-stopped
+    command: ["redis-server", "--bind", "127.0.0.1", "--port", "${YOUTUBE_REDIS_PORT:-6380}", "--appendonly", "yes"]
+    volumes:
+      - egress-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "${YOUTUBE_REDIS_PORT:-6380}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  egress:
+    image: livekit/egress:v1.15.0
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?}
+      EGRESS_CONFIG_BODY: |
+        ws_url: ws://127.0.0.1:7880
+        insecure: true
+        redis:
+          address: 127.0.0.1:${YOUTUBE_REDIS_PORT:-6380}
+    depends_on:
+      livekit:
+        condition: service_started
+      egress-redis:
+        condition: service_healthy
+
+volumes:
+  egress-redis-data:

@@ -6,6 +6,7 @@ import { LiveHub } from "./live";
 import { SmtpMailer } from "./mail";
 import { createServices, type Services } from "./services";
 import { S3Storage } from "./storage";
+import { youtubeEgress } from "./youtube";
 
 /**
  * What must exist once per process lives on globalThis: the database connection (PGlite
@@ -20,6 +21,7 @@ interface Shared {
   resources?: Promise<{ db: Db; config: Config }>;
   hub?: LiveHub;
   runner?: JobRunner;
+  youtubeTimer?: ReturnType<typeof setInterval>;
 }
 
 const shared = ((globalThis as typeof globalThis & { __tapry?: Shared }).__tapry ??= {});
@@ -37,6 +39,7 @@ export function getServices(): Promise<Services> {
       auth: { allowSignup: config.allowSignup, setupToken: config.setupToken },
       hub: (shared.hub ??= new LiveHub()),
       call: config.call,
+      youtube: config.youtube && config.call && youtubeEgress(config.call, config.youtube.key, config.youtube.apiUrl),
       guestPromoUrl: config.guestPromoUrl,
       mailer,
       appUrl: config.mail?.appUrl,
@@ -68,6 +71,20 @@ export function getServices(): Promise<Services> {
         callOn: !!config.call,
       },
     });
+    clearInterval(shared.youtubeTimer);
+    if (config.youtube && config.call) {
+      let running = false;
+      const reconcile = () => {
+        if (running) return;
+        running = true;
+        void svc.youtube.reconcile().catch(() => {
+          console.error("[youtube] could not reconcile broadcast");
+        }).finally(() => { running = false; });
+      };
+      shared.youtubeTimer = setInterval(reconcile, 3000);
+      shared.youtubeTimer.unref();
+      reconcile();
+    }
     if (config.worker.inProcess) {
       // Replace the runner too, so worker code edits apply. The old one finishes its current job.
       shared.runner?.stop();
