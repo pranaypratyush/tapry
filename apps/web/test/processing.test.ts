@@ -245,6 +245,14 @@ describe("recording processing", () => {
     };
     const runner = (maxAttempts = 3) => new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts });
 
+    const failAacRunner = () => {
+      const failAac = join(mkdtempSync(join(tmpdir(), "tapry-aac-fail-")), "ffmpeg");
+      const ffmpegCommand = `'${ffmpeg.replaceAll("'", "'\\''")}'`;
+      writeFileSync(failAac, `#!/bin/sh\nfor last; do :; done\ncase "$last" in *.m4a) exit 1;; esac\nexec ${ffmpegCommand} "$@"\n`);
+      chmodSync(failAac, 0o700);
+      return new JobRunner(t.db, storage, { ffmpeg: failAac, ffprobe, maxAttempts: 1, rawRetentionMs: 0 });
+    };
+
     it("a studio's own keeping time: the recording is deleted that many days after its files are ready, on any server", async () => {
       await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { deleteAfterDays: 7 } });
       await uploadTrack(split(media, 3));
@@ -333,6 +341,8 @@ describe("recording processing", () => {
 
     it("keeps the previous revision and raw uploads when a requested AAC encode fails", async () => {
       const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      const ownUrl = `/sessions/${t.sessionId}/my-recordings`;
+      const guest = t.client({ token: t.guest.token });
       await uploadTrack(split(media, 2));
       t.tick(2000);
       await stop();
@@ -340,13 +350,17 @@ describe("recording processing", () => {
       const keys = () => t.db.query("SELECT storage_key FROM outputs WHERE recording_id = $1 ORDER BY storage_key", [t.recordingId]);
       const prior = await keys();
       expect(prior).toHaveLength(2);
+      const share = await t.hostBrowser.put(`${recordingUrl}/share`, { enabled: true, transcript: false }, { origin: "https://app.test" });
+      expect(share.status).toBe(200);
+      const { code } = share.body;
+      const publicMedia = (shareCode: string) => t.fetchFor()(`https://app.test/api/share/${shareCode}/media`, { redirect: "manual" });
+      const before = await publicMedia(code);
+      expect(before.status).toBe(302);
+      const guestBefore = (await guest.get(ownUrl)).body.recordings[0].files;
+      expect(guestBefore.map((f: { fileName: string }) => f.fileName)).toEqual(["Guest - audio.wav"]);
       expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { aacAudio: true } })).status).toBe(200);
       await t.hostBrowser.post(`${recordingUrl}/process`);
-      const failAac = join(mkdtempSync(join(tmpdir(), "tapry-aac-fail-")), "ffmpeg");
-      const ffmpegCommand = `'${ffmpeg.replaceAll("'", "'\\''")}'`;
-      writeFileSync(failAac, `#!/bin/sh\nfor last; do :; done\ncase "$last" in *.m4a) exit 1;; esac\nexec ${ffmpegCommand} "$@"\n`);
-      chmodSync(failAac, 0o700);
-      await new JobRunner(t.db, storage, { ffmpeg: failAac, ffprobe, maxAttempts: 1, rawRetentionMs: 0 }).drain();
+      await failAacRunner().drain();
 
       const [recording] = await t.db.query(
         "SELECT processing, processing_error, revision, raw_deleted_at, skipped_tracks FROM recordings WHERE id = $1",
@@ -354,6 +368,38 @@ describe("recording processing", () => {
       );
       expect(recording).toEqual({ processing: "failed", processing_error: expect.stringContaining("standalone AAC audio"), revision: 1, raw_deleted_at: null, skipped_tracks: [] });
       expect(await keys()).toEqual(prior);
+      expect(await t.services.share.view(code)).toMatchObject({ media: "audio" });
+      const after = await publicMedia(code);
+      expect([after.status, after.headers.get("location")]).toEqual([302, before.headers.get("location")]);
+      expect(storage.objects.get(new URL(after.headers.get("location")!).pathname.slice(1))!.data.subarray(0, 4).toString()).toBe("RIFF");
+      expect((await guest.get(ownUrl)).body.recordings[0]).toMatchObject({ processing: "failed", files: guestBefore });
+      expect(storage.objects.get(new URL(guestBefore[0].url).pathname.slice(1))!.data.subarray(0, 4).toString()).toBe("RIFF");
+      expect((await t.client().get(ownUrl)).status).toBe(401);
+      expect((await publicMedia("wrong-share-code")).status).toBe(404);
+
+      await t.hostBrowser.put(`${recordingUrl}/share`, { enabled: false, transcript: false }, { origin: "https://app.test" });
+      expect((await publicMedia(code)).status).toBe(404);
+      await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { guestDownloads: false } });
+      expect((await guest.get(ownUrl)).body).toMatchObject({ downloads: false, recordings: [] });
+    });
+
+    it("does not publish links when the first AAC generation fails", async () => {
+      const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { aacAudio: true } });
+      await uploadTrack(split(media, 2));
+      t.tick(2000);
+      await stop();
+      const share = await t.hostBrowser.put(`${recordingUrl}/share`, { enabled: true, transcript: false }, { origin: "https://app.test" });
+      expect(share.status).toBe(200);
+      await failAacRunner().drain();
+
+      const [recording] = await t.db.query("SELECT processing, revision, raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]);
+      expect(recording).toEqual({ processing: "failed", revision: 0, raw_deleted_at: null });
+      expect(await t.services.share.view(share.body.code)).toBeNull();
+      const shareMedia = await t.fetchFor()(`https://app.test/api/share/${share.body.code}/media`, { redirect: "manual" });
+      expect(shareMedia.status).toBe(404);
+      const guest = await t.client({ token: t.guest.token }).get(`/sessions/${t.sessionId}/my-recordings`);
+      expect(guest.body.recordings[0]).toMatchObject({ processing: "failed", files: [] });
     });
 
     it("schedules removing the originals only when RAW_RETENTION_DAYS is set", async () => {

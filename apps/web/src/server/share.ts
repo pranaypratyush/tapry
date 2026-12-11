@@ -57,10 +57,11 @@ export class ShareService {
   }
 
   private async byCode(code: string) {
+    // A rerender leaves the last published outputs in place until the replacement succeeds.
     const [rec] = await this.db.query<{ id: string; number: number | null; started_at: number; stopped_at: number | null; share_transcript: boolean; studio: string }>(
       `SELECT r.id, r.number, r.started_at, r.stopped_at, r.share_transcript, st.name AS studio
        FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
-       WHERE r.share_code = $1 AND r.deleted_at IS NULL AND st.deleted_at IS NULL AND r.processing = 'ready'`,
+       WHERE r.share_code = $1 AND r.deleted_at IS NULL AND st.deleted_at IS NULL AND (r.processing = 'ready' OR r.revision > 0)`,
       [code],
     );
     if (!rec) return null;

@@ -16,7 +16,7 @@ export function OwnFiles({ recordings, waiting }: { recordings: OwnRecordings["r
       {recordings.map((r) => (
         <div key={r.number} className="flex flex-col gap-2">
           {several && <span className="text-[14px] text-muted">{t("files.recordingN", { n: r.number })}</span>}
-          {r.processing === "ready" && r.files.length > 0 ? (
+          {r.files.length > 0 ? (
             <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">
               {r.files.map((f, i) => (
                 <a
