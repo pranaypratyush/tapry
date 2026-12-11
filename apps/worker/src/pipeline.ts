@@ -5,8 +5,8 @@ import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs
 import { join } from "node:path";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
-import { FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
-import { canEncodeNvenc, h264Args, runVideo, VideoEncodeError, type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
+import { FfmpegError, filterGraphArgs, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
+import { archiveVideoArgs, canEncodeNvenc, h264Args, runVideo, VideoEncodeError, type ArchiveEncoder, type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
 
 export interface TrackInput {
   trackId: string;
@@ -91,6 +91,8 @@ export interface PipelineOptions {
   videoEncoder?: VideoEncoder;
   /** Encoder used for the completed video files. Omitted for audio-only output. */
   onVideoEncoder?: (result: VideoEncoderResult) => void;
+  /** Produce a combined MKV companion to the browser MP4. A requested video archive must succeed. */
+  archiveEncoder?: ArchiveEncoder;
   /** Frames a second of every video file. Left out: 30. */
   frameRate?: FrameRate;
   /** Per ffmpeg invocation. Default: 10× real time, at least 2 minutes. */
@@ -136,7 +138,8 @@ export interface LoudnessMeasurement {
 }
 
 export interface OutputFile {
-  kind: "audio" | "video" | "screen" | "combined" | "audio_delivery";
+  kind: "audio" | "video" | "screen" | "combined" | "audio_delivery" | "archive";
+  archiveEncoder?: ArchiveEncoder;
   /** A shared screen: when it was shared, in seconds from the recording's start. */
   intervals?: Array<[number, number]>;
   trackId?: string;
@@ -777,14 +780,16 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   if (outputs.length === 0) throw firstFailure ?? new Error("No tracks to render");
 
   const hasVideo = outputs.some((o) => o.kind === "video" || o.kind === "screen");
+  if (opts.archiveEncoder && !hasVideo && tracks.some((track) => track.kind !== "audio")) {
+    throw new Error("No readable video for the requested combined archive", { cause: firstFailure });
+  }
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });
   // Only people with a file get a tile. People's own files matter most, so a failure here doesn't lose them.
   const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
   try {
-    const combined = await renderCombined(rendered, outputs, opts, timeoutMs, encoder);
-    if (combined) outputs.push(combined);
+    outputs.push(...await renderCombined(rendered, outputs, opts, timeoutMs, encoder));
   } catch (err) {
-    if (!(err instanceof FfmpegError)) throw err;
+    if ((opts.archiveEncoder && hasVideo) || !(err instanceof FfmpegError)) throw err;
     opts.onSkipped?.({ kind: "combined", reason: failureReason(err) });
   }
   if (opts.aacAudio) {
@@ -1195,10 +1200,13 @@ async function renderCombined(
   opts: PipelineOptions,
   timeoutMs: number,
   encoder: VideoEncoder,
-): Promise<OutputFile | null> {
+): Promise<OutputFile[]> {
   const participants = [...new Set(tracks.map((t) => t.participantId))];
-  if (participants.length === 0) return null;
-  if (!rendered.some((o) => o.kind === "video" || o.kind === "screen")) return renderMix(rendered, opts, timeoutMs);
+  if (participants.length === 0) return [];
+  if (!rendered.some((o) => o.kind === "video" || o.kind === "screen")) {
+    const mix = await renderMix(rendered, opts, timeoutMs);
+    return mix ? [mix] : [];
+  }
   const tiles = gridLayout(participants.length);
   const duration = sec(opts.durationMs);
   const args: string[] = [];
@@ -1267,7 +1275,9 @@ async function renderCombined(
       const width = Math.floor(Math.min(320, 1920 / participants.length) / 2) * 2;
       const height = Math.floor((width * 9) / 32) * 2;
       const left = Math.floor((1920 - width * participants.length) / 2);
-      const top = 900 + Math.floor((180 - height) / 2);
+      const top = Math.floor((180 - height) / 2);
+      let strip = "panel-base";
+      filters.push(`color=c=black:s=1920x180:r=${rate(opts)}:d=${duration}[${strip}]`);
       for (const [i, pid] of participants.entries()) {
         const source = videoInputs.get(pid);
         const name = tracks.find((t) => t.participantId === pid)!.participantName;
@@ -1278,9 +1288,11 @@ async function renderCombined(
           ? `color=c=${TILE_BG}:s=${width}x${height}:r=${rate(opts)}:d=${duration}`
           : `[${source}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1`;
         filters.push(`${tile}${label}[panel${i}]`);
-        filters.push(`[${canvas}][panel${i}]overlay=x=${left + width * i}:y=${top}:shortest=0:enable='${when}'[cpanel${i}]`);
-        canvas = `cpanel${i}`;
+        filters.push(`[${strip}][panel${i}]overlay=x=${left + width * i}:y=${top}:shortest=0[cpanel${i}]`);
+        strip = `cpanel${i}`;
       }
+      filters.push(`[${canvas}][${strip}]overlay=x=0:y=900:shortest=0:enable='${when}'[featured-panel]`);
+      canvas = "featured-panel";
     }
   }
   // While someone shares their screen it fills the frame, with their camera small in a corner;
@@ -1345,16 +1357,56 @@ async function renderCombined(
   }
 
   const path = join(opts.workDir, "combined.mp4");
+  const archivePath = join(opts.workDir, "combined-archive.mkv");
+  const archive = opts.archiveEncoder;
+  const audioOutput = (label: string) => mixAudio ? ["-map", `[${label}]`, "-c:a", "aac", "-b:a", "192k"] : [];
+  const archiveArgs = archive ? [
+    "-map", "[v_archive]", ...audioOutput("a_archive"), "-t", duration,
+    ...archiveVideoArgs(archive), "-r", rate(opts), "-pix_fmt", "yuv420p", "-f", "matroska", archivePath,
+  ] : [];
+  if (archive) {
+    // A single compositor feeds both encoders. The MKV is never read from the finished MP4.
+    filters.push(`[${canvas}]split=2[v_browser][v_archive]`);
+    if (mixAudio) filters.push("[a]asplit=2[a_browser][a_archive]");
+  }
+  const graphArgs = await filterGraphArgs(filters.join(";"), join(opts.workDir, "combined.filtergraph"));
   await runVideo(
     opts.ffmpeg,
-    ["-y", "-hide_banner", "-nostdin", ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
-      ...(mixAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
+    ["-y", "-hide_banner", "-nostdin", ...args, ...graphArgs,
+      "-map", archive ? "[v_browser]" : `[${canvas}]`, ...audioOutput(archive ? "a_browser" : "a"),
       "-t", duration, ...h264Args(encoder, 23), "-r", rate(opts),
-      "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],
+      "-pix_fmt", "yuv420p", "-movflags", "+faststart", path, ...archiveArgs],
     encoder, timeoutMs,
+
   );
-  return { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",
-    durationMs: await probeDurationMs(opts.ffprobe, path), ...(gainDb !== undefined && { gainDb }) };
+  const gain = gainDb === undefined ? {} : { gainDb };
+  if (!archive) {
+    return [{ kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",
+      durationMs: await probeDurationMs(opts.ffprobe, path), ...gain }];
+  }
+  const [browserDuration, archiveDuration] = await Promise.all([
+    verifyVideoOutput(opts.ffprobe, path, "h264", mixAudio, opts.durationMs, timeoutMs),
+    verifyVideoOutput(opts.ffprobe, archivePath, archive === "av1_nvenc" ? "av1" : "hevc", mixAudio, opts.durationMs, timeoutMs),
+  ]);
+  return [
+    { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4", durationMs: browserDuration, ...gain },
+    { kind: "archive", path: archivePath, fileName: "Combined archive.mkv", contentType: "video/x-matroska",
+      archiveEncoder: archive, durationMs: archiveDuration, ...gain },
+  ];
+}
+
+/** Verify both required files before returning them to the job that publishes the revision. */
+async function verifyVideoOutput(ffprobe: string, path: string, video: string, audio: boolean, expectedMs: number, timeoutMs: number): Promise<number> {
+  const data = await run(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name:format=duration",
+    "-of", "json", path], { timeoutMs });
+  const { streams, format } = JSON.parse(data) as { streams?: Array<{ codec_name?: string }>; format?: { duration?: string } };
+  const codecs = streams?.map((stream) => stream.codec_name);
+  const durationMs = Math.round(Number(format?.duration) * 1000);
+  // Allow container padding and output frame rounding without accepting a truncated take.
+  if (!codecs?.includes(video) || (audio && !codecs.includes("aac")) || !Number.isFinite(durationMs) || Math.abs(durationMs - expectedMs) > 150) {
+    throw new Error(`Required combined ${video.toUpperCase()} video output could not be verified`);
+  }
+  return durationMs;
 }
 
 /** Nobody had video (an audio-only show, or everyone's camera off): everyone's voices mixed into one WAV. */

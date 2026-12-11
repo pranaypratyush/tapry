@@ -37,18 +37,19 @@ describe("recording processing", () => {
   const jobs = () => t.db.query<{ status: string }>("SELECT status FROM jobs WHERE recording_id = $1", [t.recordingId]);
 
   /** Register a track for the guest and upload `parts` as its chunks, the way the recorder does. */
-  async function uploadTrack(parts: Buffer[], opts: { complete?: boolean; token?: string; kind?: "audio" | "video" } = {}) {
+  async function uploadTrack(parts: Buffer[], opts: { complete?: boolean; token?: string; kind?: "audio" | "video"; mimeType?: string } = {}) {
     const token = opts.token ?? t.guest.token;
+    const mimeType = opts.mimeType ?? MIME;
     const { trackId } = (
       await t.call(
         `/sessions/${t.sessionId}/tracks`,
-        { recordingId: t.recordingId, kind: opts.kind ?? "audio", mimeType: MIME, startedAt: t.now() },
+        { recordingId: t.recordingId, kind: opts.kind ?? "audio", mimeType, startedAt: t.now() },
         token,
       )
     ).body;
     for (const [seq, data] of parts.entries()) {
       const meta = { bytes: data.length, sha256: sha256(data) };
-      await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/${seq}/upload-url`, { ...meta, mimeType: MIME }, token);
+      await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/${seq}/upload-url`, { ...meta, mimeType }, token);
       storage.put(chunkStorageKey(t.sessionId, trackId, seq), data);
       await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/${seq}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 }, token);
     }
@@ -311,6 +312,32 @@ describe("recording processing", () => {
       // The first run's files are gone from storage, not just from the list.
       expect(outputKeys()).toHaveLength(2);
       expect(outputKeys().filter((k) => first.includes(k))).toEqual([]);
+    });
+
+    it("publishes a selected MKV archive and keeps the combined MP4 for playback", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "tapry-proc-archive-"));
+      const camera = join(directory, "camera.mp4");
+      execFileSync(ffmpeg, ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+        "-t", "1", "-c:v", "libx264", camera]);
+      const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { archiveEncoder: "libx265", videoQuality: "720p" } })).status).toBe(200);
+      await uploadTrack([media]);
+      await uploadTrack([readFileSync(camera)], { kind: "video", mimeType: "video/mp4" });
+      t.tick(1000);
+      await stop();
+      await runner().drain();
+      expect(await processing()).toBe("ready");
+      const { recordings } = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body;
+      expect(recordings[0].outputs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "combined", fileName: "Combined.mp4", contentType: "video/mp4" }),
+        expect.objectContaining({ kind: "archive", fileName: "Combined archive.mkv", contentType: "video/x-matroska" }),
+      ]));
+      const archive = recordings[0].outputs.find((output: { kind: string }) => output.kind === "archive");
+      const download = await t.hostBrowser.get(`${recordingUrl}/outputs/${archive.id}`);
+      expect(download.status).toBe(302);
+      expect(download.headers.get("location")).toContain("download=Combined%20archive.mkv");
+      const [row] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE id = $1", [archive.id]);
+      expect(storage.objects.get(row!.storage_key)!.data.subarray(0, 4).toString("hex")).toBe("1a45dfa3");
     });
 
     it("publishes opt-in AAC mix and guest downloads without replacing the FLAC files", async () => {

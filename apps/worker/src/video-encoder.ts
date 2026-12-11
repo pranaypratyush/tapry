@@ -1,6 +1,7 @@
 import { FfmpegError, run } from "./ffmpeg.js";
 
 export type VideoEncoder = "libx264" | "h264_nvenc";
+export type ArchiveEncoder = "libx265" | "hevc_nvenc" | "av1_nvenc";
 
 export interface VideoEncoderResult {
   requested: VideoEncoder;
@@ -17,10 +18,19 @@ export class VideoEncodeError extends Error {
 
 export function h264Args(encoder: VideoEncoder, quality: number, maxBitrate?: number): string[] {
   const settings = encoder === "h264_nvenc"
-    ? ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", String(quality), "-b:v", "0"]
+    ? nvencQualityArgs(quality)
     : ["-preset", "veryfast", "-crf", String(quality)];
   const cap = maxBitrate === undefined ? [] : ["-maxrate", String(maxBitrate), "-bufsize", String(maxBitrate * 2)];
   return ["-c:v", encoder, ...settings, ...cap];
+}
+
+/** The archive is encoded to its requested codec even when the browser MP4 uses CPU fallback. */
+export function archiveVideoArgs(encoder: ArchiveEncoder): string[] {
+  return ["-c:v", encoder, ...(encoder === "libx265" ? ["-preset", "fast", "-crf", "24"] : nvencQualityArgs(24))];
+}
+
+function nvencQualityArgs(quality: number): string[] {
+  return ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", String(quality), "-b:v", "0"];
 }
 
 /** Encode an actual frame at a supported recording size to check driver and device access. */

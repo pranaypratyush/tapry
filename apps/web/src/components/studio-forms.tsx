@@ -117,6 +117,7 @@ export function StudioSettingsForm({
     e.preventDefault();
     const f = new FormData(e.currentTarget);
     const combinedLayout = f.get("combinedLayout");
+    const archiveEncoder = f.get("archiveEncoder");
     try {
       await apiFetch(`/studios/${studioId}`, {
         method: "PATCH",
@@ -136,6 +137,7 @@ export function StudioSettingsForm({
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
             aacAudio: f.get("aacAudio") === "on",
+            archiveEncoder: archiveEncoder === "hevc_nvenc" || archiveEncoder === "av1_nvenc" || archiveEncoder === "libx265" ? archiveEncoder : null,
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
           },
@@ -222,6 +224,17 @@ export function StudioSettingsForm({
             label="Names on the combined video"
             help="Each person's name in the corner of their picture. Off: only a person without a camera is named. Per-person files never have names on them. Applies to recordings processed from now on."
           />
+          <Row
+            label={<label htmlFor="archive-encoder">Combined MKV archive</label>}
+            help="Makes an additional download alongside the playable MP4. NVIDIA options require a GPU-enabled worker."
+          >
+            <Select id="archive-encoder" name="archiveEncoder" defaultValue={settings.archiveEncoder ?? ""} className="sm:w-[280px]">
+              <option value="">Off</option>
+              <option value="hevc_nvenc">HEVC (NVIDIA)</option>
+              <option value="av1_nvenc">AV1 (NVIDIA)</option>
+              <option value="libx265">HEVC (x265 CPU)</option>
+            </Select>
+          </Row>
           <Row
             label={<label htmlFor="audio-format">Audio files</label>}
             help="For each person's audio. FLAC is the same sound at about half the size; a few older editors only open WAV. Applies to recordings processed from now on."

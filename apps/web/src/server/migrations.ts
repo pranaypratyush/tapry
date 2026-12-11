@@ -643,4 +643,9 @@ CREATE UNIQUE INDEX youtube_broadcast_destination ON youtube_broadcasts ((true))
 ALTER TABLE outputs DROP CONSTRAINT outputs_kind_check;
 ALTER TABLE outputs ADD CONSTRAINT outputs_kind_check CHECK (kind IN ('audio', 'video', 'screen', 'combined', 'transcript', 'notes', 'clip', 'audio_delivery'));
 `,
+  `
+-- MKV exports are downloadable archives. The combined MP4 remains the source for playback and clips.
+ALTER TABLE outputs DROP CONSTRAINT outputs_kind_check;
+ALTER TABLE outputs ADD CONSTRAINT outputs_kind_check CHECK (kind IN ('audio', 'video', 'screen', 'combined', 'transcript', 'notes', 'clip', 'audio_delivery', 'archive'));
+`,
 ];
