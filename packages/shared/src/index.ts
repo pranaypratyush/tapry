@@ -220,6 +220,7 @@ const settingsFields = {
   /** Also publish standalone AAC downloads for the mix and each person's finished audio. */
   aacAudio: z.boolean(),
   archiveEncoder: z.enum(["hevc_nvenc", "av1_nvenc", "libx265"]).nullable(),
+  archiveQuality: z.enum(["balanced", "high"]),
   /** What guests agree to before joining. Empty: the default text (defaultConsentText). */
   consentText: z.string().trim().max(4000),
 };
@@ -236,6 +237,7 @@ export const studioSettings = z.object({
   audioFormat: settingsFields.audioFormat.default("wav"),
   aacAudio: settingsFields.aacAudio.default(false),
   archiveEncoder: settingsFields.archiveEncoder.default(null),
+  archiveQuality: settingsFields.archiveQuality.default("balanced"),
   frameRate: settingsFields.frameRate.default("30"),
   deleteAfterDays: settingsFields.deleteAfterDays.default(null),
   nameLabels: settingsFields.nameLabels.default(true),

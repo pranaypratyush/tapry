@@ -25,8 +25,9 @@ export function h264Args(encoder: VideoEncoder, quality: number, maxBitrate?: nu
 }
 
 /** The archive is encoded to its requested codec even when the browser MP4 uses CPU fallback. */
-export function archiveVideoArgs(encoder: ArchiveEncoder): string[] {
-  return ["-c:v", encoder, ...(encoder === "libx265" ? ["-preset", "fast", "-crf", "24"] : nvencQualityArgs(24))];
+export function archiveVideoArgs(encoder: ArchiveEncoder, quality: "balanced" | "high" = "balanced"): string[] {
+  const value = quality === "high" ? 18 : 24;
+  return ["-c:v", encoder, ...(encoder === "libx265" ? ["-preset", "fast", "-crf", String(value)] : nvencQualityArgs(value))];
 }
 
 function nvencQualityArgs(quality: number): string[] {

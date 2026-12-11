@@ -111,13 +111,15 @@ export function StudioSettingsForm({
   const router = useRouter();
   const [quality, setQuality] = useState<QualityChoice>(settings.audioOnly ? "audio" : settings.videoQuality);
   const [guests, setGuests] = useState(settings.maxGuests);
+  const [archiveEncoder, setArchiveEncoder] = useState(settings.archiveEncoder ?? "");
+  const [archiveQuality, setArchiveQuality] = useState(settings.archiveQuality);
   const [status, setStatus] = useState<{ tone: "ok" | "danger"; text: string } | null>(null);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
     const combinedLayout = f.get("combinedLayout");
-    const archiveEncoder = f.get("archiveEncoder");
+
     try {
       await apiFetch(`/studios/${studioId}`, {
         method: "PATCH",
@@ -137,6 +139,7 @@ export function StudioSettingsForm({
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
             aacAudio: f.get("aacAudio") === "on",
+            archiveQuality,
             archiveEncoder: archiveEncoder === "hevc_nvenc" || archiveEncoder === "av1_nvenc" || archiveEncoder === "libx265" ? archiveEncoder : null,
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
@@ -228,13 +231,19 @@ export function StudioSettingsForm({
             label={<label htmlFor="archive-encoder">Combined MKV archive</label>}
             help="Makes an additional download alongside the playable MP4. NVIDIA options require a GPU-enabled worker."
           >
-            <Select id="archive-encoder" name="archiveEncoder" defaultValue={settings.archiveEncoder ?? ""} className="sm:w-[280px]">
+            <Select id="archive-encoder" name="archiveEncoder" value={archiveEncoder} onChange={(e) => setArchiveEncoder(e.target.value)} className="sm:w-[280px]">
               <option value="">Off</option>
               <option value="hevc_nvenc">HEVC (NVIDIA)</option>
               <option value="av1_nvenc">AV1 (NVIDIA)</option>
               <option value="libx265">HEVC (x265 CPU)</option>
             </Select>
           </Row>
+          {archiveEncoder && <Row label={<label htmlFor="archive-quality">Archive quality</label>} help="High quality produces larger archive files. Applies to recordings processed from now on.">
+            <Select id="archive-quality" name="archiveQuality" value={archiveQuality} onChange={(e) => setArchiveQuality(e.target.value as "balanced" | "high")} className="sm:w-[280px]">
+              <option value="balanced">Balanced</option>
+              <option value="high">High quality</option>
+            </Select>
+          </Row>}
           <Row
             label={<label htmlFor="audio-format">Audio files</label>}
             help="For each person's audio. FLAC is the same sound at about half the size; a few older editors only open WAV. Applies to recordings processed from now on."

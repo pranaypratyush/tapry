@@ -140,6 +140,7 @@ describe("studios", () => {
       audioFormat: "wav",
       aacAudio: false,
       archiveEncoder: null,
+      archiveQuality: "balanced",
       frameRate: "30",
       deleteAfterDays: null,
       nameLabels: true,
@@ -149,8 +150,8 @@ describe("studios", () => {
 
     const withAac = await browser.patch(`/studios/${id}`, { settings: { aacAudio: true } });
     expect(withAac.body.settings).toMatchObject({ aacAudio: true, audioFormat: "wav" });
-    const withArchiveEncoder = await browser.patch(`/studios/${id}`, { settings: { archiveEncoder: "av1_nvenc" } });
-    expect(withArchiveEncoder.body.settings).toMatchObject({ archiveEncoder: "av1_nvenc" });
+    const withArchiveEncoder = await browser.patch(`/studios/${id}`, { settings: { archiveEncoder: "av1_nvenc", archiveQuality: "high" } });
+    expect(withArchiveEncoder.body.settings).toMatchObject({ archiveEncoder: "av1_nvenc", archiveQuality: "high" });
     expect((await browser.patch(`/studios/${id}`, { settings: { maxGuests: 50 } })).status).toBe(400);
     expect((await browser.get("/studios")).body.studios.map((s: { id: string }) => s.id)).toEqual([id]);
   });

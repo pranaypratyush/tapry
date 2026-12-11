@@ -94,6 +94,7 @@ export interface PipelineOptions {
   onVideoEncoder?: (result: VideoEncoderResult) => void;
   /** Produce a combined MKV companion to the browser MP4. A requested video archive must succeed. */
   archiveEncoder?: ArchiveEncoder;
+  archiveQuality?: "balanced" | "high";
   /** Frames a second of every video file. Left out: 30. */
   frameRate?: FrameRate;
   /** Per ffmpeg invocation. Default: 10× real time, at least 2 minutes. */
@@ -1371,7 +1372,7 @@ async function renderCombined(
   const audioOutput = (label: string) => mixAudio ? ["-map", `[${label}]`, "-c:a", "aac", "-b:a", "192k"] : [];
   const archiveArgs = archive ? [
     "-map", "[v_archive]", ...audioOutput("a_archive"), "-t", duration,
-    ...archiveVideoArgs(archive), "-r", rate(opts), "-pix_fmt", "yuv420p", "-f", "matroska", archivePath,
+    ...archiveVideoArgs(archive, opts.archiveQuality), "-r", rate(opts), "-pix_fmt", "yuv420p", "-f", "matroska", archivePath,
   ] : [];
   if (archive) {
     // A single compositor feeds both encoders. The MKV is never read from the finished MP4.
