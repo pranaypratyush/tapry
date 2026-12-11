@@ -1,14 +1,9 @@
-# Fork-owned releases are dispatched from podcast and use a distinct tag namespace.
-# Images are published with version tags; the run summary records immutable digests.
+# Fork releases use a separate tag namespace and never invoke upstream's v*.*.* workflow.
 name: Fork release
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Release version, without the fork- prefix (for example 0.3.0)
-        required: true
-        type: string
+  push:
+    tags: ["fork-v*.*.*"]
 
 permissions:
   contents: read
@@ -16,17 +11,21 @@ permissions:
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/podcast'
+    if: github.repository == 'pranaypratyush/tapry'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Validate version
-        env:
-          VERSION: ${{ inputs.version }}
+        with:
+          fetch-depth: 0
+      - name: Validate tag and fork ancestry
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(node -p 'require("./package.json").version')" = "$VERSION"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#fork-v}"
+          [[ "$GITHUB_REF_NAME" =~ ^fork-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch origin podcast:refs/remotes/origin/podcast
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/podcast
+          test "$(node -p 'require("./package.json").version')" = "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "IMAGES=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -56,6 +55,19 @@ jobs:
           push: true
           tags: ${{ env.IMAGES }}/tapry-caddy:fork-${{ env.VERSION }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Publish NVIDIA worker image
+        id: worker
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/docker/web.Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            TAPRY_VERSION=${{ env.VERSION }}
+            RUNTIME_IMAGE=node:22-trixie-slim
+          push: true
+          tags: ${{ env.IMAGES }}/tapry-nvidia-worker:fork-${{ env.VERSION }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
       - name: Record immutable image references
         run: |
           {
@@ -63,4 +75,5 @@ jobs:
             echo
             echo "- Web: \`${IMAGES}/tapry-web@${{ steps.web.outputs.digest }}\`"
             echo "- Caddy: \`${IMAGES}/tapry-caddy@${{ steps.caddy.outputs.digest }}\`"
+            echo "- NVIDIA worker: \`${IMAGES}/tapry-nvidia-worker@${{ steps.worker.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
