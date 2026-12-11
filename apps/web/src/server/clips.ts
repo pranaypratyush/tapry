@@ -33,10 +33,9 @@ export class ClipsService {
   ) {}
 
   private async recording(user: User, studioId: string, recordingId: string) {
-    const [rec] = await this.db.query<{ processing: string; transcript: string; started_at: number; stopped_at: number | null; source: string | null; source_name: string | null; cameras: number; clips: number }>(
+    const [rec] = await this.db.query<{ processing: string; transcript: string; started_at: number; stopped_at: number | null; source_type: string | null; cameras: number; clips: number }>(
       `SELECT r.processing, r.transcript, r.started_at, r.stopped_at,
-              (SELECT o.id FROM outputs o WHERE o.recording_id = r.id AND o.kind = 'combined' LIMIT 1) AS source,
-              (SELECT o.file_name FROM outputs o WHERE o.recording_id = r.id AND o.kind = 'combined' LIMIT 1) AS source_name,
+              (SELECT o.content_type FROM outputs o WHERE o.recording_id = r.id AND o.kind = 'combined' LIMIT 1) AS source_type,
               (SELECT count(*)::int FROM outputs o WHERE o.recording_id = r.id AND o.kind = 'video') AS cameras,
               (SELECT count(*)::int FROM clips c WHERE c.recording_id = r.id) AS clips
        FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
@@ -49,7 +48,7 @@ export class ClipsService {
 
   async create(user: User, studioId: string, recordingId: string, body: { startMs: number; endMs: number; title?: string; shape?: ClipShape; captions?: boolean }): Promise<Clip> {
     const rec = await this.recording(user, studioId, recordingId);
-    if (rec.processing !== "ready" || !rec.source || rec.stopped_at === null) throw new ApiError(409, "not_ready", "Clips are cut once the recording's files are ready");
+    if (rec.processing !== "ready" || !rec.source_type || rec.stopped_at === null) throw new ApiError(409, "not_ready", "Clips are cut once the recording's files are ready");
     const length = Number(rec.stopped_at) - Number(rec.started_at);
     const startMs = Math.max(0, Math.round(body.startMs));
     const endMs = Math.min(length, Math.round(body.endMs));
@@ -58,7 +57,7 @@ export class ClipsService {
     if (rec.clips >= MAX_CLIPS) throw new ApiError(429, "too_many_clips", "This recording has all the clips it can hold. Delete one first.");
     const shape = body.shape ?? "wide";
     const captions = body.captions ?? false;
-    const hasPicture = !!rec.source_name?.toLowerCase().endsWith(".mp4");
+    const hasPicture = rec.source_type.startsWith("video/");
     if (shape !== "wide" && rec.cameras === 0) throw new ApiError(400, "no_cameras", "Square and vertical clips are built from people's cameras, and nobody had one on in this recording.");
     if (captions && !hasPicture) throw new ApiError(400, "no_picture", "Captions are written on the picture, and this recording has none.");
     if (captions && rec.transcript !== "ready") throw new ApiError(409, "no_transcript", "Captions come from the transcript, and this recording doesn't have one yet.");
