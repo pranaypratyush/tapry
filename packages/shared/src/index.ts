@@ -212,7 +212,7 @@ const settingsFields = {
   /** Write each person's name on their picture in the combined video. (A tile with no camera always carries its name: there is nothing else on it.) */
   nameLabels: z.boolean(),
   /** The combined video: everyone side by side throughout, or full frame on whoever is speaking (the grid while several talk or nobody does). */
-  combinedLayout: z.enum(["grid", "speaker"]),
+  combinedLayout: z.enum(["grid", "speaker", "speaker-panel"]),
   /** Guests can download their own recording (their WAV, and MP4 with a camera) from the end screen. */
   guestDownloads: z.boolean(),
   /** Per-person audio (and the mix of an audio-only recording): WAV opens anywhere, FLAC is lossless at about half the size. */

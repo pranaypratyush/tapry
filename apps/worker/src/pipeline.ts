@@ -5,7 +5,7 @@ import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises
 import { join } from "node:path";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
-import { FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
+import { FfmpegError, filterGraphArgs, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
 
 export interface TrackInput {
   trackId: string;
@@ -98,7 +98,7 @@ export interface PipelineOptions {
    * The combined video: everyone side by side throughout ("grid", the default), or the person
    * who has the floor full frame and the grid while several talk or nobody does ("speaker").
    */
-  combinedLayout?: "grid" | "speaker";
+  combinedLayout?: "grid" | "speaker" | "speaker-panel";
   /** A PNG to put in the top-right corner of the combined video (the studio's logo). */
   logoPath?: string;
   /** Level every person's audio, and the combined mix, to this target. Unset or null: left as recorded. */
@@ -1116,6 +1116,7 @@ async function renderCombined(
   const filters: string[] = [`color=c=black:s=1920x1080:r=${rate(opts)}:d=${duration}[base]`];
   const audioLabels: string[] = [];
   const voices: string[] = [];
+  const videoInputs = new Map<string, number>();
   let input = 0;
   let canvas = "base";
 
@@ -1134,6 +1135,7 @@ async function renderCombined(
     const label = font && wanted ? await nameLabel(fontForName(name, font, wide), name, tile, !video, join(opts.workDir, `label-${i}.txt`)) : "";
     if (video) {
       args.push("-i", video.path);
+      videoInputs.set(pid, input);
       filters.push(
         `[${input}:v]scale=${tile.w}:${tile.h}:force_original_aspect_ratio=decrease,` +
           `pad=${tile.w}:${tile.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}[t${i}]`,
@@ -1149,27 +1151,51 @@ async function renderCombined(
   // Follows the speaker: whoever has the floor fills the frame; the grid stays under it for the
   // rest. Worked out from each person's own audio, so it needs no transcript. If it can't be
   // worked out, the video is the grid: never a reason to fail.
-  if (opts.combinedLayout === "speaker" && participants.length >= 2) {
+  const panel = opts.combinedLayout === "speaker-panel";
+  if ((panel || opts.combinedLayout === "speaker") && participants.length >= 2) {
     const durationS = opts.durationMs / 1000;
     const speech = new Map<string, Interval[]>();
     const withCamera = new Set<string>();
     for (const pid of participants) {
       const audio = rendered.find((o) => o.participantId === pid && o.kind === "audio" && !o.original);
-      if (rendered.some((o) => o.participantId === pid && o.kind === "video")) withCamera.add(pid);
+      if (videoInputs.has(pid)) withCamera.add(pid);
       speech.set(pid, audio ? await detectSpeech(opts.ffmpeg, audio.path, durationS, timeoutMs).catch(() => []) : []);
     }
     const shots = speakerShots(speech, durationS, withCamera);
-    const full = { w: 1920, h: 1080 };
+    const full = panel ? { w: 1600, h: 900 } : { w: 1920, h: 1080 };
     for (const [k, pid] of [...new Set(shots.map((s) => s.id))].entries()) {
-      const video = rendered.find((o) => o.participantId === pid && o.kind === "video")!;
       const name = tracks.find((t) => t.participantId === pid)!.participantName;
       const when = shots.filter((s) => s.id === pid).map((s) => `between(t,${num(s.start)},${num(s.end)})`).join("+");
       const label = font && opts.nameLabels !== false ? await nameLabel(fontForName(name, font, wide), name, full, false, join(opts.workDir, `label-full-${k}.txt`)) : "";
-      args.push("-i", video.path);
-      filters.push(`[${input}:v]scale=${full.w}:${full.h}:force_original_aspect_ratio=decrease,pad=${full.w}:${full.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}[f${k}]`);
+      const stage = panel ? ",pad=1920:1080:(ow-iw)/2:0:black" : "";
+      filters.push(`[${videoInputs.get(pid)}:v]scale=${full.w}:${full.h}:force_original_aspect_ratio=decrease,pad=${full.w}:${full.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}${stage}[f${k}]`);
       filters.push(`[${canvas}][f${k}]overlay=x=0:y=0:shortest=0:enable='${when}'[cf${k}]`);
       canvas = `cf${k}`;
-      input++;
+    }
+    if (panel && shots.length > 0) {
+      // Every guest keeps the same thumbnail slot as the featured speaker changes.
+      const when = shots.map((s) => `between(t,${num(s.start)},${num(s.end)})`).join("+");
+      const width = Math.floor(Math.min(320, 1920 / participants.length) / 2) * 2;
+      const height = Math.floor((width * 9) / 32) * 2;
+      const left = Math.floor((1920 - width * participants.length) / 2);
+      const top = Math.floor((180 - height) / 2);
+      let strip = "panel-base";
+      filters.push(`color=c=black:s=1920x180:r=${rate(opts)}:d=${duration}[${strip}]`);
+      for (const [i, pid] of participants.entries()) {
+        const source = videoInputs.get(pid);
+        const name = tracks.find((t) => t.participantId === pid)!.participantName;
+        const label = font && (opts.nameLabels !== false || source === undefined)
+          ? await nameLabel(fontForName(name, font, wide), name, { w: width, h: height }, source === undefined, join(opts.workDir, `label-panel-${i}.txt`))
+          : "";
+        const tile = source === undefined
+          ? `color=c=${TILE_BG}:s=${width}x${height}:r=${rate(opts)}:d=${duration}`
+          : `[${source}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1`;
+        filters.push(`${tile}${label}[panel${i}]`);
+        filters.push(`[${strip}][panel${i}]overlay=x=${left + width * i}:y=${top}:shortest=0[cpanel${i}]`);
+        strip = `cpanel${i}`;
+      }
+      filters.push(`[${canvas}][${strip}]overlay=x=0:y=900:shortest=0:enable='${when}'[featured-panel]`);
+      canvas = "featured-panel";
     }
   }
   // While someone shares their screen it fills the frame, with their camera small in a corner;
@@ -1234,9 +1260,10 @@ async function renderCombined(
   }
 
   const path = join(opts.workDir, "combined.mp4");
+  const graphArgs = await filterGraphArgs(filters.join(";"), join(opts.workDir, "combined.filtergraph"));
   await run(
     opts.ffmpeg,
-    ["-y", "-hide_banner", "-nostdin", ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
+    ["-y", "-hide_banner", "-nostdin", ...args, ...graphArgs, "-map", `[${canvas}]`,
       ...(mixAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
       "-t", duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],

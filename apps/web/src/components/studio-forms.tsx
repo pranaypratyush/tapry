@@ -116,6 +116,7 @@ export function StudioSettingsForm({
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    const combinedLayout = f.get("combinedLayout");
     try {
       await apiFetch(`/studios/${studioId}`, {
         method: "PATCH",
@@ -130,7 +131,7 @@ export function StudioSettingsForm({
             echoCancellation: f.get("echoCancellation") === "on",
             levelLoudness: f.get("levelLoudness") === "on",
             nameLabels: f.get("nameLabels") === "on",
-            combinedLayout: f.get("combinedLayout") === "speaker" ? "speaker" : "grid",
+            combinedLayout: combinedLayout === "speaker" || combinedLayout === "speaker-panel" ? combinedLayout : "grid",
             guestDownloads: f.get("guestDownloads") === "on",
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
@@ -206,11 +207,12 @@ export function StudioSettingsForm({
           />
           <Row
             label={<label htmlFor="combined-layout">Combined video</label>}
-            help="One video of everyone, made after each recording. Following the speaker shows whoever is talking full frame, and everyone side by side while several talk or nobody does; it is new, so check the result before you publish it. Applies to recordings processed from now on."
+            help="One video of everyone, made after each recording. Speaker layouts return to the grid during extended silence or overlapping speech. Applies to recordings processed from now on."
           >
             <Select id="combined-layout" name="combinedLayout" defaultValue={settings.combinedLayout} className="sm:w-[280px]">
               <option value="grid">Everyone side by side</option>
               <option value="speaker">Follows the speaker (beta)</option>
+              <option value="speaker-panel">Speaker with panel (beta)</option>
             </Select>
           </Row>
           <SwitchRow
