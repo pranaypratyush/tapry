@@ -649,4 +649,6 @@ ALTER TABLE outputs DROP CONSTRAINT outputs_kind_check;
 ALTER TABLE outputs ADD CONSTRAINT outputs_kind_check CHECK (kind IN ('audio', 'video', 'screen', 'combined', 'transcript', 'notes', 'clip', 'audio_delivery', 'archive'));
 `,
   `ALTER TABLE recordings ADD COLUMN published_waiting_tracks jsonb;`,
+  `-- Null for legacy recordings: use current studio settings until the next enqueue.
+ALTER TABLE recordings ADD COLUMN archive_profile jsonb;`,
 ];
