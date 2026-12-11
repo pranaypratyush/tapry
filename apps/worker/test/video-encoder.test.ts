@@ -41,7 +41,7 @@ describe.skipIf(!hasFfmpeg)("H.264 pipeline encoder selection", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
-  async function fixture(name: string, failOn: "probe" | "combined" | null = null) {
+  async function fixture(name: string, failOn: "probe" | "combined" | "decode" | null = null) {
     const log = join(dir, `${name}.jsonl`);
     const bin = join(dir, `${name}.cjs`);
     // GPU availability and device failure are inputs to this fixture. All output files are
@@ -52,6 +52,10 @@ const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 const encoder = args.indexOf("h264_nvenc");
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args.includes("-hwaccel")) {
+  if (${JSON.stringify(failOn)} === "decode") process.exit(1);
+  args.splice(args.indexOf("-hwaccel"), 2);
+}
 if (encoder >= 0) {
   const failure = ${JSON.stringify(failOn)};
   const target = args.at(-1);
@@ -136,6 +140,19 @@ process.exit(result.status ?? 1);
     expect(outputFiles[2]).not.toContain("-crf");
     expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "h264_nvenc" }]);
     await expectPlayableVideo(outputs[1]!.path);
+    await expectPlayableVideo(outputs[2]!.path);
+  });
+
+  it("retries failed CUDA decode with the selected encoder and produces playable output", async () => {
+    const { opts, encoders, commands } = await fixture("decode-failure", "decode");
+    const outputs = await renderRecording(tracks, { ...opts, videoEncoder: "h264_nvenc", videoHwaccel: "cuda" });
+    const calls = (await commands()).filter((args) => args.at(-1)?.endsWith("/combined.mp4"));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(expect.arrayContaining(["-hwaccel", "cuda", "h264_nvenc"]));
+    expect(calls[1]).not.toContain("-hwaccel");
+    expect(calls[1]).toContain("h264_nvenc");
+    expect(calls[0]!.slice(calls[0]!.indexOf("-filter_complex_script"))).toEqual(calls[1]!.slice(calls[1]!.indexOf("-filter_complex_script")));
+    expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "h264_nvenc" }]);
     await expectPlayableVideo(outputs[2]!.path);
   });
 

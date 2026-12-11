@@ -45,6 +45,7 @@ const env = z.object({
   RAW_RETENTION_DAYS: unsetIfEmpty(z.coerce.number().min(0).max(3650)),
   FFMPEG_PATH: z.string().default("ffmpeg"),
   FFPROBE_PATH: z.string().default("ffprobe"),
+  VIDEO_HWACCEL: z.enum(["none", "cuda"]).default("none"),
   VIDEO_ENCODER: z.enum(["libx264", "h264_nvenc"]).default("libx264"),
   /** Transcripts: set WHISPER_MODEL (a whisper.cpp ggml model file) to turn them on. */
   WHISPER_PATH: z.string().default("whisper-cli"),
@@ -156,6 +157,7 @@ export interface WorkerConfig {
   ffmpeg: string;
   ffprobe: string;
   videoEncoder?: VideoEncoder;
+  videoHwaccel?: "none" | "cuda";
   whisper?: { whisper: string; model: string; vadModel?: string; threads: number };
   /** AI notes: the models this server may use (see notes.ts). */
   notes?: { local?: { url: string; model: string }; outside?: { apiKey: string; model: string } };
@@ -236,6 +238,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
       ffmpeg: cfg.FFMPEG_PATH,
       ffprobe: cfg.FFPROBE_PATH,
       videoEncoder: cfg.VIDEO_ENCODER,
+      videoHwaccel: cfg.VIDEO_HWACCEL,
       whisper: cfg.WHISPER_MODEL
         ? { whisper: cfg.WHISPER_PATH, model: cfg.WHISPER_MODEL, vadModel: cfg.WHISPER_VAD_MODEL, threads: cfg.WHISPER_THREADS }
         : undefined,

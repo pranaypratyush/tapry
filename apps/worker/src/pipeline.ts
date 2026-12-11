@@ -89,6 +89,7 @@ export interface PipelineOptions {
   videoQuality: VideoQuality;
   /** Final H.264 encoder. NVENC falls back to a fresh CPU render if unavailable or if an encode fails. */
   videoEncoder?: VideoEncoder;
+  videoHwaccel?: "none" | "cuda";
   /** Encoder used for the completed video files. Omitted for audio-only output. */
   onVideoEncoder?: (result: VideoEncoderResult) => void;
   /** Produce a combined MKV companion to the browser MP4. A requested video archive must succeed. */
@@ -1210,6 +1211,14 @@ async function renderCombined(
   const tiles = gridLayout(participants.length);
   const duration = sec(opts.durationMs);
   const args: string[] = [];
+  const acceleratedInputs: number[] = [];
+  const addVideoInput = (path: string) => {
+    if (opts.videoHwaccel === "cuda" && encoder === "h264_nvenc") {
+      acceleratedInputs.push(args.length);
+      args.push("-hwaccel", "cuda");
+    }
+    args.push("-i", path);
+  };
   const filters: string[] = [`color=c=black:s=1920x1080:r=${rate(opts)}:d=${duration}[base]`];
   const audioLabels: string[] = [];
   const voices: string[] = [];
@@ -1231,7 +1240,7 @@ async function renderCombined(
     const wanted = opts.nameLabels !== false || !video;
     const label = font && wanted ? await nameLabel(fontForName(name, font, wide), name, tile, !video, join(opts.workDir, `label-${i}.txt`)) : "";
     if (video) {
-      args.push("-i", video.path);
+      addVideoInput(video.path);
       videoInputs.set(pid, input);
       filters.push(
         `[${input}:v]scale=${tile.w}:${tile.h}:force_original_aspect_ratio=decrease,` +
@@ -1299,14 +1308,14 @@ async function renderCombined(
   // the grid is back when they stop. (The screen's file is black outside those times.)
   for (const [j, screen] of rendered.filter((o) => o.kind === "screen" && o.intervals?.length).entries()) {
     const when = screen.intervals!.map(([a, b]) => `between(t,${num(a)},${num(b)})`).join("+");
-    args.push("-i", screen.path);
+    addVideoInput(screen.path);
     filters.push(`[${input}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[s${j}]`);
     filters.push(`[${canvas}][s${j}]overlay=x=0:y=0:shortest=0:enable='${when}'[cs${j}]`);
     canvas = `cs${j}`;
     input++;
     const camera = rendered.find((o) => o.participantId === screen.participantId && o.kind === "video");
     if (camera) {
-      args.push("-i", camera.path);
+      addVideoInput(camera.path);
       filters.push(`[${input}:v]scale=${PIP.w}:${PIP.h}:force_original_aspect_ratio=decrease,pad=${PIP.w}:${PIP.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1[p${j}]`);
       filters.push(`[${canvas}][p${j}]overlay=x=${1920 - PIP.w - PIP.margin}:y=${1080 - PIP.h - PIP.margin}:shortest=0:enable='${when}'[cp${j}]`);
       canvas = `cp${j}`;
@@ -1370,15 +1379,21 @@ async function renderCombined(
     if (mixAudio) filters.push("[a]asplit=2[a_browser][a_archive]");
   }
   const graphArgs = await filterGraphArgs(filters.join(";"), join(opts.workDir, "combined.filtergraph"));
-  await runVideo(
-    opts.ffmpeg,
-    ["-y", "-hide_banner", "-nostdin", ...args, ...graphArgs,
+  const prefix = ["-y", "-hide_banner", "-nostdin"];
+  const compositeArgs = [...prefix, ...args, ...graphArgs,
       "-map", archive ? "[v_browser]" : `[${canvas}]`, ...audioOutput(archive ? "a_browser" : "a"),
       "-t", duration, ...h264Args(encoder, 23), "-r", rate(opts),
-      "-pix_fmt", "yuv420p", "-movflags", "+faststart", path, ...archiveArgs],
-    encoder, timeoutMs,
-
-  );
+      "-pix_fmt", "yuv420p", "-movflags", "+faststart", path, ...archiveArgs];
+  try {
+    await runVideo(opts.ffmpeg, compositeArgs, encoder, timeoutMs);
+  } catch (err) {
+    if (!acceleratedInputs.length || !(err instanceof FfmpegError || err instanceof VideoEncodeError)) throw err;
+    console.warn("CUDA composite render failed; retrying with software decoding");
+    await Promise.all([rm(path, { force: true }), rm(archivePath, { force: true })]);
+    const softwareArgs = [...compositeArgs];
+    for (const index of acceleratedInputs.reverse()) softwareArgs.splice(index + prefix.length, 2);
+    await runVideo(opts.ffmpeg, softwareArgs, encoder, timeoutMs);
+  }
   const gain = gainDb === undefined ? {} : { gainDb };
   if (!archive) {
     return [{ kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",

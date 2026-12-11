@@ -271,3 +271,5 @@ the broadcast in Tapry and verify it has ended in YouTube Live Control Room.
 If the key has already been removed while a feed is active, end the feed in
 YouTube and restore the previous Tapry configuration long enough for it to
 reconcile the existing broadcast.
+
+The NVIDIA Compose override enables CUDA decoding for aligned composite video inputs. Set `VIDEO_HWACCEL=none` to disable it; the default without the override is `none`.

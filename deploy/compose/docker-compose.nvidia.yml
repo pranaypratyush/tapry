@@ -10,6 +10,7 @@ services:
     image: ${TAPRY_IMAGES:-tapry}/tapry-nvidia-worker:${TAPRY_VERSION:-local}
     environment:
       VIDEO_ENCODER: h264_nvenc
+      VIDEO_HWACCEL: ${VIDEO_HWACCEL:-cuda}
       NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
     deploy:
       resources:

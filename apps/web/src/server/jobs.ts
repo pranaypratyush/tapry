@@ -60,6 +60,7 @@ export interface JobRunnerOptions {
   ffmpeg: string;
   ffprobe: string;
   videoEncoder?: VideoEncoder;
+  videoHwaccel?: "none" | "cuda";
   /** How often to look for work when nothing kicked us. */
   pollMs?: number;
   maxAttempts?: number;
@@ -1042,6 +1043,7 @@ export class JobRunner {
       ffmpeg: this.opts.ffmpeg,
       ffprobe: this.opts.ffprobe,
       videoEncoder: this.opts.videoEncoder,
+      videoHwaccel: this.opts.videoHwaccel,
       onVideoEncoder: ({ requested, actual, fallback }) => {
         if (requested !== "libx264") console.info(`[worker] ${rec.id}: video encoder ${actual}${fallback ? ` (${fallback})` : ""}`);
       },
