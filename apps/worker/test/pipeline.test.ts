@@ -21,6 +21,7 @@ import {
   PODCAST_LOUDNESS,
   renderRecording,
   type FilterFailure,
+  type PipelineOptions,
   type SkippedTrack,
   type TrackInput,
   VIDEO_MAX_BITRATE,
@@ -559,22 +560,22 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
 
   it("follows the speaker: full frame on whoever has the floor, the grid in between", async () => {
     // Two people with cameras: the host talks from 0.5 to 5 s, the guest from 7 to 11.5 s, then nobody.
-    const voice = async (name: string, from: number, to: number) => {
+    const voice = async (name: string, color: string, from: number, to: number) => {
       const file = join(dir, `${name}.webm`);
-      await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=16",
+      await run(ffmpeg, ["-y", "-f", "lavfi", "-i", `color=${color}:size=640x360:rate=24:duration=16`,
         "-f", "lavfi", "-i", `sine=frequency=330:sample_rate=48000:duration=16,volume='if(between(t,${from},${to}),4,0)':eval=frame`,
         "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "400k", "-c:a", "libopus", "-shortest", file]);
       return file;
     };
-    const host = await voice("speaks-first", 0.5, 5);
-    const guest = await voice("speaks-second", 7, 11.5);
+    const host = await voice("speaks-first", "red", 0.5, 5);
+    const guest = await voice("speaks-second", "cyan", 7, 11.5);
     const people: TrackInput[] = [
       { trackId: "trk_hv", participantId: "par_1", participantName: "Host", kind: "video", rawPath: host, offsetMs: 0 },
       { trackId: "trk_ha", participantId: "par_1", participantName: "Host", kind: "audio", rawPath: host, offsetMs: 0 },
       { trackId: "trk_gv", participantId: "par_2", participantName: "Guest", kind: "video", rawPath: guest, offsetMs: 0 },
       { trackId: "trk_ga", participantId: "par_2", participantName: "Guest", kind: "audio", rawPath: guest, offsetMs: 0 },
     ];
-    const render = async (combinedLayout: "grid" | "speaker") =>
+    const render = async (combinedLayout: PipelineOptions["combinedLayout"]) =>
       (await renderRecording(people, { ffmpeg, ffprobe, workDir: join(dir, `layout-${combinedLayout}`), durationMs: 16_000, videoQuality: "720p", font: null, combinedLayout })).find(
         (o) => o.kind === "combined",
       )!.path;
@@ -590,6 +591,19 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     expect(topBand(speaker, 3), "the host has the floor").toBeGreaterThan(60);
     expect(topBand(speaker, 9), "the guest has the floor").toBeGreaterThan(60);
     expect(topBand(speaker, 15), "nobody is talking: everyone").toBeLessThan(25);
+    const panel = await render("speaker-panel");
+    const color = (at: number, x: number, y: number) => {
+      const rgb = execFileSync(ffmpeg, ["-v", "error", "-ss", String(at), "-i", panel, "-frames:v", "1",
+        "-vf", `crop=2:2:${x}:${y}`, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+      return rgb[0]! > rgb[1]! ? "red" : rgb[1]! > 200 ? "cyan" : "black";
+    };
+    expect(color(3, 960, 450), "the host fills the stage").toBe("red");
+    expect(color(9, 960, 450), "the guest fills the stage").toBe("cyan");
+    for (const at of [3, 9]) {
+      expect(color(at, 800, 990), "the host thumbnail stays on the left").toBe("red");
+      expect(color(at, 1120, 990), "the guest thumbnail stays on the right").toBe("cyan");
+    }
+    expect(topBand(panel, 15), "nobody is talking: the panel returns to the grid").toBeLessThan(25);
   });
 
   it("puts the studio's logo in the top-right corner of the combined video, small, when given one", async () => {
