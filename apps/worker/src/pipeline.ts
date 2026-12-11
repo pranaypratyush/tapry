@@ -5,7 +5,7 @@ import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises
 import { join } from "node:path";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
-import { FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
+import { FfmpegError, filterGraphArgs, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
 
 export interface TrackInput {
   trackId: string;
@@ -1178,7 +1178,9 @@ async function renderCombined(
       const width = Math.floor(Math.min(320, 1920 / participants.length) / 2) * 2;
       const height = Math.floor((width * 9) / 32) * 2;
       const left = Math.floor((1920 - width * participants.length) / 2);
-      const top = 900 + Math.floor((180 - height) / 2);
+      const top = Math.floor((180 - height) / 2);
+      let strip = "panel-base";
+      filters.push(`color=c=black:s=1920x180:r=${rate(opts)}:d=${duration}[${strip}]`);
       for (const [i, pid] of participants.entries()) {
         const source = videoInputs.get(pid);
         const name = tracks.find((t) => t.participantId === pid)!.participantName;
@@ -1189,9 +1191,11 @@ async function renderCombined(
           ? `color=c=${TILE_BG}:s=${width}x${height}:r=${rate(opts)}:d=${duration}`
           : `[${source}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1`;
         filters.push(`${tile}${label}[panel${i}]`);
-        filters.push(`[${canvas}][panel${i}]overlay=x=${left + width * i}:y=${top}:shortest=0:enable='${when}'[cpanel${i}]`);
-        canvas = `cpanel${i}`;
+        filters.push(`[${strip}][panel${i}]overlay=x=${left + width * i}:y=${top}:shortest=0[cpanel${i}]`);
+        strip = `cpanel${i}`;
       }
+      filters.push(`[${canvas}][${strip}]overlay=x=0:y=900:shortest=0:enable='${when}'[featured-panel]`);
+      canvas = "featured-panel";
     }
   }
   // While someone shares their screen it fills the frame, with their camera small in a corner;
@@ -1256,9 +1260,10 @@ async function renderCombined(
   }
 
   const path = join(opts.workDir, "combined.mp4");
+  const graphArgs = await filterGraphArgs(filters.join(";"), join(opts.workDir, "combined.filtergraph"));
   await run(
     opts.ffmpeg,
-    ["-y", "-hide_banner", "-nostdin", ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
+    ["-y", "-hide_banner", "-nostdin", ...args, ...graphArgs, "-map", `[${canvas}]`,
       ...(mixAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
       "-t", duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
 import { beforeAll, describe, expect, it } from "vitest";
-import { FfmpegError, run } from "../src/ffmpeg.js";
+import { FfmpegError, filterGraphArgs, run } from "../src/ffmpeg.js";
 import {
   alignmentFilters,
   audioCleanFilters,
@@ -604,6 +604,18 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       expect(color(at, 1120, 990), "the guest thumbnail stays on the right").toBe("cyan");
     }
     expect(topBand(panel, 15), "nobody is talking: the panel returns to the grid").toBeLessThan(25);
+  });
+
+  it("passes long filter graphs to FFmpeg without hitting the argument size limit", async () => {
+    const graph = `[0:v]drawbox=x=0:y=0:w=16:h=16:color=white[out]${" ".repeat(128 * 1024)}`;
+    expect(Buffer.byteLength(graph)).toBeGreaterThan(128 * 1024);
+    const script = join(dir, "long.filtergraph");
+    const args = await filterGraphArgs(graph, script);
+    expect(args).toEqual(["-filter_complex_script", script]);
+    const frame = execFileSync(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=black:s=16x16", ...args,
+      "-map", "[out]", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+    expect(frame.length).toBe(16 * 16 * 3);
+    expect(frame[0]).toBeGreaterThan(200);
   });
 
   it("puts the studio's logo in the top-right corner of the combined video, small, when given one", async () => {
