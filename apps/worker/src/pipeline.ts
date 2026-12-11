@@ -95,6 +95,7 @@ export interface PipelineOptions {
   /** Produce a combined MKV companion to the browser MP4. A requested video archive must succeed. */
   archiveEncoder?: ArchiveEncoder;
   archiveQuality?: "balanced" | "high";
+  archiveAudio?: "aac" | "flac" | "opus";
   /** Frames a second of every video file. Left out: 30. */
   frameRate?: FrameRate;
   /** Per ffmpeg invocation. Default: 10× real time, at least 2 minutes. */
@@ -1369,9 +1370,9 @@ async function renderCombined(
   const path = join(opts.workDir, "combined.mp4");
   const archivePath = join(opts.workDir, "combined-archive.mkv");
   const archive = opts.archiveEncoder;
-  const audioOutput = (label: string) => mixAudio ? ["-map", `[${label}]`, "-c:a", "aac", "-b:a", "192k"] : [];
+  const audioOutput = (label: string, codec: "aac" | "flac" | "opus" = "aac") => mixAudio ? ["-map", `[${label}]`, "-c:a", codec === "opus" ? "libopus" : codec, ...(codec === "aac" ? ["-b:a", "192k"] : codec === "opus" ? ["-ar", "48000", "-b:a", "192k"] : ["-ar", "48000", "-sample_fmt", "s32"])] : [];
   const archiveArgs = archive ? [
-    "-map", "[v_archive]", ...audioOutput("a_archive"), "-t", duration,
+    "-map", "[v_archive]", ...audioOutput("a_archive", opts.archiveAudio ?? "aac"), "-t", duration,
     ...archiveVideoArgs(archive, opts.archiveQuality), "-r", rate(opts), "-pix_fmt", "yuv420p", "-f", "matroska", archivePath,
   ] : [];
   if (archive) {
@@ -1401,8 +1402,8 @@ async function renderCombined(
       durationMs: await probeDurationMs(opts.ffprobe, path), ...gain }];
   }
   const [browserDuration, archiveDuration] = await Promise.all([
-    verifyVideoOutput(opts.ffprobe, path, "h264", mixAudio, opts.durationMs, timeoutMs),
-    verifyVideoOutput(opts.ffprobe, archivePath, archive === "av1_nvenc" ? "av1" : "hevc", mixAudio, opts.durationMs, timeoutMs),
+    verifyVideoOutput(opts.ffprobe, path, "h264", mixAudio ? "aac" : null, opts.durationMs, timeoutMs),
+    verifyVideoOutput(opts.ffprobe, archivePath, archive === "av1_nvenc" ? "av1" : "hevc", mixAudio ? opts.archiveAudio ?? "aac" : null, opts.durationMs, timeoutMs),
   ]);
   return [
     { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4", durationMs: browserDuration, ...gain },
@@ -1412,14 +1413,21 @@ async function renderCombined(
 }
 
 /** Verify both required files before returning them to the job that publishes the revision. */
-async function verifyVideoOutput(ffprobe: string, path: string, video: string, audio: boolean, expectedMs: number, timeoutMs: number): Promise<number> {
-  const data = await run(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name:format=duration",
+async function verifyVideoOutput(ffprobe: string, path: string, video: string, audio: string | null, expectedMs: number, timeoutMs: number): Promise<number> {
+  const data = await run(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name,duration:stream_tags=DURATION:format=duration",
     "-of", "json", path], { timeoutMs });
-  const { streams, format } = JSON.parse(data) as { streams?: Array<{ codec_name?: string }>; format?: { duration?: string } };
+  const { streams, format } = JSON.parse(data) as { streams?: Array<{ codec_name?: string; duration?: string; tags?: { DURATION?: string } }>; format?: { duration?: string } };
   const codecs = streams?.map((stream) => stream.codec_name);
   const durationMs = Math.round(Number(format?.duration) * 1000);
+  const audioStream = audio ? streams?.find((stream) => stream.codec_name === audio) : undefined;
+  const taggedDuration = audioStream?.tags?.DURATION;
+  const components = taggedDuration?.split(":").map(Number);
+  const streamSeconds = Number(audioStream?.duration);
+  const audioSeconds = audioStream?.duration && Number.isFinite(streamSeconds) ? streamSeconds : components?.length === 3
+    ? components[0]! * 3600 + components[1]! * 60 + components[2]!
+    : NaN;
   // Allow container padding and output frame rounding without accepting a truncated take.
-  if (!codecs?.includes(video) || (audio && !codecs.includes("aac")) || !Number.isFinite(durationMs) || Math.abs(durationMs - expectedMs) > 150) {
+  if (!codecs?.includes(video) || (audio && (!audioStream || !Number.isFinite(audioSeconds) || Math.abs(audioSeconds * 1000 - expectedMs) > 150)) || !Number.isFinite(durationMs) || Math.abs(durationMs - expectedMs) > 150) {
     throw new Error(`Required combined ${video.toUpperCase()} video output could not be verified`);
   }
   return durationMs;

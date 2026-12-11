@@ -50,7 +50,7 @@ describe.skipIf(!hasX265)("combined MKV companion", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
-  async function loggingEncoder(name: string, replaceArchiveWith?: string, shortenArchive = false) {
+  async function loggingEncoder(name: string, replaceArchiveWith?: string, shortenArchive = false, replaceAudio = false) {
     const log = join(dir, `${name}.jsonl`);
     const bin = join(dir, `${name}.cjs`);
     await writeFile(bin, `#!${process.execPath}
@@ -61,6 +61,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const encoder = args.indexOf("libx265");
 const replacement = ${JSON.stringify(replaceArchiveWith ?? "")};
 if (encoder >= 0 && replacement) args[encoder] = replacement;
+if (encoder >= 0 && ${replaceAudio}) args[args.lastIndexOf("flac")] = "aac";
 if (encoder >= 0 && ${shortenArchive}) args[args.lastIndexOf("-t") + 1] = "0.4";
 const result = spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" });
 process.exit(result.status ?? 1);
@@ -72,8 +73,8 @@ process.exit(result.status ?? 1);
 
   async function inspectOutput(path: string) {
     const json = await run(ffprobe, ["-v", "error", "-show_entries",
-      "stream=codec_name:format=format_name,duration", "-of", "json", path]);
-    return JSON.parse(json) as { streams: Array<{ codec_name: string }>; format: { format_name: string; duration: string } };
+      "stream=codec_name,sample_rate:format=format_name,duration", "-of", "json", path]);
+    return JSON.parse(json) as { streams: Array<{ codec_name: string; sample_rate?: string }>; format: { format_name: string; duration: string } };
   }
 
   it("writes independently encoded H.264 MP4 and HEVC/AAC MKV from one composition", async () => {
@@ -93,9 +94,22 @@ process.exit(result.status ?? 1);
     const archiveMedia = await inspectOutput(archive!.path);
     expect(browserMedia.streams.map((stream) => stream.codec_name)).toEqual(["h264", "aac"]);
     expect(archiveMedia.streams.map((stream) => stream.codec_name)).toEqual(["hevc", "aac"]);
+    expect(archiveMedia.streams[1]!.sample_rate).toBe("48000");
     expect(archiveMedia.format.format_name).toContain("matroska");
     expect(Math.abs(Number(browserMedia.format.duration) - Number(archiveMedia.format.duration))).toBeLessThan(0.1);
     await run(ffmpeg, ["-v", "error", "-i", archive!.path, "-f", "null", "-"]);
+  });
+
+  it.each(["flac", "opus"] as const)("writes %s audio only in the archive", async (codec) => {
+    const files = await renderRecording(tracks, { ...options(`audio-${codec}`), archiveAudio: codec });
+    const browser = files.find((file) => file.kind === "combined")!;
+    const archive = files.find((file) => file.kind === "archive")!;
+    expect((await inspectOutput(browser.path)).streams.map((stream) => stream.codec_name)).toEqual(["h264", "aac"]);
+    const media = await inspectOutput(archive.path);
+    expect(media.streams.map((stream) => stream.codec_name)).toEqual(["hevc", codec]);
+    expect(media.streams[1]!.sample_rate).toBe("48000");
+    expect(Math.abs(Number(media.format.duration) - 1)).toBeLessThan(0.15);
+    await run(ffmpeg, ["-v", "error", "-i", archive.path, "-f", "null", "-"]);
   });
 
   it("rejects a required archive when the encoder fails or silently emits another codec", async () => {
@@ -106,6 +120,9 @@ process.exit(result.status ?? 1);
     })).rejects.toThrow("exited with");
     const wrongCodec = await loggingEncoder("archive-wrong-codec", "libx264");
     await expect(renderRecording(tracks, { ...options("archive-wrong-codec"), ffmpeg: wrongCodec.bin }))
+      .rejects.toThrow("Required combined HEVC video output could not be verified");
+    const wrongAudio = await loggingEncoder("archive-wrong-audio", undefined, false, true);
+    await expect(renderRecording(tracks, { ...options("archive-wrong-audio"), archiveAudio: "flac", ffmpeg: wrongAudio.bin }))
       .rejects.toThrow("Required combined HEVC video output could not be verified");
     const truncated = await loggingEncoder("archive-truncated", undefined, true);
     await expect(renderRecording(tracks, { ...options("archive-truncated"), ffmpeg: truncated.bin }))

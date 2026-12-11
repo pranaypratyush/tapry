@@ -327,6 +327,9 @@ describe("recording processing", () => {
       await uploadTrack([readFileSync(camera)], { kind: "video", mimeType: "video/mp4" });
       t.tick(1000);
       await stop();
+      // A profile written before archive audio existed keeps the AAC default.
+      await t.db.query("UPDATE recordings SET archive_profile = archive_profile - 'audio' WHERE id = $1", [t.recordingId]);
+      expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { archiveAudio: "opus" } })).status).toBe(200);
       await runner().drain();
       expect(await processing()).toBe("ready");
       const { recordings } = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body;
@@ -340,7 +343,11 @@ describe("recording processing", () => {
       expect(download.status).toBe(302);
       expect(download.headers.get("location")).toContain("download=Combined%20archive.mkv");
       const [row] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE id = $1", [archive.id]);
-      expect(storage.objects.get(row!.storage_key)!.data.subarray(0, 4).toString("hex")).toBe("1a45dfa3");
+      const data = storage.objects.get(row!.storage_key)!.data;
+      expect(data.subarray(0, 4).toString("hex")).toBe("1a45dfa3");
+      const archivePath = join(directory, "archive.mkv");
+      writeFileSync(archivePath, data);
+      expect(execFileSync(ffprobe, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", archivePath], { encoding: "utf8" }).trim()).toBe("aac");
       expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
       await new JobRunner(t.db, storage, { ffmpeg: "/nonexistent/ffmpeg", ffprobe, maxAttempts: 1 }).drain();
       expect(await processing()).toBe("failed");
@@ -355,28 +362,28 @@ describe("recording processing", () => {
       execFileSync(ffmpeg, ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "1", "-c:v", "libx264", camera]);
       const studioUrl = `/studios/${t.studio.id}`;
       const recordingUrl = `${studioUrl}/recordings/${t.recordingId}`;
-      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: "libx265", archiveQuality: "high", videoQuality: "720p" } })).status).toBe(200);
+      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: "libx265", archiveQuality: "high", archiveAudio: "flac", videoQuality: "720p" } })).status).toBe(200);
       await uploadTrack([readFileSync(camera)], { kind: "video", mimeType: "video/mp4" });
       const late = await uploadTrack([media], { complete: false });
       t.tick(1000);
       await stop();
       expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
-      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: null, archiveQuality: "balanced" } })).status).toBe(200);
+      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: null, archiveQuality: "balanced", archiveAudio: "opus" } })).status).toBe(200);
       // A conflicting manual request cannot change the queued job's profile.
       expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
       const profile = async () => (await t.db.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1", [t.recordingId]))[0]!.archive_profile;
-      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high", audio: "flac" });
       const archiveCount = async () => (await t.db.query("SELECT id FROM outputs WHERE recording_id = $1 AND kind = 'archive'", [t.recordingId])).length;
       await runner().drain();
       expect(await processing()).toBe("ready");
       expect(await archiveCount()).toBe(1);
       await t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 });
-      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high", audio: "flac" });
       await runner().drain();
       expect(await processing()).toBe("ready");
       expect(await archiveCount()).toBe(1);
       expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
-      expect(await profile()).toEqual({ version: 1, encoder: null, quality: "balanced" });
+      expect(await profile()).toEqual({ version: 1, encoder: null, quality: "balanced", audio: "opus" });
       await runner().drain();
       expect(await processing()).toBe("ready");
       expect(await archiveCount()).toBe(0);
@@ -577,7 +584,7 @@ describe("recording processing", () => {
           expect((await t.hostBrowser.post(processUrl)).status).toBe(202);
           expect((await t.hostBrowser.post(processUrl, { filters: false })).status).toBe(202);
           const [row] = await t.db.query<{ archive_profile: unknown; rerun_requested: boolean }>("SELECT archive_profile, rerun_requested FROM recordings WHERE id = $1", [t.recordingId]);
-          expect(row).toEqual({ archive_profile: { version: 1, encoder: "libx265", quality: "high" }, rerun_requested: true });
+          expect(row).toEqual({ archive_profile: { version: 1, encoder: "libx265", quality: "high", audio: "aac" }, rerun_requested: true });
         }
         return downloadTo(key, path);
       };
@@ -585,7 +592,7 @@ describe("recording processing", () => {
       expect(requested).toBe(true);
       expect(await processing()).toBe("ready");
       expect(await jobs()).toEqual([{ status: "done" }, { status: "done" }]);
-      expect((await t.db.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1", [t.recordingId]))[0]!.archive_profile).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+      expect((await t.db.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1", [t.recordingId]))[0]!.archive_profile).toEqual({ version: 1, encoder: "libx265", quality: "high", audio: "aac" });
     });
 
     it("snapshots a track completed before its chunks are collected", async () => {

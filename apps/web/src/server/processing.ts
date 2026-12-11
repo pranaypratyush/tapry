@@ -154,8 +154,8 @@ export class ProcessingService {
           [recordingId],
         );
         if (!studio) throw new Error("Recording studio not found");
-        const settings = studioSettings.pick({ archiveEncoder: true, archiveQuality: true }).parse(studio.settings);
-        const profile = JSON.stringify({ version: 1, encoder: settings.archiveEncoder, quality: settings.archiveQuality });
+        const settings = studioSettings.pick({ archiveEncoder: true, archiveQuality: true, archiveAudio: true }).parse(studio.settings);
+        const profile = JSON.stringify({ version: 1, encoder: settings.archiveEncoder, quality: settings.archiveQuality, audio: settings.archiveAudio });
         await tx.query(
           `UPDATE recordings SET archive_profile = $2::jsonb WHERE id = $1 AND (archive_profile IS NULL OR $3)`,
           [recordingId, profile, opts.refreshArchiveProfile ?? false],

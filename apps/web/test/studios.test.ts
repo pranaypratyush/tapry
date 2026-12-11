@@ -141,6 +141,7 @@ describe("studios", () => {
       aacAudio: false,
       archiveEncoder: null,
       archiveQuality: "balanced",
+      archiveAudio: "aac",
       frameRate: "30",
       deleteAfterDays: null,
       nameLabels: true,

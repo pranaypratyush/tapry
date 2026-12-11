@@ -112,6 +112,7 @@ export function StudioSettingsForm({
   const [quality, setQuality] = useState<QualityChoice>(settings.audioOnly ? "audio" : settings.videoQuality);
   const [guests, setGuests] = useState(settings.maxGuests);
   const [archiveEncoder, setArchiveEncoder] = useState(settings.archiveEncoder ?? "");
+  const [archiveAudio, setArchiveAudio] = useState(settings.archiveAudio);
   const [archiveQuality, setArchiveQuality] = useState(settings.archiveQuality);
   const [status, setStatus] = useState<{ tone: "ok" | "danger"; text: string } | null>(null);
 
@@ -140,6 +141,7 @@ export function StudioSettingsForm({
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
             aacAudio: f.get("aacAudio") === "on",
             archiveQuality,
+            archiveAudio,
             archiveEncoder: archiveEncoder === "hevc_nvenc" || archiveEncoder === "av1_nvenc" || archiveEncoder === "libx265" ? archiveEncoder : null,
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
@@ -242,6 +244,13 @@ export function StudioSettingsForm({
             <Select id="archive-quality" name="archiveQuality" value={archiveQuality} onChange={(e) => setArchiveQuality(e.target.value as "balanced" | "high")} className="sm:w-[280px]">
               <option value="balanced">Balanced</option>
               <option value="high">High quality</option>
+            </Select>
+          </Row>}
+          {archiveEncoder && <Row label={<label htmlFor="archive-audio">Archive audio</label>} help="Audio format for the combined MKV archive.">
+            <Select id="archive-audio" name="archiveAudio" value={archiveAudio} onChange={(e) => setArchiveAudio(e.target.value as "aac" | "flac" | "opus")} className="sm:w-[280px]">
+              <option value="aac">AAC</option>
+              <option value="flac">FLAC (lossless)</option>
+              <option value="opus">Opus</option>
             </Select>
           </Row>}
           <Row

@@ -117,7 +117,7 @@ interface RecordingRow {
   started_at: number;
   stopped_at: number | null;
   settings: unknown;
-  archive_profile: { version: number; encoder: ReturnType<typeof studioSettings.parse>["archiveEncoder"]; quality: ReturnType<typeof studioSettings.parse>["archiveQuality"] } | null;
+  archive_profile: { version: number; encoder: ReturnType<typeof studioSettings.parse>["archiveEncoder"]; quality: ReturnType<typeof studioSettings.parse>["archiveQuality"]; audio?: ReturnType<typeof studioSettings.parse>["archiveAudio"] } | null;
 }
 
 /** Which recordings column shows a job type's progress. */
@@ -1022,7 +1022,7 @@ export class JobRunner {
     const waiting = [...new Map(allTracks.filter((t) => t.status !== "complete").map((t) => [JSON.stringify([t.display_name, t.kind]), { display_name: t.display_name, kind: t.kind }])).values()];
     const settings = studioSettings.parse(rec.settings);
     if (rec.archive_profile && rec.archive_profile.version !== 1) throw new Error("Unsupported archive profile version");
-    const archive = rec.archive_profile ?? { encoder: settings.archiveEncoder, quality: settings.archiveQuality };
+    const archive = rec.archive_profile ?? { encoder: settings.archiveEncoder, quality: settings.archiveQuality, audio: settings.archiveAudio };
     const skipped: Array<{ name: string; kind: "audio" | "video" | "screen" }> = [];
     // A camera or microphone track that was started and finished with nothing in it (a recorder
     // that never produced a piece: seen from Safari on a recording of a second or two). Left
@@ -1065,6 +1065,7 @@ export class JobRunner {
       aacAudio: settings.aacAudio,
       archiveEncoder: archive.encoder ?? undefined,
       archiveQuality: archive.quality,
+      archiveAudio: archive.audio ?? "aac",
       onProgress: (p) => void this.progress(rec, { stage: "rendering", ...p }),
     });
 
