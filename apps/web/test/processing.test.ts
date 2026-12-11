@@ -554,6 +554,33 @@ describe("recording processing", () => {
       expect(recordings[0].revision).toBe(2);
     });
 
+    it("keeps the archive profile when a running manual request asks for a rerun", async () => {
+      const studioUrl = `/studios/${t.studio.id}`;
+      const processUrl = `${studioUrl}/recordings/${t.recordingId}/process`;
+      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: "libx265", archiveQuality: "high" } })).status).toBe(200);
+      await uploadTrack(split(media, 2));
+      t.tick(2000);
+      await stop();
+      const downloadTo = storage.downloadTo.bind(storage);
+      let requested = false;
+      storage.downloadTo = async (key, path) => {
+        if (!requested) {
+          requested = true;
+          expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: null, archiveQuality: "balanced" } })).status).toBe(200);
+          expect((await t.hostBrowser.post(processUrl)).status).toBe(202);
+          expect((await t.hostBrowser.post(processUrl, { filters: false })).status).toBe(202);
+          const [row] = await t.db.query<{ archive_profile: unknown; rerun_requested: boolean }>("SELECT archive_profile, rerun_requested FROM recordings WHERE id = $1", [t.recordingId]);
+          expect(row).toEqual({ archive_profile: { version: 1, encoder: "libx265", quality: "high" }, rerun_requested: true });
+        }
+        return downloadTo(key, path);
+      };
+      await runner().drain();
+      expect(requested).toBe(true);
+      expect(await processing()).toBe("ready");
+      expect(await jobs()).toEqual([{ status: "done" }, { status: "done" }]);
+      expect((await t.db.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1", [t.recordingId]))[0]!.archive_profile).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+    });
+
     it("snapshots a track completed before its chunks are collected", async () => {
       await uploadTrack(split(media, 2), { token: t.host.token });
       const lateId = await uploadTrack(split(media, 2), { complete: false });
