@@ -285,6 +285,8 @@ describe("recording processing", () => {
       expect(r.processingStartedAt).toBeGreaterThanOrEqual(r.uploadedAt);
       expect(r.processedAt).toBeGreaterThanOrEqual(r.processingStartedAt);
       expect(r.progress).toBeNull();
+      const [published] = await t.db.query<{ published_waiting_tracks: unknown }>("SELECT published_waiting_tracks FROM recordings WHERE id = $1", [t.recordingId]);
+      expect(published!.published_waiting_tracks).toEqual([]);
       const outputs = recordings[0].outputs;
       expect(outputs.map((o: { fileName: string }) => o.fileName)).toEqual(["Combined.wav", "Guest - audio.wav"]);
       expect(outputs[1].durationMs).toBe(2000);
@@ -517,6 +519,31 @@ describe("recording processing", () => {
       expect(await jobs()).toEqual([{ status: "done" }, { status: "done" }]);
       // Two sets of files were made: the second, with everyone in it, is revision 2.
       expect(recordings[0].revision).toBe(2);
+    });
+
+    it("snapshots a track completed before its chunks are collected", async () => {
+      await uploadTrack(split(media, 2), { token: t.host.token });
+      const lateId = await uploadTrack(split(media, 2), { complete: false });
+      t.tick(2000);
+      await stop();
+      expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+      const downloadTo = storage.downloadTo.bind(storage);
+      let completed = false;
+      storage.downloadTo = async (key, path) => {
+        if (!completed) {
+          completed = true;
+          await t.db.query("UPDATE tracks SET status = 'complete' WHERE id = $1", [lateId]);
+        }
+        return downloadTo(key, path);
+      };
+      await runner().drain();
+      expect(completed).toBe(true);
+      const [published] = await t.db.query<{ published_waiting_tracks: unknown }>("SELECT published_waiting_tracks FROM recordings WHERE id = $1", [t.recordingId]);
+      expect(published!.published_waiting_tracks).toEqual([]);
+      const cookie = [...t.hostBrowser.jar].map(([k, v]) => `${k}=${v}`).join("; ");
+      const res = await t.fetchFor()(`https://app.test/api/studios/${t.studio.id}/recordings/${t.recordingId}/zip`, { headers: { host: "app.test", cookie } });
+      expect(res.status).toBe(200);
+      expect(Buffer.from(await res.arrayBuffer()).toString()).toContain("Missing from these files: nothing.");
     });
 
     it("still renders a track with a lost middle chunk (where it lands: apps/worker/test/pipeline.test.ts)", async () => {

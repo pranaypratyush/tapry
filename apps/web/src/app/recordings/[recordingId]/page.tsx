@@ -91,7 +91,7 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
               </span>
             </span>
           </div>
-          {ready && r.outputs.length > 0 && (
+          {r.zipAvailable && r.outputs.length > 0 && (
             <a
               href={`/api/studios/${r.studioId}/recordings/${r.id}/zip`}
               className="inline-flex h-[34px] items-center gap-[7px] rounded-md border border-ink bg-ink px-3 text-sm font-medium whitespace-nowrap text-ink-text transition-colors hover:bg-ink-hover hover:text-ink-text"

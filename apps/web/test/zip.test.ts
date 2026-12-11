@@ -121,7 +121,7 @@ describe("zip download", () => {
     const [about] = readZip(Buffer.from(await early.arrayBuffer()));
     expect(about!.text).toContain("Revision 1");
     expect(about!.text).toContain("Missing from these files:\n");
-    expect(about!.text).toMatch(/- Guest's audio: its upload hasn't finished/);
+    expect(about!.text).toMatch(/- Guest's audio: its upload hadn't finished when these files were made/);
     expect(about!.text).toContain("- Host's video: it couldn't be read");
 
     // The upload arrives and the files are made again: the next number, and nobody missing.
@@ -132,6 +132,26 @@ describe("zip download", () => {
     const [aboutLater] = readZip(Buffer.from(await later.arrayBuffer()));
     expect(aboutLater!.text).toContain("Revision 2");
     expect(aboutLater!.text).toContain("Missing from these files: nothing.");
+  });
+
+  it.skipIf(!hasPython)("keeps published bytes and missing-track metadata after a late upload and failed rerender", async () => {
+    await processed();
+    const track = await t.call(`/sessions/${t.sessionId}/tracks`, { recordingId: t.recordingId, kind: "audio", mimeType: "audio/webm;codecs=opus", startedAt: t.now() });
+    expect(track.status).toBe(201);
+    await t.db.query("UPDATE recordings SET revision = 1, published_waiting_tracks = $2 WHERE id = $1", [t.recordingId, JSON.stringify([{ display_name: "Guest", kind: "audio" }])]);
+    await t.db.query("UPDATE tracks SET status = 'complete' WHERE recording_id = $1", [t.recordingId]);
+    for (const state of ["queued", "processing"]) {
+      await t.db.query("UPDATE recordings SET processing = $2 WHERE id = $1", [t.recordingId, state]);
+      expect((await download()).status).toBe(409);
+    }
+    await t.db.query("UPDATE recordings SET processing = 'failed' WHERE id = $1", [t.recordingId]);
+    const res = await download();
+    expect(res.status).toBe(200);
+    expect(decodeURIComponent(res.headers.get("content-disposition")!)).toContain("r1 - missing Guest");
+    const entries = readZip(Buffer.from(await res.arrayBuffer()));
+    expect(entries[0]!.text).toContain("- Guest's audio: its upload hadn't finished when these files were made");
+    expect(entries).toContainEqual({ name: "Combined.mp4", size: 20, text: "combined video bytes" });
+    expect(entries.map((entry) => entry.name)).toEqual(expect.arrayContaining(["Timeline.otio", "Timeline.fcpxml", "Timeline.rpp"]));
   });
 
   it("is refused until the recording has been processed", async () => {
