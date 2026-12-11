@@ -210,7 +210,7 @@ function RecordingRow({
           {/* Who is still sending: while recording, and until processing starts. */}
           {e.processing === "pending" && e.people.length > 0 && <PeopleProgress recording={e} />}
 
-          {(e.processing === "ready" || (e.processing === "failed" && e.revision > 0 && e.outputs.length > 0)) && <Downloads studioId={studioId} recording={e} />}
+          {(e.processing === "ready" || (e.processing === "failed" && e.outputs.length > 0)) && <Downloads studioId={studioId} recording={e} />}
 
           {e.processing === "ready" && e.hasFilters && (
             <RecordingFilters studioId={studioId} recordingId={e.id} applyFilters={e.applyFilters} filtersFailed={e.filtersFailed} rawDeleted={e.rawDeleted} onQueued={onFiltersQueued} />
