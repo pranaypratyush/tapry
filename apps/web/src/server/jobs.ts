@@ -542,7 +542,7 @@ export class JobRunner {
   }
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow) {
-    const { outputs, skipped, filtersFailed } = await this.render(rec, work);
+    const { outputs, skipped, filtersFailed, waiting } = await this.render(rec, work);
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean }>("SELECT rerun_requested FROM recordings WHERE id = $1 FOR UPDATE", [rec.id]);
@@ -557,8 +557,8 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       await tx.query(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1 WHERE id = $1`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed)],
+        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_waiting_tracks = $5 WHERE id = $1`,
+        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), JSON.stringify(waiting)],
       );
       await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       if (rerun) {
@@ -900,14 +900,17 @@ export class JobRunner {
   }
 
   private async render(rec: RecordingRow, work: string) {
-    const tracks = await this.db.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown }>(
-      `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at,
+    const allTracks = await this.db.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown; status: string; has_chunks: boolean }>(
+      `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at, t.status,
+              EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id) AS has_chunks,
               CASE WHEN r.apply_filters THEN t.filters END AS filters
        FROM tracks t JOIN recordings r ON r.id = t.recording_id JOIN participants p ON p.id = t.participant_id
-       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)
+       WHERE t.recording_id = $1 AND t.kind <> 'mask'
        ORDER BY p.created_at, t.kind`,
       [rec.id],
     );
+    const tracks = allTracks.filter((t) => t.has_chunks);
+    const waiting = [...new Map(allTracks.filter((t) => t.status !== "complete").map((t) => [JSON.stringify([t.display_name, t.kind]), { display_name: t.display_name, kind: t.kind }])).values()];
     // Masks (background blur): only whole ones are any use. One still uploading, cut short or
     // missing a chunk is left out, and the pipeline then makes that video without the blur and says so.
     const masks = await this.db.query<{ id: string; participant_id: string; started_at: number }>(
@@ -1019,12 +1022,7 @@ export class JobRunner {
     // that never produced a piece: seen from Safari on a recording of a second or two). Left
     // out silently, the person simply had no file and nobody knew: it is named like any other
     // part that couldn't be read. Not when another piece of theirs of that kind has something.
-    const empty = await this.db.query<{ participant_id: string; display_name: string; kind: "audio" | "video" | "screen" }>(
-      `SELECT DISTINCT t.participant_id, p.display_name, t.kind
-       FROM tracks t JOIN participants p ON p.id = t.participant_id
-       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)`,
-      [rec.id],
-    );
+    const empty = [...new Map(allTracks.filter((t) => !t.has_chunks).map((t) => [JSON.stringify([t.participant_id, t.kind]), t])).values()];
     for (const e of empty) {
       if (tracks.some((t) => t.participant_id === e.participant_id && t.kind === e.kind)) continue;
       console.error(`[worker] ${rec.id}: ${e.kind} track of ${e.participant_id} has nothing in it`);
@@ -1073,7 +1071,7 @@ export class JobRunner {
       const count = filtersFailed.filter((f) => f.kind === kind).length;
       if (count) console.error(`[worker] filters couldn't be applied in ${rec.id}: ${count} ${kind} file(s) left as recorded`);
     }
-    return { outputs: uploaded, skipped, filtersFailed };
+    return { outputs: uploaded, skipped, filtersFailed, waiting };
   }
 }
 

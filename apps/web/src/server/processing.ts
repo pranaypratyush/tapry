@@ -35,6 +35,7 @@ export interface RecordingSummary {
   skippedTracks: Array<{ name: string; kind: "audio" | "video" | "screen" }>;
   /** Which set of files this is: 1 for the first, one more each time they are made again. 0: none yet. */
   revision: number;
+  zipAvailable: boolean;
   /** off: transcription not configured on this server. */
   transcript: "off" | "queued" | "processing" | "ready" | "failed";
   /** AI notes (written from the transcript). off: none asked for, or not turned on. */
@@ -263,6 +264,7 @@ export class ProcessingService {
       processing_error: string | null;
       skipped_tracks: RecordingSummary["skippedTracks"];
       revision: number;
+      published_waiting_tracks: unknown[] | null;
       transcript: RecordingSummary["transcript"];
       notes: RecordingSummary["notes"];
       notes_error: string | null;
@@ -280,7 +282,7 @@ export class ProcessingService {
       has_filters: boolean;
       filters_failed: RecordingSummary["filtersFailed"];
     }>(
-      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
+      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.published_waiting_tracks, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
               r.uploaded_at, r.processing_started_at, r.processed_at, r.transcribed_at, r.progress,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask') AS tracks,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS incomplete,
@@ -357,6 +359,7 @@ export class ProcessingService {
       processingError: r.processing_error,
       skippedTracks: r.skipped_tracks,
       revision: r.revision,
+      zipAvailable: r.processing === "ready" || (r.processing === "failed" && r.revision > 0 && r.published_waiting_tracks !== null),
       transcript: r.transcript,
       notes: r.notes,
       notesError: r.notes_error,
@@ -425,18 +428,21 @@ export class ProcessingService {
   }
 
   async zipContents(owner: User, studioId: string, recordingId: string) {
-    const [rec] = await this.db.query<{
+    const consent = await this.consentRecord(owner, studioId, recordingId);
+    return this.db.transaction(async (tx) => {
+    const [rec] = await tx.query<{
       processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
       revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
+      published_waiting_tracks: Array<{ display_name: string; kind: "audio" | "video" | "screen" }> | null;
     }>(
-      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks FROM recordings r
+      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks, r.published_waiting_tracks FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
-       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
+       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL FOR UPDATE OF r`,
       [recordingId, studioId, owner.accountId],
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
-    if (rec.processing !== "ready") throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
-    const files = await this.db.query<{ file_name: string; bytes: number; storage_key: string; created_at: Date }>(
+    if (rec.processing !== "ready" && (rec.processing !== "failed" || rec.revision === 0 || rec.published_waiting_tracks === null)) throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
+    const files = await tx.query<{ file_name: string; bytes: number; storage_key: string; created_at: Date }>(
       `SELECT o.file_name, o.bytes, o.storage_key, o.created_at
        FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = $1
@@ -446,20 +452,20 @@ export class ProcessingService {
     // Who is in these files, and whose recording isn't: still on its way (the files were made
     // before their upload finished) or unreadable. Someone downloading before a guest comes
     // back gets a zip that says so, and the next set of files has the next revision number.
-    const included = await this.db.query<{ display_name: string }>(
+    const included = await tx.query<{ display_name: string }>(
       `SELECT p.display_name FROM participants p
        WHERE EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = p.id)
        ORDER BY p.created_at`,
       [recordingId],
     );
-    const waiting = await this.db.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+    const waiting = rec.published_waiting_tracks ?? await tx.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
       `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask' AND t.status <> 'complete'
        ORDER BY p.display_name, t.kind`,
       [recordingId],
     );
     const missing = [
-      ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hasn't finished" })),
+      ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hadn't finished when these files were made" })),
       ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
     ];
     const revision = Math.max(1, rec.revision);
@@ -483,8 +489,9 @@ export class ProcessingService {
       fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC - r${revision}${label}.zip`,
       files: files.map((f) => ({ name: f.file_name, size: f.bytes, key: f.storage_key, lastModified: new Date(f.created_at) })),
       about: { fileName: "About these files.txt", body: about, missing: missing.length > 0 },
-      consent: await this.consentRecord(owner, studioId, recordingId),
+      consent,
     };
+    });
   }
 
   /** Signed, short-lived storage URL that downloads the file under its friendly name. */

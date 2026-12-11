@@ -285,6 +285,8 @@ describe("recording processing", () => {
       expect(r.processingStartedAt).toBeGreaterThanOrEqual(r.uploadedAt);
       expect(r.processedAt).toBeGreaterThanOrEqual(r.processingStartedAt);
       expect(r.progress).toBeNull();
+      const [published] = await t.db.query<{ published_waiting_tracks: unknown }>("SELECT published_waiting_tracks FROM recordings WHERE id = $1", [t.recordingId]);
+      expect(published!.published_waiting_tracks).toEqual([]);
       const outputs = recordings[0].outputs;
       expect(outputs.map((o: { fileName: string }) => o.fileName)).toEqual(["Combined.wav", "Guest - audio.wav"]);
       expect(outputs[1].durationMs).toBe(2000);

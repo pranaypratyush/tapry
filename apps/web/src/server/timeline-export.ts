@@ -256,14 +256,14 @@ export class TimelineExports {
 
   /** What goes on a recording's timeline: its per-person files and its markers. */
   async input(user: User, studioId: string, recordingId: string): Promise<TimelineInput> {
-    const [rec] = await this.db.query<{ number: number | null; started_at: number; stopped_at: number | null; studio: string; settings: unknown; processing: string }>(
-      `SELECT r.number, r.started_at, r.stopped_at, r.processing, st.name AS studio, st.settings FROM recordings r
+    const [rec] = await this.db.query<{ number: number | null; started_at: number; stopped_at: number | null; studio: string; settings: unknown; processing: string; revision: number; published_waiting_tracks: unknown[] | null }>(
+      `SELECT r.number, r.started_at, r.stopped_at, r.processing, r.revision, r.published_waiting_tracks, st.name AS studio, st.settings FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
        WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
       [recordingId, studioId, user.accountId],
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
-    if (rec.processing !== "ready" || rec.stopped_at === null) throw new ApiError(409, "not_ready", "The timeline is made once the recording's files are ready");
+    if ((rec.processing !== "ready" && !(rec.processing === "failed" && rec.revision > 0 && rec.published_waiting_tracks !== null)) || rec.stopped_at === null) throw new ApiError(409, "not_ready", "The timeline is made once the recording's files are ready");
     const outputs = await this.db.query<{ kind: TimelineFile["kind"]; file_name: string; duration_ms: number | null }>(
       `SELECT o.kind, o.file_name, o.duration_ms FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = $1 AND o.kind IN ('audio', 'video', 'screen') AND o.file_name NOT LIKE '% - audio (original).%'
