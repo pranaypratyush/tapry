@@ -910,7 +910,6 @@ export class JobRunner {
       [rec.id],
     );
     const tracks = allTracks.filter((t) => t.has_chunks);
-    const waiting = [...new Map(allTracks.filter((t) => t.status !== "complete").map((t) => [JSON.stringify([t.display_name, t.kind]), { display_name: t.display_name, kind: t.kind }])).values()];
     // Masks (background blur): only whole ones are any use. One still uploading, cut short or
     // missing a chunk is left out, and the pipeline then makes that video without the blur and says so.
     const masks = await this.db.query<{ id: string; participant_id: string; started_at: number }>(
@@ -939,8 +938,8 @@ export class JobRunner {
     let lastEnd = rec.started_at;
     /** A track's chunks from storage, joined in order. */
     const collect = async (trackId: string) => {
-      const chunks = await this.db.query<{ seq: number; storage_key: string; end_ts: number }>(
-        "SELECT seq, storage_key, end_ts FROM chunks WHERE track_id = $1 ORDER BY seq",
+      const chunks = await this.db.query<{ seq: number; storage_key: string; end_ts: number; status: string }>(
+        "SELECT c.seq, c.storage_key, c.end_ts, t.status FROM chunks c JOIN tracks t ON t.id = c.track_id WHERE c.track_id = $1 ORDER BY c.seq",
         [trackId],
       );
       const dir = join(work, trackId);
@@ -956,6 +955,7 @@ export class JobRunner {
       await rm(dir, { recursive: true, force: true });
       return {
         rawPath,
+        status: chunks[0]?.status,
         hasGaps: chunks.some((c, n) => n > 0 && c.seq !== chunks[n - 1]!.seq + 1),
         endTs: chunks.reduce((end, c) => Math.max(end, c.end_ts), 0),
       };
@@ -991,7 +991,8 @@ export class JobRunner {
     };
     for (const [i, t] of tracks.entries()) {
       await this.progress(rec, { stage: "collecting", done: i, total: tracks.length, current: t.display_name });
-      const { rawPath, hasGaps, endTs } = await collect(t.id);
+      const { rawPath, hasGaps, endTs, status } = await collect(t.id);
+      if (status !== undefined) t.status = status;
       lastEnd = Math.max(lastEnd, endTs);
       // A shared screen is kept as it was: a person's look is for their camera.
       const timeline = t.kind === "screen" ? {} : timelines.get(t.participant_id);
@@ -1016,6 +1017,7 @@ export class JobRunner {
       });
     }
 
+    const waiting = [...new Map(allTracks.filter((t) => t.status !== "complete").map((t) => [JSON.stringify([t.display_name, t.kind]), { display_name: t.display_name, kind: t.kind }])).values()];
     const settings = studioSettings.parse(rec.settings);
     const skipped: Array<{ name: string; kind: "audio" | "video" | "screen" }> = [];
     // A camera or microphone track that was started and finished with nothing in it (a recorder
