@@ -1,11 +1,12 @@
 import { detectSpeech, speakerShots, type Interval } from "./speaker.js";
 import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
-import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
 import { FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
+import { canEncodeNvenc, h264Args, runVideo, VideoEncodeError, type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
 
 export interface TrackInput {
   trackId: string;
@@ -86,6 +87,10 @@ export interface PipelineOptions {
    * each person's video keeps the size their camera delivered, up to 4K and never under 1080p.
    */
   videoQuality: VideoQuality;
+  /** Final H.264 encoder. NVENC falls back to a fresh CPU render if unavailable or if an encode fails. */
+  videoEncoder?: VideoEncoder;
+  /** Encoder used for the completed video files. Omitted for audio-only output. */
+  onVideoEncoder?: (result: VideoEncoderResult) => void;
   /** Frames a second of every video file. Left out: 30. */
   frameRate?: FrameRate;
   /** Per ffmpeg invocation. Default: 10× real time, at least 2 minutes. */
@@ -158,10 +163,9 @@ const SCREEN_HEIGHT = 1080;
  */
 export const VIDEO_MAX_BITRATE = Object.fromEntries(VIDEO_TIERS.map((t) => [t.height, t.bitrate])) as Record<VideoHeight, number>;
 
-/** x264 flags for a person's final video: constant quality, capped at the original's bitrate. */
-function cappedVideo(height: VideoHeight) {
-  const max = VIDEO_MAX_BITRATE[height];
-  return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", String(max), "-bufsize", String(max * 2)];
+/** A person's final video targets constant quality within the recording tier's bitrate. */
+function cappedVideo(height: VideoHeight, encoder: VideoEncoder) {
+  return h264Args(encoder, 20, VIDEO_MAX_BITRATE[height]);
 }
 const TILE_BG = "0x202020";
 /** The sharer's camera in the corner of the combined video while their screen fills it. */
@@ -614,6 +618,44 @@ export function gridLayout(n: number, width = 1920, height = 1080) {
  */
 export async function renderRecording(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
   await mkdir(opts.workDir, { recursive: true });
+  const requested = opts.videoEncoder ?? "libx264";
+  let fallback: VideoEncoderResult["fallback"];
+  if (requested === "h264_nvenc" && tracks.some((track) => track.kind !== "audio")) {
+    if (await canEncodeNvenc(opts.ffmpeg)) {
+      const workDir = await mkdtemp(join(opts.workDir, "nvenc-"));
+      const skipped: SkippedTrack[] = [];
+      const unfiltered: FilterFailure[] = [];
+      let outputs: OutputFile[] | undefined;
+      try {
+        // Don't publish callbacks or files from an abandoned attempt.
+        outputs = await renderWithEncoder(tracks, {
+          ...opts, workDir, onSkipped: (s) => skipped.push(s), onFilterFailed: (f) => unfiltered.push(f),
+        }, requested);
+      } catch (err) {
+        await rm(workDir, { recursive: true, force: true });
+        if (!(err instanceof VideoEncodeError)) throw err;
+        fallback = "encode_failed";
+      }
+      if (outputs) {
+        for (const s of skipped) opts.onSkipped?.(s);
+        for (const f of unfiltered) opts.onFilterFailed?.(f);
+        reportVideoEncoder(outputs, opts, { requested, actual: requested });
+        return outputs;
+      }
+    } else {
+      fallback = "probe_failed";
+    }
+  }
+  const outputs = await renderWithEncoder(tracks, opts, "libx264");
+  reportVideoEncoder(outputs, opts, { requested, actual: "libx264", ...(fallback && { fallback }) });
+  return outputs;
+}
+
+function reportVideoEncoder(outputs: OutputFile[], opts: PipelineOptions, result: VideoEncoderResult) {
+  if (outputs.some((output) => output.contentType.startsWith("video/"))) opts.onVideoEncoder?.(result);
+}
+
+async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, encoder: VideoEncoder): Promise<OutputFile[]> {
   const timeoutMs = opts.timeoutMs ?? Math.max(120_000, opts.durationMs * 10);
   const duration = sec(opts.durationMs);
   const names = uniqueNames(tracks);
@@ -629,7 +671,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
     unfiltered.add(key);
     opts.onFilterFailed?.({ participantId: t.participantId, name: t.participantName, kind: t.kind === "audio" ? "audio" : "video" });
   };
-  const shared = { opts, duration, timeoutMs, filterFailed };
+  const shared = { opts, encoder, duration, timeoutMs, filterFailed };
   const groups = groupBy(tracks, (t) => `${t.participantId}\u0000${t.kind}`);
   const byGroup = new Map<TrackInput[], OutputFile[]>();
   let firstFailure: FfmpegError | undefined;
@@ -671,7 +713,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
           }
         }
         if (parts.length === 0) continue;
-        await mergePieces(first.kind === "audio" ? "audio" : "video", parts, path, { opts, duration, timeoutMs, gainDb, videoHeight });
+        await mergePieces(first.kind === "audio" ? "audio" : "video", parts, path, { ...ctx, gainDb });
         hasAudio = parts.some((p) => p.hasAudio);
       }
     } catch (err) {
@@ -718,7 +760,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
       }
     }
     if (opts.loudness && first.kind === "audio") {
-      output.gainDb = await levelWav(path, opts.loudness, { opts, duration, timeoutMs });
+      output.gainDb = await levelWav(path, opts.loudness, shared);
       gains.set(first.participantId, output.gainDb);
     } else if (gainDb !== undefined && hasAudio) {
       output.gainDb = gainDb;
@@ -734,7 +776,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
   // Only people with a file get a tile. People's own files matter most, so a failure here doesn't lose them.
   const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
   try {
-    const combined = await renderCombined(rendered, outputs, opts, timeoutMs);
+    const combined = await renderCombined(rendered, outputs, opts, timeoutMs, encoder);
     if (combined) outputs.push(combined);
   } catch (err) {
     if (!(err instanceof FfmpegError)) throw err;
@@ -762,6 +804,7 @@ async function toFlac(o: OutputFile, opts: PipelineOptions, timeoutMs: number) {
 
 interface RenderContext {
   opts: PipelineOptions;
+  encoder: VideoEncoder;
   duration: string;
   timeoutMs: number;
   /** Volume change for the sound (a person's levelling gain, applied to their video). */
@@ -885,15 +928,17 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
           }),
           "-map", "[v]", ...(hasAudio ? ["-map", "0:a:0"] : [])]
       : ["-vf", `${look ? `${look},` : ""}${align},${frame}${shareEnd}${mirror ? `,${mirror}` : ""},format=yuv420p`];
-    await run(
+    // Keep the short-lived, near-lossless intermediates on the established x264 profile.
+    const encoder = multi ? "libx264" : ctx.encoder;
+    await runVideo(
       opts.ffmpeg,
       [...INPUT_FLAGS, "-i", track.rawPath,
         ...picture,
         ...(hasAudio ? ["-af", [alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps), clean, volumeFilter(gainDb)].filter(Boolean).join(","), "-c:a", multi ? "pcm_s16le" : "aac", ...(multi ? [] : ["-b:a", "192k"])] : ["-an"]),
         // A piece of several is an intermediate (merged next), so it stays near-lossless and uncapped.
-        "-t", duration, ...(multi ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16"] : cappedVideo(h)), "-r", rate(opts),
+        "-t", duration, ...(multi ? h264Args(encoder, 16) : cappedVideo(h, encoder)), "-r", rate(opts),
         ...(multi ? ["-f", "mov"] : ["-movflags", "+faststart"]), path],
-      { timeoutMs },
+      encoder, timeoutMs,
     );
   } catch (err) {
     if (!(err instanceof FfmpegError)) throw err;
@@ -986,7 +1031,7 @@ async function mergePieces(
   kind: "audio" | "video",
   parts: Array<{ path: string; hasAudio: boolean }>,
   out: string,
-  { opts, duration, timeoutMs, gainDb, videoHeight }: RenderContext,
+  { opts, encoder, duration, timeoutMs, gainDb, videoHeight }: RenderContext,
 ) {
   const inputs = parts.flatMap((p) => ["-i", p.path]);
   // Audio files are levelled after merging (levelWav); a video's sound takes the person's gain here.
@@ -1013,14 +1058,14 @@ async function mergePieces(
   }
   const audioLabels = parts.flatMap((p, i) => (p.hasAudio ? [`[${i}:a]`] : []));
   if (audioLabels.length) filters.push(mix(audioLabels));
-  await run(
+  await runVideo(
     opts.ffmpeg,
     // One piece left (the others were unreadable): nothing to blend, so its video is mapped straight.
     ["-y", "-hide_banner", "-nostdin", ...inputs, ...(filters.length ? ["-filter_complex", filters.join(";")] : []), "-map", parts.length > 1 ? video : "0:v",
       ...(audioLabels.length ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
-      "-t", duration, ...cappedVideo(videoHeight ?? videoTier(opts.videoQuality).height), "-r", rate(opts),
+      "-t", duration, ...cappedVideo(videoHeight ?? videoTier(opts.videoQuality).height, encoder), "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", out],
-    { timeoutMs },
+    encoder, timeoutMs,
   );
 }
 
@@ -1106,6 +1151,7 @@ async function renderCombined(
   rendered: OutputFile[],
   opts: PipelineOptions,
   timeoutMs: number,
+  encoder: VideoEncoder,
 ): Promise<OutputFile | null> {
   const participants = [...new Set(tracks.map((t) => t.participantId))];
   if (participants.length === 0) return null;
@@ -1234,13 +1280,13 @@ async function renderCombined(
   }
 
   const path = join(opts.workDir, "combined.mp4");
-  await run(
+  await runVideo(
     opts.ffmpeg,
     ["-y", "-hide_banner", "-nostdin", ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
       ...(mixAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
-      "-t", duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", rate(opts),
+      "-t", duration, ...h264Args(encoder, 23), "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],
-    { timeoutMs },
+    encoder, timeoutMs,
   );
   return { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",
     durationMs: await probeDurationMs(opts.ffprobe, path), ...(gainDb !== undefined && { gainDb }) };
