@@ -217,6 +217,8 @@ const settingsFields = {
   guestDownloads: z.boolean(),
   /** Per-person audio (and the mix of an audio-only recording): WAV opens anywhere, FLAC is lossless at about half the size. */
   audioFormat: z.enum(["wav", "flac"]),
+  /** Also publish standalone AAC downloads for the mix and each person's finished audio. */
+  aacAudio: z.boolean(),
   /** What guests agree to before joining. Empty: the default text (defaultConsentText). */
   consentText: z.string().trim().max(4000),
 };
@@ -231,6 +233,7 @@ export const studioSettings = z.object({
   guestDownloads: settingsFields.guestDownloads.default(true),
   consentText: settingsFields.consentText.default(""),
   audioFormat: settingsFields.audioFormat.default("wav"),
+  aacAudio: settingsFields.aacAudio.default(false),
   frameRate: settingsFields.frameRate.default("30"),
   deleteAfterDays: settingsFields.deleteAfterDays.default(null),
   nameLabels: settingsFields.nameLabels.default(true),

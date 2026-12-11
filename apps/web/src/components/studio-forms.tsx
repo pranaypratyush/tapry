@@ -134,6 +134,7 @@ export function StudioSettingsForm({
             guestDownloads: f.get("guestDownloads") === "on",
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
+            aacAudio: f.get("aacAudio") === "on",
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
           },
@@ -228,6 +229,12 @@ export function StudioSettingsForm({
               <option value="flac">FLAC (lossless, about half the size)</option>
             </Select>
           </Row>
+          <SwitchRow
+            name="aacAudio"
+            defaultChecked={settings.aacAudio}
+            label="Standalone AAC downloads"
+            help="Add an M4A file for each person's audio and for everyone mixed together. WAV or FLAC stays available for editing."
+          />
           <Row
             label={<label htmlFor="frame-rate">Frames a second</label>}
             help="Of the video files. 30 suits the web; choose 25, 24 or 29.97 to match the timeline you edit in. Applies to recordings processed from now on."

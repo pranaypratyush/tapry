@@ -305,6 +305,57 @@ describe("recording processing", () => {
       expect(outputKeys().filter((k) => first.includes(k))).toEqual([]);
     });
 
+    it("publishes opt-in AAC mix and guest downloads without replacing the FLAC files", async () => {
+      const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { aacAudio: true, audioFormat: "flac" } })).status).toBe(200);
+      await uploadTrack(split(media, 2));
+      t.tick(2000);
+      await stop();
+      await runner().drain();
+      expect(await processing()).toBe("ready");
+      const { recordings } = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body;
+      expect(recordings[0].outputs).toHaveLength(4);
+      expect(recordings[0].outputs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "combined", fileName: "Combined.flac", contentType: "audio/flac" }),
+        expect.objectContaining({ kind: "audio", fileName: "Guest - audio.flac", contentType: "audio/flac" }),
+        expect.objectContaining({ kind: "audio_delivery", fileName: "Combined.m4a", contentType: "audio/mp4" }),
+        expect.objectContaining({ kind: "audio_delivery", fileName: "Guest - audio.m4a", contentType: "audio/mp4" }),
+      ]));
+      const mixedAac = recordings[0].outputs.find((o: { fileName: string }) => o.fileName === "Combined.m4a");
+      const download = await t.hostBrowser.get(`${recordingUrl}/outputs/${mixedAac.id}`);
+      expect(download.status).toBe(302);
+      expect(download.headers.get("location")).toContain("download=Combined.m4a");
+      const guest = await t.client({ token: t.guest.token }).get(`/sessions/${t.sessionId}/my-recordings`);
+      expect(guest.body.recordings[0].files.map((f: { kind: string; fileName: string }) => [f.kind, f.fileName])).toEqual([
+        ["audio", "Guest - audio.flac"], ["audio", "Guest - audio.m4a"],
+      ]);
+    });
+
+    it("keeps the previous revision and raw uploads when a requested AAC encode fails", async () => {
+      const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      await uploadTrack(split(media, 2));
+      t.tick(2000);
+      await stop();
+      await runner().drain();
+      const keys = () => t.db.query("SELECT storage_key FROM outputs WHERE recording_id = $1 ORDER BY storage_key", [t.recordingId]);
+      const prior = await keys();
+      expect(prior).toHaveLength(2);
+      expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { aacAudio: true } })).status).toBe(200);
+      await t.hostBrowser.post(`${recordingUrl}/process`);
+      const failAac = join(mkdtempSync(join(tmpdir(), "tapry-aac-fail-")), "ffmpeg");
+      const ffmpegCommand = `'${ffmpeg.replaceAll("'", "'\\''")}'`;
+      writeFileSync(failAac, `#!/bin/sh\nfor last; do :; done\ncase "$last" in *.m4a) exit 1;; esac\nexec ${ffmpegCommand} "$@"\n`);
+      chmodSync(failAac, 0o700);
+      await new JobRunner(t.db, storage, { ffmpeg: failAac, ffprobe, maxAttempts: 1, rawRetentionMs: 0 }).drain();
+
+      const [recording] = await t.db.query(
+        "SELECT processing, processing_error, revision, raw_deleted_at, skipped_tracks FROM recordings WHERE id = $1",
+        [t.recordingId],
+      );
+      expect(recording).toEqual({ processing: "failed", processing_error: expect.stringContaining("standalone AAC audio"), revision: 1, raw_deleted_at: null, skipped_tracks: [] });
+      expect(await keys()).toEqual(prior);
+    });
+
     it("schedules removing the originals only when RAW_RETENTION_DAYS is set", async () => {
       await uploadTrack(split(media, 2));
       t.tick(2000);

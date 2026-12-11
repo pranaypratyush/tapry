@@ -75,7 +75,7 @@ export interface RecordingSummary {
     completeTracks: number;
     bytes: number;
   }>;
-  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip"; fileName: string; contentType: string; bytes: number; durationMs: number | null }>;
+  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip" | "audio_delivery"; fileName: string; contentType: string; bytes: number; durationMs: number | null }>;
 }
 
 /** A recording seen across all of a host's studios (the dashboard's Recordings, Guests, Transcripts). */
@@ -522,8 +522,8 @@ export class ProcessingService {
         r.processing !== "ready"
           ? []
           : await this.db.query<{ kind: "audio" | "video" | "screen"; file_name: string; content_type: string; storage_key: string; bytes: string }>(
-              `SELECT kind, file_name, content_type, storage_key, bytes FROM outputs
-               WHERE recording_id = $1 AND participant_id = $2 AND kind IN ('audio', 'video', 'screen') ORDER BY kind, ${ORIGINAL_LAST.replace("o.", "")}`,
+              `SELECT CASE WHEN kind = 'audio_delivery' THEN 'audio' ELSE kind END AS kind, file_name, content_type, storage_key, bytes FROM outputs
+               WHERE recording_id = $1 AND participant_id = $2 AND kind IN ('audio', 'video', 'screen', 'audio_delivery') ORDER BY outputs.kind, ${ORIGINAL_LAST.replace("o.", "")}`,
               [r.id, p.id],
             );
       out.push({

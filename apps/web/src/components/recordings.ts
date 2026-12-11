@@ -36,7 +36,7 @@ export const STATUS: Record<StatusTone, { icon: IconName; color: string; anim?: 
 /** What a downloaded file is, in words: "Ines's audio", "Side-by-side video", "Captions (.srt)". */
 export function describeOutput(o: Recording["outputs"][number]): { title: string; icon: IconName; format: string } {
   const ext = o.fileName.split(".").pop()?.toUpperCase() ?? "";
-  if (o.kind === "combined") {
+  if (o.kind === "combined" || (o.kind === "audio_delivery" && o.fileName === "Combined.m4a")) {
     // The mix of a recording without video is audio (WAV or FLAC); otherwise it's the grid video.
     return o.contentType.startsWith("video/") ? { title: "Side-by-side video", icon: "camera", format: ext } : { title: "Everyone, mixed", icon: "wave", format: ext };
   }
@@ -50,7 +50,8 @@ export function describeOutput(o: Recording["outputs"][number]): { title: string
   // "Sam Guest - audio (original).wav": their sound before noise removal, kept beside the cleaned file.
   const original = isOriginalAudio(o.fileName);
   const who = o.fileName.replace(/ - (audio|video|screen)( \(original\))?\.\w+$/, "");
-  return { title: `${who}'s ${o.kind}${original ? " (original)" : ""}`, icon: o.kind === "audio" ? "wave" : o.kind === "screen" ? "screen" : "camera", format: ext };
+  const kind = o.kind === "audio_delivery" ? "audio" : o.kind;
+  return { title: `${who}'s ${kind}${original ? " (original)" : ""}`, icon: kind === "audio" ? "wave" : kind === "screen" ? "screen" : "camera", format: ext };
 }
 
 /** A person's audio as recorded, which the worker keeps next to the file with noise removal. */
