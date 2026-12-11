@@ -147,6 +147,8 @@ describe("studios", () => {
     });
     expect(updated.body.name).toBe("Weekly Studio");
 
+    const withAac = await browser.patch(`/studios/${id}`, { settings: { aacAudio: true } });
+    expect(withAac.body.settings).toMatchObject({ aacAudio: true, audioFormat: "wav" });
     const withArchiveEncoder = await browser.patch(`/studios/${id}`, { settings: { archiveEncoder: "av1_nvenc" } });
     expect(withArchiveEncoder.body.settings).toMatchObject({ archiveEncoder: "av1_nvenc" });
     expect((await browser.patch(`/studios/${id}`, { settings: { maxGuests: 50 } })).status).toBe(400);
