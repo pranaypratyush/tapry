@@ -142,6 +142,10 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))] items-start gap-4">
           <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">
             <span className="pt-3 pb-2 font-medium">Files</span>
+            {r.publishedEncoders && <p className="pb-2 text-sm text-muted" data-testid="published-encoders">
+              Video: H.264 ({r.publishedEncoders.video.actual === "h264_nvenc" ? "NVENC" : "x264"}){r.publishedEncoders.video.fallback ? " - GPU fallback to CPU" : ""}
+              {r.publishedEncoders.archive && ` · Archive: ${r.publishedEncoders.archive === "av1_nvenc" ? "AV1 (NVENC)" : r.publishedEncoders.archive === "hevc_nvenc" ? "HEVC (NVENC)" : "HEVC (x265)"}`}
+            </p>}
             {media.length === 0 ? (
               <span className="border-t border-divider py-3 text-[14.5px] text-muted">{ready ? "No files." : "The files appear here once they're ready."}</span>
             ) : (

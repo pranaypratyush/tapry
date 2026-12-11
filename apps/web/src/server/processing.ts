@@ -1,4 +1,5 @@
 import { studioSettings, type OwnRecordings } from "@tapry/shared";
+import type { ArchiveEncoder, VideoEncoder } from "@tapry/worker";
 import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
 import { ApiError } from "./errors";
@@ -40,7 +41,7 @@ export interface RecordingSummary {
   /** Which set of files this is: 1 for the first, one more each time they are made again. 0: none yet. */
   revision: number;
   zipAvailable: boolean;
-  publishedEncoders: { video: { actual: "libx264" | "h264_nvenc"; fallback: boolean }; archive: "libx265" | "hevc_nvenc" | "av1_nvenc" | null } | null;
+  publishedEncoders: { video: { actual: VideoEncoder; fallback: boolean }; archive: ArchiveEncoder | null } | null;
   /** off: transcription not configured on this server. */
   transcript: "off" | "queued" | "processing" | "ready" | "failed";
   /** AI notes (written from the transcript). off: none asked for, or not turned on. */
