@@ -6,20 +6,28 @@ Create a tag `fork-vX.Y.Z` only after the integration candidate has passed valid
 
 ## Install by digest
 
-After `./setup.sh` has written `deploy/compose/.env`, set `TAPRY_IMAGES=ghcr.io/pranaypratyush` and `TAPRY_VERSION=fork-X.Y.Z` there, then use the digests from the release run summary in the following override. Replace each placeholder with its complete `sha256:...` value:
+After `./setup.sh` has written `deploy/compose/.env`, set `TAPRY_IMAGES=ghcr.io/pranaypratyush` and `TAPRY_VERSION=fork-X.Y.Z` there. The digest placeholders below stand for the hexadecimal characters only, without the `sha256:` prefix. Copy the complete digest values from the release run summary.
+
+Save this CPU override as `deploy/compose/digest-images.yml`:
 
 ```yaml
 services:
   web:
-    image: ghcr.io/pranaypratyush/tapry-web@sha256:WEB_DIGEST
+    image: ghcr.io/pranaypratyush/tapry-web@sha256:WEB_DIGEST_HEX
   caddy:
-    image: ghcr.io/pranaypratyush/tapry-caddy@sha256:CADDY_DIGEST
+    image: ghcr.io/pranaypratyush/tapry-caddy@sha256:CADDY_DIGEST_HEX
   worker:
-    image: ghcr.io/pranaypratyush/tapry-web@sha256:WEB_DIGEST
-    # For GPU instead, use tapry-nvidia-worker@sha256:WORKER_DIGEST
+    image: ghcr.io/pranaypratyush/tapry-web@sha256:WEB_DIGEST_HEX
 ```
 
-Because Compose merges mappings by service name, use exactly one `worker` entry: choose the web image for CPU or NVIDIA worker image for GPU. Save as `deploy/compose/digest-images.yml`, then run `docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/digest-images.yml pull && docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/digest-images.yml up -d --no-build`. For GPU, also include `-f deploy/compose/docker-compose.nvidia.yml` before the digest override. The digest override replaces mutable image tags while retaining the configured services and NVIDIA device reservation.
+From `deploy/compose`, pull and start with the same file set and explicit environment file:
+
+```sh
+docker compose --env-file .env -f docker-compose.yml -f digest-images.yml pull
+docker compose --env-file .env -f docker-compose.yml -f digest-images.yml up -d --no-build
+```
+
+For GPU deployment, change the `worker.image` value in the override to `ghcr.io/pranaypratyush/tapry-nvidia-worker@sha256:WORKER_DIGEST_HEX`. Add `-f docker-compose.nvidia.yml` to both commands, keeping the same `--env-file` and file set for `pull` and `up`. The NVIDIA overlay provides the GPU device reservation; the digest override selects the immutable worker image.
 
 ## Mirror update rehearsal
 
