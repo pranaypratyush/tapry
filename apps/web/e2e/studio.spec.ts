@@ -255,7 +255,7 @@ test("host and guest: green room, join, Record/Stop, end session", async ({ page
     const links = mediaLinks(studioPage);
     expect(await fileNames(links)).toEqual(["Combined.mp4", "Dev Host - audio.wav", "Dev Host - video.mp4", "Sam Guest - audio.wav"]);
     // Shown with friendly titles.
-    await expect(links).toHaveText([/Side-by-side video/, /Dev Host's audio/, /Dev Host's video/, /Sam Guest's audio/]);
+    await expect(links).toHaveText([/Combined video/, /Dev Host's audio/, /Dev Host's video/, /Sam Guest's audio/]);
 
     const durations: number[] = [];
     const files = await links.evaluateAll((as) =>

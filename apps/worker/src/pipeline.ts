@@ -785,7 +785,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   if (opts.archiveEncoder && !hasVideo && tracks.some((track) => track.kind !== "audio")) {
     throw new Error("No readable video for the requested combined archive", { cause: firstFailure });
   }
-  opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });
+  opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Combined video" : "Everyone, mixed" });
   // Only people with a file get a tile. People's own files matter most, so a failure here doesn't lose them.
   const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
   try {

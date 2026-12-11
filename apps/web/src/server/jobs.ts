@@ -1035,7 +1035,7 @@ export class JobRunner {
       skipped.push({ name: e.display_name, kind: e.kind });
     }
     const filtersFailed: Array<{ name: string; kind: "audio" | "video" }> = [];
-    let videoEncoder: { actual: import("@tapry/worker").VideoEncoder; fallback: boolean } | null = null;
+    let videoEncoder: { actual: VideoEncoder; fallback: boolean } | null = null;
     const files = await renderRecording(inputs, {
       // Metadata in the log, never the name. One bad upload must not cost everyone their files.
       onSkipped: (s: SkippedTrack) => {

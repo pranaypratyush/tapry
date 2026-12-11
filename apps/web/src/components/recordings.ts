@@ -33,13 +33,13 @@ export const STATUS: Record<StatusTone, { icon: IconName; color: string; anim?: 
   warn: { icon: "loader", color: "text-warn-strong" },
 };
 
-/** What a downloaded file is, in words: "Ines's audio", "Side-by-side video", "Captions (.srt)". */
+/** What a downloaded file is, in words: "Ines's audio", "Combined video", "Captions (.srt)". */
 export function describeOutput(o: Recording["outputs"][number]): { title: string; icon: IconName; format: string } {
   const ext = o.fileName.split(".").pop()?.toUpperCase() ?? "";
   if (o.kind === "archive") return { title: "Combined archive", icon: "camera", format: ext };
   if (o.kind === "combined" || (o.kind === "audio_delivery" && o.fileName === "Combined.m4a")) {
-    // The mix of a recording without video is audio (WAV or FLAC); otherwise it's the grid video.
-    return o.contentType.startsWith("video/") ? { title: "Side-by-side video", icon: "camera", format: ext } : { title: "Everyone, mixed", icon: "wave", format: ext };
+    // The mix of a recording without video is audio (WAV or FLAC); otherwise it's the combined video.
+    return o.contentType.startsWith("video/") ? { title: "Combined video", icon: "camera", format: ext } : { title: "Everyone, mixed", icon: "wave", format: ext };
   }
   if (o.kind === "clip") return { title: o.fileName.replace(/\.\w+$/, ""), icon: o.contentType.startsWith("video/") ? "camera" : "wave", format: ext };
   if (o.kind === "notes") return { title: "AI notes", icon: "text", format: "Markdown" };
