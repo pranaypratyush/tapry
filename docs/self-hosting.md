@@ -104,6 +104,19 @@ compression or limiting, so the recording sounds exactly as captured. Two limits
 honest: peaks never go above -1 dBTP (a voice with sharp peaks stays a little under -16), and
 a quiet track is raised by at most 20 dB (so a mic left muted doesn't turn into hiss).
 
+## NVIDIA video encoding
+
+The recording worker supports optional H.264 hardware encoding. On Docker Engine with the
+NVIDIA Container Toolkit configured, start the worker with the NVIDIA overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
+```
+
+For a worker running directly on the host, set `VIDEO_ENCODER=h264_nvenc`. Its FFmpeg build and
+driver must be able to encode on the GPU. The worker performs a real encode probe, retries a failed
+hardware render on the CPU, and records the encoder and fallback in the worker log.
+
 ## Transcripts
 
 On by default. Each person's audio is transcribed separately with whisper.cpp (language
