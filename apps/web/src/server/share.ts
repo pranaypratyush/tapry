@@ -96,7 +96,7 @@ export class ShareService {
     }
     return {
       title: `${rec.studio}${rec.number ? `, Recording ${rec.number}` : ""}`,
-      media: media.file_name.toLowerCase().endsWith(".mp4") ? "video" : "audio",
+      media: media.content_type.startsWith("video/") ? "video" : "audio",
       lengthMs: Number(media.duration_ms ?? 0) || Math.max(0, Number(rec.stopped_at ?? rec.started_at) - Number(rec.started_at)),
       turns,
     };
