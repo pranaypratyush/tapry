@@ -544,7 +544,7 @@ export class JobRunner {
   }
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow) {
-    const { outputs, skipped, filtersFailed, waiting } = await this.render(rec, work);
+    const { outputs, skipped, filtersFailed, waiting, encoders } = await this.render(rec, work);
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean }>("SELECT rerun_requested FROM recordings WHERE id = $1 FOR UPDATE", [rec.id]);
@@ -559,8 +559,8 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       await tx.query(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_waiting_tracks = $5 WHERE id = $1`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), JSON.stringify(waiting)],
+        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_waiting_tracks = $5, published_encoders = $6 WHERE id = $1`,
+        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), JSON.stringify(waiting), encoders ? JSON.stringify(encoders) : null],
       );
       await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       if (rerun) {
@@ -1035,6 +1035,7 @@ export class JobRunner {
       skipped.push({ name: e.display_name, kind: e.kind });
     }
     const filtersFailed: Array<{ name: string; kind: "audio" | "video" }> = [];
+    let videoEncoder: { actual: "libx264" | "h264_nvenc"; fallback: boolean } | null = null;
     const files = await renderRecording(inputs, {
       // Metadata in the log, never the name. One bad upload must not cost everyone their files.
       onSkipped: (s: SkippedTrack) => {
@@ -1048,6 +1049,7 @@ export class JobRunner {
       videoEncoder: this.opts.videoEncoder,
       videoHwaccel: this.opts.videoHwaccel,
       onVideoEncoder: ({ requested, actual, fallback }) => {
+        videoEncoder = { actual, fallback: !!fallback };
         if (requested !== "libx264") console.info(`[worker] ${rec.id}: video encoder ${actual}${fallback ? ` (${fallback})` : ""}`);
       },
       workDir: join(work, "out"),
@@ -1079,7 +1081,9 @@ export class JobRunner {
       const count = filtersFailed.filter((f) => f.kind === kind).length;
       if (count) console.error(`[worker] filters couldn't be applied in ${rec.id}: ${count} ${kind} file(s) left as recorded`);
     }
-    return { outputs: uploaded, skipped, filtersFailed, waiting };
+    const archiveEncoder = files.find((f) => f.kind === "archive")?.archiveEncoder ?? null;
+    const encoders = videoEncoder ? { video: videoEncoder, archive: archiveEncoder } : null;
+    return { outputs: uploaded, skipped, filtersFailed, waiting, encoders };
   }
 }
 

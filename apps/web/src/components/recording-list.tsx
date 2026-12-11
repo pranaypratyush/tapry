@@ -340,6 +340,10 @@ function Downloads({ studioId, recording: e }: { studioId: string; recording: Re
             </a>
           )}
         </span>
+        {e.publishedEncoders && <p className="pb-2 text-sm text-muted">
+          Video: H.264 ({e.publishedEncoders.video.actual === "h264_nvenc" ? "NVIDIA" : "CPU"}){e.publishedEncoders.video.fallback ? " - GPU fallback to CPU" : ""}
+          {e.publishedEncoders.archive && ` · Archive: ${e.publishedEncoders.archive === "av1_nvenc" ? "AV1 (NVIDIA)" : e.publishedEncoders.archive === "hevc_nvenc" ? "HEVC (NVIDIA)" : "HEVC (CPU)"}`}
+        </p>}
         <ul className="flex flex-col">
           {e.outputs.map((o) => {
             const d = describeOutput(o);

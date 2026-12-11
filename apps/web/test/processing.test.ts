@@ -334,12 +334,19 @@ describe("recording processing", () => {
         expect.objectContaining({ kind: "combined", fileName: "Combined.mp4", contentType: "video/mp4" }),
         expect.objectContaining({ kind: "archive", fileName: "Combined archive.mkv", contentType: "video/x-matroska" }),
       ]));
+      expect(recordings[0].publishedEncoders).toEqual({ video: { actual: "libx264", fallback: false }, archive: "libx265" });
       const archive = recordings[0].outputs.find((output: { kind: string }) => output.kind === "archive");
       const download = await t.hostBrowser.get(`${recordingUrl}/outputs/${archive.id}`);
       expect(download.status).toBe(302);
       expect(download.headers.get("location")).toContain("download=Combined%20archive.mkv");
       const [row] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE id = $1", [archive.id]);
       expect(storage.objects.get(row!.storage_key)!.data.subarray(0, 4).toString("hex")).toBe("1a45dfa3");
+      expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
+      await new JobRunner(t.db, storage, { ffmpeg: "/nonexistent/ffmpeg", ffprobe, maxAttempts: 1 }).drain();
+      expect(await processing()).toBe("failed");
+      const after = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body.recordings[0];
+      expect(after.revision).toBe(recordings[0].revision);
+      expect(after.publishedEncoders).toEqual(recordings[0].publishedEncoders);
     });
 
     it("keeps the archive profile across late uploads and refreshes it for a new manual job", async () => {

@@ -40,6 +40,7 @@ export interface RecordingSummary {
   /** Which set of files this is: 1 for the first, one more each time they are made again. 0: none yet. */
   revision: number;
   zipAvailable: boolean;
+  publishedEncoders: { video: { actual: "libx264" | "h264_nvenc"; fallback: boolean }; archive: "libx265" | "hevc_nvenc" | "av1_nvenc" | null } | null;
   /** off: transcription not configured on this server. */
   transcript: "off" | "queued" | "processing" | "ready" | "failed";
   /** AI notes (written from the transcript). off: none asked for, or not turned on. */
@@ -282,6 +283,7 @@ export class ProcessingService {
       skipped_tracks: RecordingSummary["skippedTracks"];
       revision: number;
       published_waiting_tracks: unknown[] | null;
+      published_encoders: RecordingSummary["publishedEncoders"];
       transcript: RecordingSummary["transcript"];
       notes: RecordingSummary["notes"];
       notes_error: string | null;
@@ -299,7 +301,7 @@ export class ProcessingService {
       has_filters: boolean;
       filters_failed: RecordingSummary["filtersFailed"];
     }>(
-      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.published_waiting_tracks, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
+      `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.published_waiting_tracks, r.published_encoders, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
               r.uploaded_at, r.processing_started_at, r.processed_at, r.transcribed_at, r.progress,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask') AS tracks,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS incomplete,
@@ -377,6 +379,7 @@ export class ProcessingService {
       skippedTracks: r.skipped_tracks,
       revision: r.revision,
       zipAvailable: publishedOutputsAvailable(r.processing, r.revision, r.published_waiting_tracks),
+      publishedEncoders: r.published_encoders,
       transcript: r.transcript,
       notes: r.notes,
       notesError: r.notes_error,
