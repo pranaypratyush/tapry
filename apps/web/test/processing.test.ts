@@ -342,6 +342,39 @@ describe("recording processing", () => {
       expect(storage.objects.get(row!.storage_key)!.data.subarray(0, 4).toString("hex")).toBe("1a45dfa3");
     });
 
+    it("keeps the archive profile across late uploads and refreshes it for a new manual job", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "tapry-profile-"));
+      const camera = join(directory, "camera.mp4");
+      execFileSync(ffmpeg, ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "1", "-c:v", "libx264", camera]);
+      const studioUrl = `/studios/${t.studio.id}`;
+      const recordingUrl = `${studioUrl}/recordings/${t.recordingId}`;
+      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: "libx265", archiveQuality: "high", videoQuality: "720p" } })).status).toBe(200);
+      await uploadTrack([readFileSync(camera)], { kind: "video", mimeType: "video/mp4" });
+      const late = await uploadTrack([media], { complete: false });
+      t.tick(1000);
+      await stop();
+      expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
+      expect((await t.hostBrowser.patch(studioUrl, { settings: { archiveEncoder: null, archiveQuality: "balanced" } })).status).toBe(200);
+      // A conflicting manual request cannot change the queued job's profile.
+      expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
+      const profile = async () => (await t.db.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1", [t.recordingId]))[0]!.archive_profile;
+      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+      const archiveCount = async () => (await t.db.query("SELECT id FROM outputs WHERE recording_id = $1 AND kind = 'archive'", [t.recordingId])).length;
+      await runner().drain();
+      expect(await processing()).toBe("ready");
+      expect(await archiveCount()).toBe(1);
+      await t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 });
+      expect(await profile()).toEqual({ version: 1, encoder: "libx265", quality: "high" });
+      await runner().drain();
+      expect(await processing()).toBe("ready");
+      expect(await archiveCount()).toBe(1);
+      expect((await t.hostBrowser.post(`${recordingUrl}/process`)).status).toBe(202);
+      expect(await profile()).toEqual({ version: 1, encoder: null, quality: "balanced" });
+      await runner().drain();
+      expect(await processing()).toBe("ready");
+      expect(await archiveCount()).toBe(0);
+    });
+
     it("publishes opt-in AAC mix and guest downloads without replacing the FLAC files", async () => {
       const recordingUrl = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
       expect((await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { aacAudio: true, audioFormat: "flac" } })).status).toBe(200);

@@ -136,16 +136,29 @@ export class ProcessingService {
    * that `rerunIfRunning` has a running job go again: it has already read its chunks, and a late
    * track would otherwise be missing from "ready" files with nothing to say so.
    */
-  async enqueue(recordingId: string, opts: { rerunIfRunning?: boolean; /** Start no sooner than this (waiting for a mask). */ delayMs?: number } = {}) {
+  async enqueue(recordingId: string, opts: { rerunIfRunning?: boolean; refreshArchiveProfile?: boolean; /** Start no sooner than this (waiting for a mask). */ delayMs?: number } = {}) {
     const delayMs = opts.delayMs ?? 0;
     // The row lock orders this against a job finishing, so the request can't fall between the two.
     const inserted = await this.db.transaction(async (tx) => {
-      await tx.query("SELECT 1 FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
+      const [locked] = await tx.query<{ archive_profile: unknown }>("SELECT archive_profile FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const rows = await tx.query(
         `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
          ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
         [newId("job"), recordingId, delayMs / 1000],
       );
+      if (rows.length > 0 && (locked?.archive_profile == null || opts.refreshArchiveProfile)) {
+        const [studio] = await tx.query<{ settings: unknown }>(
+          `SELECT st.settings FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id WHERE r.id = $1`,
+          [recordingId],
+        );
+        if (!studio) throw new Error("Recording studio not found");
+        const settings = studioSettings.pick({ archiveEncoder: true, archiveQuality: true }).parse(studio.settings);
+        const profile = JSON.stringify({ version: 1, encoder: settings.archiveEncoder, quality: settings.archiveQuality });
+        await tx.query(
+          `UPDATE recordings SET archive_profile = $2::jsonb WHERE id = $1 AND (archive_profile IS NULL OR $3)`,
+          [recordingId, profile, opts.refreshArchiveProfile ?? false],
+        );
+      }
       if (rows.length === 0 && delayMs === 0) {
         // Nothing left to wait for (the mask arrived, or the host said go): a job that was waiting starts now.
         await tx.query(
@@ -191,7 +204,7 @@ export class ProcessingService {
       if (changed) this.onChange(changed.session_id);
     }
     // A run already under way read the old choice when it started, so it goes again after.
-    await this.enqueue(recordingId, { rerunIfRunning: opts.filters !== undefined });
+    await this.enqueue(recordingId, { rerunIfRunning: opts.filters !== undefined, refreshArchiveProfile: true });
   }
 
   /**
