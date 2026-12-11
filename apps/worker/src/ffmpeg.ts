@@ -1,5 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { writeFile } from "node:fs/promises";
+
+/** A long speaker timeline can exceed the OS limit for a single command argument. */
+export async function filterGraphArgs(graph: string, scriptPath: string): Promise<string[]> {
+  if (Buffer.byteLength(graph) <= 64 * 1024) return ["-filter_complex", graph];
+  await writeFile(scriptPath, graph);
+  return ["-filter_complex_script", scriptPath];
+}
 
 export class FfmpegError extends Error {
   constructor(
