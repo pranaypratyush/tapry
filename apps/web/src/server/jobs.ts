@@ -1059,6 +1059,7 @@ export class JobRunner {
       audioFormat: settings.audioFormat,
       aacAudio: settings.aacAudio,
       archiveEncoder: settings.archiveEncoder ?? undefined,
+      archiveQuality: settings.archiveQuality,
       onProgress: (p) => void this.progress(rec, { stage: "rendering", ...p }),
     });
 

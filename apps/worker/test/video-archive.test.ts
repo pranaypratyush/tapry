@@ -15,7 +15,9 @@ const hasX265 = await Promise.all([
 
 it("uses the explicitly requested archive encoder and encoder-specific controls", () => {
   expect(archiveVideoArgs("libx265")).toEqual(["-c:v", "libx265", "-preset", "fast", "-crf", "24"]);
+  expect(archiveVideoArgs("libx265", "high")).toEqual(["-c:v", "libx265", "-preset", "fast", "-crf", "18"]);
   for (const encoder of ["hevc_nvenc", "av1_nvenc"] as const) {
+    expect(archiveVideoArgs(encoder, "high")).toEqual(["-c:v", encoder, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "18", "-b:v", "0"]);
     expect(archiveVideoArgs(encoder)).toEqual([
       "-c:v", encoder, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0",
     ]);

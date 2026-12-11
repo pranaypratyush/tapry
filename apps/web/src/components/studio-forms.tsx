@@ -137,6 +137,7 @@ export function StudioSettingsForm({
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
             aacAudio: f.get("aacAudio") === "on",
+            archiveQuality: f.get("archiveQuality") === "high" ? "high" : "balanced",
             archiveEncoder: archiveEncoder === "hevc_nvenc" || archiveEncoder === "av1_nvenc" || archiveEncoder === "libx265" ? archiveEncoder : null,
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
@@ -233,6 +234,12 @@ export function StudioSettingsForm({
               <option value="hevc_nvenc">HEVC (NVIDIA)</option>
               <option value="av1_nvenc">AV1 (NVIDIA)</option>
               <option value="libx265">HEVC (x265 CPU)</option>
+            </Select>
+          </Row>
+          <Row label={<label htmlFor="archive-quality">Archive quality</label>} help="High quality produces larger archive files. Applies to recordings processed from now on.">
+            <Select id="archive-quality" name="archiveQuality" defaultValue={settings.archiveQuality} className="sm:w-[280px]">
+              <option value="balanced">Balanced</option>
+              <option value="high">High quality</option>
             </Select>
           </Row>
           <Row
