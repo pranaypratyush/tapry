@@ -70,3 +70,7 @@ Implement this as independent topics that can be upstreamed apart from exports.
 ## Active execution
 
 The public fork is `pranaypratyush/tapry`, with four upstream drafts at `tapry/tapry#1-4`. The published fork includes archive presets, retry and late-upload profile snapshots, and actual encoder metadata. Continue direct source alignment and measured GPU composition. Verify the parity gates above before enabling either. GitHub Actions reported an account lock due to a billing issue. Compose deployment and GPU qualification are separate. YouTube ingest requires separate authorization and synthetic media.
+
+The isolated NVIDIA Compose rehearsal at `bb43b22` captured 45 minutes and 12 seconds across four Chromium contexts, including a guest reconnect and delayed upload. The worker took about 36 minutes to process the recording. All 15 browser downloads passed codec and duration checks, and both combined videos passed full CUDA decode. The shared-host synthetic source averaged about 1.6 video frames per second. Representative frame rate and image quality still need a session using separate guest devices.
+
+A separate continuous-audio Compose pilot showed the expected speaker in the large tile for all four microphone turns. In a GPU-loss test, a requested HEVC archive failed three times. The prior revision, all 36 raw chunk rows, all 15 individual download hashes, and every ZIP member hash survived. Local evidence is under `.tapry-local/evidence/compose-qualification`.
