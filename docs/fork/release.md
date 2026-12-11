@@ -34,3 +34,14 @@ For GPU deployment, change the `worker.image` value in the override to `ghcr.io/
 Keep `main` a fast-forward mirror of `upstream/main`. For each sync, fetch upstream and fast-forward `main`, then create an integration candidate from `podcast` and merge the refreshed `main` into that candidate. Validate the composed result on the candidate before proposing its merge to `podcast` through the normal protected-branch review flow. Never merge fork work into mirror `main` or bypass branch protection.
 
 A local ancestry rehearsal can use a disposable synthetic upstream commit: create a temporary commit atop the mirror, fast-forward a temporary mirror ref to it, then merge that ref into a temporary candidate based on `podcast`. Confirm the candidate includes the exact `podcast` base and synthetic mirror update, then discard the temporary refs. No remote refs are changed.
+
+## Upstream topic ledger
+
+Open upstream pull requests and their topic heads as of this ledger:
+
+- [Media metadata #1](https://github.com/tapry/tapry/pull/1): `feat/media-metadata` at `51278ca00a5329cb6d8ade314168529fd221adb9`.
+- [Speaker panel #2](https://github.com/tapry/tapry/pull/2): `feat/speaker-panel` at `5ade235be34162fcd18bdd45d273848f32f22056`.
+- [NVIDIA H.264 encoding #3](https://github.com/tapry/tapry/pull/3): `feat/video-encoder` at `6528446fa479096861c195cc7923a18a5943bea2`.
+- [YouTube streaming #4](https://github.com/tapry/tapry/pull/4): `feat/youtube-live` at `d424f4e3f65e1a0b05726cce734252f7a928d788`.
+
+After prerequisite topics land, refresh the mirror and replay dependent topic commits onto it. Split review in dependency order: AAC delivery, archive renderer, archive settings, archive quality and profile snapshot, archive audio, then NVDEC on the NVIDIA encoding and archive renderer prerequisites. Review each replay with `git range-diff` and retire equivalent fork commits after the upstream merges. Fork release configuration and frame graph plan commits remain on `podcast`.
