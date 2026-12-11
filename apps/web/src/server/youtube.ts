@@ -98,7 +98,7 @@ export class YouTubeBroadcasts {
   constructor(private db: Db, private egress: BroadcastEgress | null) {}
 
   async status(host: Participant): Promise<BroadcastStatus> {
-    if (host.role !== "host" || host.solo || !(await this.disclosesBroadcast(host.sessionId))) return { enabled: false };
+    if (!this.egress || host.role !== "host" || host.solo || !(await this.isOperatorStudio(host.sessionId))) return { enabled: false };
     const [row] = await this.db.query<{ state: State; reachable: boolean }>(
       "SELECT state, reachable AND checked_at > now() - interval '30 seconds' AS reachable FROM youtube_broadcasts WHERE session_id = $1",
       [host.sessionId],
@@ -206,7 +206,15 @@ export class YouTubeBroadcasts {
 
   /** Rendered on the server with the green room so a late guest sees it before joining. */
   async disclosesBroadcast(sessionId: string) {
-    if (!this.egress) return false;
+    if (this.egress && await this.isOperatorStudio(sessionId)) return true;
+    // LiveKit can still be sending after the web process restarts without a stream key.
+    const [active] = await this.db.query(
+      `SELECT 1 FROM youtube_broadcasts WHERE session_id = $1 AND state IN ${activeStates}`, [sessionId],
+    );
+    return !!active;
+  }
+
+  private async isOperatorStudio(sessionId: string) {
     // The key belongs to the server operator. A signed-up account cannot broadcast to it.
     const [row] = await this.db.query(
       `SELECT u.id FROM sessions s JOIN studios st ON st.id = s.studio_id JOIN users u ON u.id = st.owner_id
@@ -217,7 +225,7 @@ export class YouTubeBroadcasts {
 
   private async requireHost(p: Participant) {
     if (!this.egress) throw new ApiError(404, "broadcast_disabled", "YouTube broadcasting is not configured");
-    if (p.role !== "host" || p.solo || !(await this.disclosesBroadcast(p.sessionId))) {
+    if (p.role !== "host" || p.solo || !(await this.isOperatorStudio(p.sessionId))) {
       throw new ApiError(403, "host_only", "Only the operator's studio host can broadcast");
     }
     return this.egress;

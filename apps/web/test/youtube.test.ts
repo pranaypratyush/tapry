@@ -15,6 +15,7 @@ describe("YouTube broadcast", () => {
     const t = await setup();
     const host = t.client({ token: t.host.token });
     const path = `/sessions/${t.sessionId}/youtube`;
+    expect(await t.services.youtube.disclosesBroadcast(t.sessionId)).toBe(false);
     expect((await host.get(path)).body).toEqual({ enabled: false });
     expect((await host.post(path)).status).toBe(404);
   });
@@ -72,6 +73,23 @@ describe("YouTube broadcast", () => {
     expect(live.stop).toHaveBeenCalledTimes(2);
     expect((await host.post(path)).status).toBe(409);
   });
+
+  it("still warns late guests after a restart without the key while an existing feed can be active", async () => {
+    const live = egress();
+    const t = await setup(undefined, { youtube: live });
+    const host = t.client({ token: t.host.token });
+    const path = `/sessions/${t.sessionId}/youtube`;
+    await expectOk(host.post(path));
+
+    const withoutKey = new YouTubeBroadcasts(t.db, null);
+    expect(await withoutKey.disclosesBroadcast(t.sessionId)).toBe(true);
+
+    await expectOk(host.del(path));
+    expect(await withoutKey.disclosesBroadcast(t.sessionId)).toBe(true);
+    await t.services.youtube.reconcile();
+    expect(await withoutKey.disclosesBroadcast(t.sessionId)).toBe(false);
+  });
+
   it("does not block DB access, uploads, or a second poll while the provider is unresponsive", async () => {
     const live = egress();
     let markEntered!: () => void;
