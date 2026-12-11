@@ -1379,8 +1379,8 @@ async function renderCombined(
       durationMs: await probeDurationMs(opts.ffprobe, path), ...gain }];
   }
   const [browserDuration, archiveDuration] = await Promise.all([
-    verifyVideoOutput(opts.ffprobe, path, "h264", mixAudio, timeoutMs),
-    verifyVideoOutput(opts.ffprobe, archivePath, archive === "av1_nvenc" ? "av1" : "hevc", mixAudio, timeoutMs),
+    verifyVideoOutput(opts.ffprobe, path, "h264", mixAudio, opts.durationMs, timeoutMs),
+    verifyVideoOutput(opts.ffprobe, archivePath, archive === "av1_nvenc" ? "av1" : "hevc", mixAudio, opts.durationMs, timeoutMs),
   ]);
   return [
     { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4", durationMs: browserDuration, ...gain },
@@ -1390,13 +1390,14 @@ async function renderCombined(
 }
 
 /** Verify both required files before returning them to the job that publishes the revision. */
-async function verifyVideoOutput(ffprobe: string, path: string, video: string, audio: boolean, timeoutMs: number): Promise<number> {
+async function verifyVideoOutput(ffprobe: string, path: string, video: string, audio: boolean, expectedMs: number, timeoutMs: number): Promise<number> {
   const data = await run(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name:format=duration",
     "-of", "json", path], { timeoutMs });
   const { streams, format } = JSON.parse(data) as { streams?: Array<{ codec_name?: string }>; format?: { duration?: string } };
   const codecs = streams?.map((stream) => stream.codec_name);
   const durationMs = Math.round(Number(format?.duration) * 1000);
-  if (!codecs?.includes(video) || (audio && !codecs.includes("aac")) || !Number.isFinite(durationMs) || durationMs <= 0) {
+  // Allow container padding and output frame rounding without accepting a truncated take.
+  if (!codecs?.includes(video) || (audio && !codecs.includes("aac")) || !Number.isFinite(durationMs) || Math.abs(durationMs - expectedMs) > 150) {
     throw new Error(`Required combined ${video.toUpperCase()} video output could not be verified`);
   }
   return durationMs;

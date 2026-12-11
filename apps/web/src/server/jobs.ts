@@ -1056,6 +1056,7 @@ export class JobRunner {
       loudness: settings.levelLoudness ? PODCAST_LOUDNESS : null,
       audioFormat: settings.audioFormat,
       aacAudio: settings.aacAudio,
+      archiveEncoder: settings.archiveEncoder ?? undefined,
       onProgress: (p) => void this.progress(rec, { stage: "rendering", ...p }),
     });
 
