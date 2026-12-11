@@ -48,7 +48,7 @@ describe.skipIf(!hasX265)("combined MKV companion", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
-  async function loggingEncoder(name: string, replaceArchiveWith?: string) {
+  async function loggingEncoder(name: string, replaceArchiveWith?: string, shortenArchive = false) {
     const log = join(dir, `${name}.jsonl`);
     const bin = join(dir, `${name}.cjs`);
     await writeFile(bin, `#!${process.execPath}
@@ -59,6 +59,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const encoder = args.indexOf("libx265");
 const replacement = ${JSON.stringify(replaceArchiveWith ?? "")};
 if (encoder >= 0 && replacement) args[encoder] = replacement;
+if (encoder >= 0 && ${shortenArchive}) args[args.lastIndexOf("-t") + 1] = "0.4";
 const result = spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" });
 process.exit(result.status ?? 1);
 `);
@@ -103,6 +104,9 @@ process.exit(result.status ?? 1);
     })).rejects.toThrow("exited with");
     const wrongCodec = await loggingEncoder("archive-wrong-codec", "libx264");
     await expect(renderRecording(tracks, { ...options("archive-wrong-codec"), ffmpeg: wrongCodec.bin }))
+      .rejects.toThrow("Required combined HEVC video output could not be verified");
+    const truncated = await loggingEncoder("archive-truncated", undefined, true);
+    await expect(renderRecording(tracks, { ...options("archive-truncated"), ffmpeg: truncated.bin }))
       .rejects.toThrow("Required combined HEVC video output could not be verified");
     expect(skipped).toEqual([]);
   });
