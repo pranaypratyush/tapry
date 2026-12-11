@@ -14,6 +14,10 @@ export const MASK_GRACE_MS = 15_000;
 
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
 
+export function publishedOutputsAvailable(processing: string, revision: number, waitingSnapshot: unknown[] | null): boolean {
+  return processing === "ready" || (processing === "failed" && revision > 0 && waitingSnapshot !== null);
+}
+
 /** A running job's step: collecting the uploads, rendering file `done + 1` of `total`, saving, transcribing. */
 export interface RecordingProgress {
   stage: "collecting" | "rendering" | "saving" | "transcribing";
@@ -359,7 +363,7 @@ export class ProcessingService {
       processingError: r.processing_error,
       skippedTracks: r.skipped_tracks,
       revision: r.revision,
-      zipAvailable: r.processing === "ready" || (r.processing === "failed" && r.revision > 0 && r.published_waiting_tracks !== null),
+      zipAvailable: publishedOutputsAvailable(r.processing, r.revision, r.published_waiting_tracks),
       transcript: r.transcript,
       notes: r.notes,
       notesError: r.notes_error,
@@ -430,67 +434,67 @@ export class ProcessingService {
   async zipContents(owner: User, studioId: string, recordingId: string) {
     const consent = await this.consentRecord(owner, studioId, recordingId);
     return this.db.transaction(async (tx) => {
-    const [rec] = await tx.query<{
-      processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
-      revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
-      published_waiting_tracks: Array<{ display_name: string; kind: "audio" | "video" | "screen" }> | null;
-    }>(
-      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks, r.published_waiting_tracks FROM recordings r
-       JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
-       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL FOR UPDATE OF r`,
-      [recordingId, studioId, owner.accountId],
-    );
-    if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
-    if (rec.processing !== "ready" && (rec.processing !== "failed" || rec.revision === 0 || rec.published_waiting_tracks === null)) throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
-    const files = await tx.query<{ file_name: string; bytes: number; storage_key: string; created_at: Date }>(
-      `SELECT o.file_name, o.bytes, o.storage_key, o.created_at
-       FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
-       WHERE o.recording_id = $1
-       ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
-      [recordingId],
-    );
-    // Who is in these files, and whose recording isn't: still on its way (the files were made
-    // before their upload finished) or unreadable. Someone downloading before a guest comes
-    // back gets a zip that says so, and the next set of files has the next revision number.
-    const included = await tx.query<{ display_name: string }>(
-      `SELECT p.display_name FROM participants p
-       WHERE EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = p.id)
-       ORDER BY p.created_at`,
-      [recordingId],
-    );
-    const waiting = rec.published_waiting_tracks ?? await tx.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
-      `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
-       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND t.status <> 'complete'
-       ORDER BY p.display_name, t.kind`,
-      [recordingId],
-    );
-    const missing = [
-      ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hadn't finished when these files were made" })),
-      ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
-    ];
-    const revision = Math.max(1, rec.revision);
-    const started = new Date(rec.started_at).toISOString(); // 2026-10-30T19:59:…Z
-    const who = [...new Set(missing.map((m) => m.name))];
-    const label = who.length === 0 ? "" : ` - missing ${who.length <= 2 ? who.join(" and ") : `${who.length} people`}`;
-    const title = `${rec.studio_name}${rec.number ? `, Recording ${rec.number}` : ""}`;
-    const about = [
-      `About these files: ${title}`,
-      `Revision ${revision}${rec.processed_at ? `, made ${new Date(rec.processed_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}`,
-      "",
-      `In these files: ${included.length ? included.map((p) => p.display_name).join(", ") : "nobody's own files"}`,
-      missing.length ? "Missing from these files:" : "Missing from these files: nothing. Every recording that was made is in them.",
-      ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`),
-      ...(missing.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
-      "",
-      "A revision is one set of finished files. They are made again, with the next number, when a late upload arrives or the recording is processed again: a higher number is newer.",
-      "",
-    ].join("\n");
-    return {
-      fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC - r${revision}${label}.zip`,
-      files: files.map((f) => ({ name: f.file_name, size: f.bytes, key: f.storage_key, lastModified: new Date(f.created_at) })),
-      about: { fileName: "About these files.txt", body: about, missing: missing.length > 0 },
-      consent,
-    };
+      const [rec] = await tx.query<{
+        processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
+        revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
+        published_waiting_tracks: Array<{ display_name: string; kind: "audio" | "video" | "screen" }> | null;
+      }>(
+        `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks, r.published_waiting_tracks FROM recordings r
+         JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
+         WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL FOR UPDATE OF r`,
+        [recordingId, studioId, owner.accountId],
+      );
+      if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
+      if (!publishedOutputsAvailable(rec.processing, rec.revision, rec.published_waiting_tracks)) throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
+      const files = await tx.query<{ file_name: string; bytes: number; storage_key: string; created_at: Date }>(
+        `SELECT o.file_name, o.bytes, o.storage_key, o.created_at
+         FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
+         WHERE o.recording_id = $1
+         ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
+        [recordingId],
+      );
+      // Who is in these files, and whose recording isn't: still on its way (the files were made
+      // before their upload finished) or unreadable. Someone downloading before a guest comes
+      // back gets a zip that says so, and the next set of files has the next revision number.
+      const included = await tx.query<{ display_name: string }>(
+        `SELECT p.display_name FROM participants p
+         WHERE EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = p.id)
+         ORDER BY p.created_at`,
+        [recordingId],
+      );
+      const waiting = rec.published_waiting_tracks ?? await tx.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+        `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
+         WHERE t.recording_id = $1 AND t.kind <> 'mask' AND t.status <> 'complete'
+         ORDER BY p.display_name, t.kind`,
+        [recordingId],
+      );
+      const missing = [
+        ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hadn't finished when these files were made" })),
+        ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
+      ];
+      const revision = Math.max(1, rec.revision);
+      const started = new Date(rec.started_at).toISOString(); // 2026-10-30T19:59:…Z
+      const who = [...new Set(missing.map((m) => m.name))];
+      const label = who.length === 0 ? "" : ` - missing ${who.length <= 2 ? who.join(" and ") : `${who.length} people`}`;
+      const title = `${rec.studio_name}${rec.number ? `, Recording ${rec.number}` : ""}`;
+      const about = [
+        `About these files: ${title}`,
+        `Revision ${revision}${rec.processed_at ? `, made ${new Date(rec.processed_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}`,
+        "",
+        `In these files: ${included.length ? included.map((p) => p.display_name).join(", ") : "nobody's own files"}`,
+        missing.length ? "Missing from these files:" : "Missing from these files: nothing. Every recording that was made is in them.",
+        ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`),
+        ...(missing.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
+        "",
+        "A revision is one set of finished files. They are made again, with the next number, when a late upload arrives or the recording is processed again: a higher number is newer.",
+        "",
+      ].join("\n");
+      return {
+        fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC - r${revision}${label}.zip`,
+        files: files.map((f) => ({ name: f.file_name, size: f.bytes, key: f.storage_key, lastModified: new Date(f.created_at) })),
+        about: { fileName: "About these files.txt", body: about, missing: missing.length > 0 },
+        consent,
+      };
     });
   }
 

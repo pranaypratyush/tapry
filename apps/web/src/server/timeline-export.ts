@@ -12,6 +12,7 @@ import { ffmpegFrameRate, studioSettings, type FrameRate } from "@tapry/shared";
 import type { User } from "./auth";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
+import { publishedOutputsAvailable } from "./processing";
 
 export interface TimelineFile {
   fileName: string;
@@ -263,7 +264,7 @@ export class TimelineExports {
       [recordingId, studioId, user.accountId],
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
-    if ((rec.processing !== "ready" && !(rec.processing === "failed" && rec.revision > 0 && rec.published_waiting_tracks !== null)) || rec.stopped_at === null) throw new ApiError(409, "not_ready", "The timeline is made once the recording's files are ready");
+    if (!publishedOutputsAvailable(rec.processing, rec.revision, rec.published_waiting_tracks) || rec.stopped_at === null) throw new ApiError(409, "not_ready", "The timeline is made once the recording's files are ready");
     const outputs = await this.db.query<{ kind: TimelineFile["kind"]; file_name: string; duration_ms: number | null }>(
       `SELECT o.kind, o.file_name, o.duration_ms FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = $1 AND o.kind IN ('audio', 'video', 'screen') AND o.file_name NOT LIKE '% - audio (original).%'
