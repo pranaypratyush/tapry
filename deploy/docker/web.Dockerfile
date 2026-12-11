@@ -2,6 +2,7 @@
 # Tapry web app (studio UI, API) and worker (`node worker.cjs`: recording processing + transcripts).
 # Build from the repo root:  docker build -f deploy/docker/web.Dockerfile -t tapry/web .
 
+ARG RUNTIME_IMAGE=node:22-bookworm-slim
 FROM node:22-bookworm-slim AS base
 ENV PNPM_HOME=/pnpm COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1
 RUN corepack enable
@@ -45,7 +46,7 @@ RUN curl -fsSL -o "/out/ggml-${WHISPER_MODEL}.bin" "https://huggingface.co/ggerg
  && curl -fsSL -o "/out/${VAD_MODEL}" "https://huggingface.co/ggml-org/whisper-vad/resolve/main/${VAD_MODEL}" \
  && echo "${VAD_MODEL_SHA256}  /out/${VAD_MODEL}" | sha256sum -c -
 
-FROM node:22-bookworm-slim AS runtime
+FROM ${RUNTIME_IMAGE} AS runtime
 ARG WHISPER_MODEL=base
 # Set by the release workflow; shown by /api/health.
 ARG TAPRY_VERSION=dev

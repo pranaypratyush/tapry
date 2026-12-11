@@ -106,16 +106,25 @@ a quiet track is raised by at most 20 dB (so a mic left muted doesn't turn into 
 
 ## NVIDIA video encoding
 
-The recording worker supports optional H.264 hardware encoding. On Docker Engine with the
-NVIDIA Container Toolkit configured, start the worker with the NVIDIA overlay:
+The web image and default CPU worker keep Debian Bookworm's FFmpeg. The NVIDIA overlay builds a
+separate worker image on Debian Trixie, whose FFmpeg includes `hevc_nvenc`, `av1_nvenc`, and
+`libx265`. This affects only the worker image; web and the normal release image stay on
+Bookworm. Build and start the NVIDIA worker with Docker Engine and the NVIDIA Container Toolkit
+configured:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
 ```
 
-For a worker running directly on the host, set `VIDEO_ENCODER=h264_nvenc`. Its FFmpeg build and
-driver must be able to encode on the GPU. The worker performs a real encode probe, retries a failed
-hardware render on the CPU, and records the encoder and fallback in the worker log.
+The overlay defaults to H.264. Select HEVC or AV1 in the studio's recording settings. Build
+explicitly with `docker compose -f docker-compose.yml -f docker-compose.nvidia.yml build worker`
+before starting the stack if desired. Set `WORKER_RUNTIME_IMAGE` to another Node image only
+when it includes a compatible FFmpeg; the default is `node:22-trixie-slim`.
+
+The container runtime and NVIDIA driver must support the selected encoder. The worker performs
+a real encode probe, retries a failed hardware render on the CPU, and records the encoder and
+fallback in the worker log. For a worker running directly on the host, install FFmpeg with the
+selected encoder and set `VIDEO_ENCODER` accordingly.
 
 ## Transcripts
 
