@@ -23,11 +23,11 @@ export function h264Args(encoder: VideoEncoder, quality: number, maxBitrate?: nu
   return ["-c:v", encoder, ...settings, ...cap];
 }
 
-/** Encode an actual frame. Listing encoders alone can't check driver or device access. */
+/** Encode an actual frame at a supported recording size to check driver and device access. */
 export async function canEncodeNvenc(ffmpeg: string): Promise<boolean> {
   try {
     await run(ffmpeg, [
-      "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=128x128:rate=30",
+      "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=1280x720:rate=30",
       "-frames:v", "1", ...h264Args("h264_nvenc", 20), "-f", "null", "-",
     ], { timeoutMs: 10_000 });
     return true;

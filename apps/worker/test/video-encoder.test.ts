@@ -101,7 +101,7 @@ process.exit(result.status ?? 1);
     const outputs = await renderRecording(tracks, { ...opts, videoEncoder: "h264_nvenc" });
     const calls = await commands();
     expect(calls.filter((args) => args.includes("h264_nvenc"))).toEqual([calls[0]]);
-    expect(calls[0]).toEqual(expect.arrayContaining(["lavfi", "-frames:v", "1", "h264_nvenc"]));
+    expect(calls[0]).toEqual(expect.arrayContaining(["lavfi", "color=size=1280x720:rate=30", "-frames:v", "1", "h264_nvenc"]));
     expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "libx264", fallback: "probe_failed" }]);
     expect(outputs.map((output) => output.kind)).toEqual(["audio", "video", "combined"]);
     expect(skipped).toEqual([]);
