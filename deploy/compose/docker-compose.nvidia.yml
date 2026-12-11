@@ -1,0 +1,13 @@
+# Optional overlay for Docker Engine with the NVIDIA Container Toolkit.
+services:
+  worker:
+    environment:
+      VIDEO_ENCODER: h264_nvenc
+      NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
