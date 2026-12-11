@@ -622,4 +622,20 @@ CREATE INDEX filter_changes_recording ON filter_changes (recording_id, participa
   `ALTER TABLE recordings ADD COLUMN revision integer NOT NULL DEFAULT 0;
 UPDATE recordings SET revision = 1 WHERE processed_at IS NOT NULL;
 `,
+  `
+-- A shared YouTube stream key can be leased to only one room, including an uncertain start.
+CREATE TABLE youtube_broadcasts (
+  session_id text PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  attempt_id text NOT NULL UNIQUE,
+  egress_id text,
+  state text NOT NULL CHECK (state IN ('idle', 'starting', 'live', 'stopping', 'failed')),
+  reachable boolean NOT NULL DEFAULT true,
+  checked_at timestamptz NOT NULL DEFAULT now(),
+  poll_token text,
+  poll_until timestamptz,
+  settle_at timestamptz NOT NULL
+);
+CREATE UNIQUE INDEX youtube_broadcast_destination ON youtube_broadcasts ((true))
+  WHERE state IN ('starting', 'live', 'stopping');
+`,
 ];

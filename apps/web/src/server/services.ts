@@ -29,6 +29,7 @@ import { RecapService } from "./recap";
 import type { Storage } from "./storage";
 import { StudioService } from "./studios";
 import { UploadService } from "./uploads";
+import { YouTubeBroadcasts, type BroadcastEgress } from "./youtube";
 
 export interface Services {
   db: Db;
@@ -39,6 +40,7 @@ export interface Services {
   uploads: UploadService;
   processing: ProcessingService;
   call: CallService;
+  youtube: YouTubeBroadcasts;
   /** Guests' recap email, asked for on the end screen. */
   recaps: RecapService;
   /** Where guests' end screen points ("Record your own, free"); null for none. */
@@ -97,7 +99,7 @@ export function createServices(
   db: Db,
   /** The server's own storage; sessions of accounts with their own bucket are routed past it. */
   serverStorage: Storage,
-  opts: { auth: AuthOptions; now?: () => number; hub?: LiveHub; call?: CallConfig | null; guestPromoUrl?: string | null; mailer?: Mailer | null; /** This server's public address, for links in email. */ appUrl?: string | null; bytesPerSecondCap?: number; speedTestOrigins?: string[]; siteOrigins?: string[]; /** The AI notes models this server has set up, by name. */ notes?: { local?: string | null; outside?: string | null }; health?: Omit<HealthOptions, "call">; serverInfo?: ServerInfo; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig | null; paddle?: PaddleOptions | null; ownStorage?: { serverKey: string | null; allowPrivate?: boolean; make?: MakeStorage; resolve?: (host: string) => Promise<string[]> }; /** Product events; only ever given on Tapry Cloud. */ analytics?: AnalyticsConfig | null } = {
+  opts: { auth: AuthOptions; now?: () => number; hub?: LiveHub; call?: CallConfig | null; youtube?: BroadcastEgress | null; guestPromoUrl?: string | null; mailer?: Mailer | null; /** This server's public address, for links in email. */ appUrl?: string | null; bytesPerSecondCap?: number; speedTestOrigins?: string[]; siteOrigins?: string[]; /** The AI notes models this server has set up, by name. */ notes?: { local?: string | null; outside?: string | null }; health?: Omit<HealthOptions, "call">; serverInfo?: ServerInfo; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig | null; paddle?: PaddleOptions | null; ownStorage?: { serverKey: string | null; allowPrivate?: boolean; make?: MakeStorage; resolve?: (host: string) => Promise<string[]> }; /** Product events; only ever given on Tapry Cloud. */ analytics?: AnalyticsConfig | null } = {
     auth: { allowSignup: false },
   },
 ): Services {
@@ -136,6 +138,7 @@ export function createServices(
     uploads: new UploadService(db, storage, (sessionId) => live.publishSoon(sessionId), maybeProcess, { now: opts.now, bytesPerSecondCap: opts.bytesPerSecondCap }),
     processing,
     call: new CallService(db, opts.call ?? null),
+    youtube: new YouTubeBroadcasts(db, opts.youtube ?? null),
     recaps: new RecapService(db, !!opts.mailer, () => processing.onEnqueue()),
     guestPromoUrl: opts.guestPromoUrl ?? null,
     speedTest: { limiter: new SpeedTestLimiter(undefined, opts.now), origins: opts.speedTestOrigins ?? [] },

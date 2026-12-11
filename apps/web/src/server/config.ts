@@ -80,6 +80,8 @@ const env = z.object({
   LIVEKIT_URL: unsetIfEmpty(z.string().url()),
   LIVEKIT_API_KEY: unsetIfEmpty(z.string()),
   LIVEKIT_API_SECRET: unsetIfEmpty(z.string()),
+  YOUTUBE_STREAM_KEY: unsetIfEmpty(z.string().regex(/^[a-zA-Z0-9_-]+$/)),
+  LIVEKIT_EGRESS_API_URL: unsetIfEmpty(z.string().url()),
   /**
    * Lets accounts record into their own S3-compatible bucket: their secret keys are stored
    * encrypted with this. Unset (default): own storage is off. Changing it makes saved keys unreadable.
@@ -171,6 +173,7 @@ export interface Config {
   /** How recordings get processed; `inProcess` false when a separate worker does it. */
   worker: WorkerConfig & { inProcess: boolean };
   call: CallConfig | null;
+  youtube: { key: string; apiUrl?: string } | null;
   guestPromoUrl: string | null;
   mail: { smtp: SmtpConfig; appUrl: string } | null;
   speedTestOrigins: string[];
@@ -243,6 +246,9 @@ export function loadConfig(source: Record<string, string | undefined> = process.
       cloud: cfg.TAPRY_CLOUD,
     },
     call: cfg.LIVEKIT_URL ? { url: cfg.LIVEKIT_URL, apiKey: cfg.LIVEKIT_API_KEY!, apiSecret: cfg.LIVEKIT_API_SECRET! } : null,
+    youtube: cfg.LIVEKIT_URL && cfg.YOUTUBE_STREAM_KEY && !cfg.TAPRY_CLOUD
+      ? { key: cfg.YOUTUBE_STREAM_KEY, apiUrl: cfg.LIVEKIT_EGRESS_API_URL }
+      : null,
     guestPromoUrl: cfg.GUEST_PROMO_URL ?? null,
     mail: cfg.SMTP_HOST
       ? {
