@@ -26,7 +26,8 @@ describe("YouTube broadcast", () => {
     const host = t.client({ token: t.host.token });
     const guest = t.client({ token: t.guest.token });
     expect((await t.client().post(path)).status).toBe(401);
-    expect((await guest.get(path)).body).toEqual({ enabled: false, notice: true });
+    expect((await guest.get(path)).body).toEqual({ enabled: false });
+    expect(await t.services.youtube.disclosesBroadcast(t.sessionId)).toBe(true);
     expect((await guest.post(path)).status).toBe(403);
     expect((await guest.del(path)).status).toBe(403);
     const account = t.client();
@@ -71,6 +72,49 @@ describe("YouTube broadcast", () => {
     expect(live.stop).toHaveBeenCalledTimes(2);
     expect((await host.post(path)).status).toBe(409);
   });
+  it("does not block DB access, uploads, or a second poll while the provider is unresponsive", async () => {
+    const live = egress();
+    let markEntered!: () => void;
+    let finishFind!: (value: typeof airing) => void;
+    const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+    const result = new Promise<typeof airing>((resolve) => { finishFind = resolve; });
+    live.find.mockImplementationOnce(() => {
+      markEntered();
+      return result;
+    });
+    const t = await setup(undefined, { youtube: live });
+    const host = t.client({ token: t.host.token });
+    const path = `/sessions/${t.sessionId}/youtube`;
+    await expectOk(host.post(path));
+    const reconcile = t.services.youtube.reconcile();
+    await entered;
+    const accessible = Promise.all([
+      t.db.query("SELECT id FROM recordings WHERE id = $1", [t.recordingId]),
+      t.call(`/sessions/${t.sessionId}/tracks`, {
+        recordingId: t.recordingId, kind: "audio", mimeType: "audio/webm;codecs=opus", startedAt: t.now(),
+      }),
+      t.services.youtube.reconcile(),
+    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Database blocked behind LiveKit")), 3000);
+      });
+      const [recordings, uploadTrack] = await Promise.race([accessible, deadline]);
+      expect(recordings).toEqual([{ id: t.recordingId }]);
+      expect(uploadTrack.status).toBe(201);
+      expect(live.find).toHaveBeenCalledTimes(1);
+      expect((await host.del(path)).body).toMatchObject({ state: "stopping" });
+    } finally {
+      clearTimeout(timer);
+      finishFind(airing);
+      await reconcile;
+    }
+    expect((await host.get(path)).body).toMatchObject({ state: "stopping" });
+    await t.services.youtube.reconcile();
+    expect((await host.get(path)).body).toMatchObject({ state: "idle" });
+  });
+
 });
 
 describe("LiveKit YouTube transport", () => {

@@ -20,7 +20,7 @@ const YOUTUBE_INGEST = "rtmps://a.rtmps.youtube.com:443/live2/";
 const START_SETTLE_SECONDS = 90;
 
 type State = "starting" | "live" | "stopping" | "failed" | "idle";
-export type BroadcastStatus = { enabled: false; notice?: true } | { enabled: true; state: State; reachable: boolean };
+export type BroadcastStatus = { enabled: false } | { enabled: true; state: State; reachable: boolean };
 type ProviderState = "starting" | "live" | "stopping" | "failed" | "idle";
 type BroadcastEgressInfo = { id: string; state: ProviderState };
 
@@ -98,8 +98,7 @@ export class YouTubeBroadcasts {
   constructor(private db: Db, private egress: BroadcastEgress | null) {}
 
   async status(host: Participant): Promise<BroadcastStatus> {
-    if (!this.egress || host.solo || !(await this.isOperatorStudio(host.sessionId))) return { enabled: false };
-    if (host.role !== "host") return { enabled: false, notice: true };
+    if (host.role !== "host" || host.solo || !(await this.disclosesBroadcast(host.sessionId))) return { enabled: false };
     const [row] = await this.db.query<{ state: State; reachable: boolean }>(
       "SELECT state, reachable AND checked_at > now() - interval '30 seconds' AS reachable FROM youtube_broadcasts WHERE session_id = $1",
       [host.sessionId],
@@ -158,40 +157,56 @@ export class YouTubeBroadcasts {
   async reconcile(): Promise<void> {
     const egress = this.egress;
     if (!egress) return;
-    await this.db.transaction(async (tx) => {
-      const [row] = await tx.query<BroadcastRow & { ended: boolean; settled: boolean }>(
-        `SELECT b.*, s.status <> 'open' AS ended, b.settle_at < now() AS settled
-         FROM youtube_broadcasts b JOIN sessions s ON b.session_id = s.id
-         WHERE b.state IN ${activeStates} FOR UPDATE OF b SKIP LOCKED`,
-      );
-      if (!row) return;
-      let next = row.ended ? "stopping" as const : row.state;
-      let id = row.egress_id;
-      let reachable = true;
-      try {
-        const info = await egress.find(row.session_id, id);
-        if (info) {
-          id = info.id;
-          if (info.state === "idle" || info.state === "failed") next = info.state;
-          else if (next === "stopping") {
-            if (info.state !== "stopping") {
-              const result = await egress.stop(id);
-              if (result.state === "idle" || result.state === "failed") next = result.state;
-            }
-          } else next = info.state;
-        } else if (id || row.settled) next = next === "stopping" ? "idle" : "failed";
-      } catch {
-        reachable = false;
-        // Keep the lease if Egress is unavailable. Provider errors may contain the stream key.
-      }
-      await tx.query(
-        "UPDATE youtube_broadcasts SET egress_id = $2, state = $3, reachable = $4, checked_at = now() WHERE attempt_id = $1",
-        [row.attempt_id, id, next, reachable],
-      );
-    });
+    const poll = crypto.randomUUID();
+    // Two SDK calls can take at most 40 seconds. A durable lease keeps two app
+    // processes from stopping the same job, without holding a DB transaction open.
+    const [row] = await this.db.query<BroadcastRow & { ended: boolean; settled: boolean }>(
+      `UPDATE youtube_broadcasts b SET poll_token = $1, poll_until = now() + interval '60 seconds'
+       FROM sessions s WHERE b.session_id = s.id AND b.state IN ${activeStates}
+       AND (b.poll_until IS NULL OR b.poll_until < now())
+       RETURNING b.*, s.status <> 'open' AS ended, b.settle_at < now() AS settled`,
+      [poll],
+    );
+    if (!row) return;
+    let next = row.ended ? "stopping" as const : row.state;
+    let id = row.egress_id;
+    let reachable = true;
+    try {
+      const info = await egress.find(row.session_id, id);
+      if (info) {
+        id = info.id;
+        if (info.state === "idle" || info.state === "failed") next = info.state;
+        else if (next === "stopping") {
+          if (info.state !== "stopping") {
+            const [ownsLease] = await this.db.query(
+              `SELECT 1 FROM youtube_broadcasts WHERE attempt_id = $1 AND poll_token = $2
+               AND poll_until > now() AND state IN ${activeStates}`, [row.attempt_id, poll],
+            );
+            if (!ownsLease) return;
+            const result = await egress.stop(id);
+            if (result.state === "idle" || result.state === "failed") next = result.state;
+          }
+        } else next = info.state;
+      } else if (id || row.settled) next = next === "stopping" ? "idle" : "failed";
+    } catch {
+      reachable = false;
+      // Keep the lease if Egress is unavailable. Provider errors may contain the stream key.
+    }
+    await this.db.query(
+      `UPDATE youtube_broadcasts SET egress_id = COALESCE($2, egress_id),
+       state = CASE
+         WHEN $2::text IS NULL AND egress_id IS NOT NULL THEN state
+         WHEN state = 'stopping' AND $3 IN ('starting', 'live') THEN state
+         ELSE $3 END,
+       reachable = $4, checked_at = now(), poll_token = NULL, poll_until = NULL
+       WHERE attempt_id = $1 AND poll_token = $5 AND state IN ${activeStates}`,
+      [row.attempt_id, id, next, reachable, poll],
+    );
   }
 
-  private async isOperatorStudio(sessionId: string) {
+  /** Rendered on the server with the green room so a late guest sees it before joining. */
+  async disclosesBroadcast(sessionId: string) {
+    if (!this.egress) return false;
     // The key belongs to the server operator. A signed-up account cannot broadcast to it.
     const [row] = await this.db.query(
       `SELECT u.id FROM sessions s JOIN studios st ON st.id = s.studio_id JOIN users u ON u.id = st.owner_id
@@ -202,7 +217,7 @@ export class YouTubeBroadcasts {
 
   private async requireHost(p: Participant) {
     if (!this.egress) throw new ApiError(404, "broadcast_disabled", "YouTube broadcasting is not configured");
-    if (p.role !== "host" || p.solo || !(await this.isOperatorStudio(p.sessionId))) {
+    if (p.role !== "host" || p.solo || !(await this.disclosesBroadcast(p.sessionId))) {
       throw new ApiError(403, "host_only", "Only the operator's studio host can broadcast");
     }
     return this.egress;
