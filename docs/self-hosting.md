@@ -126,6 +126,11 @@ a real encode probe, retries a failed hardware render on the CPU, and records th
 fallback in the worker log. For a worker running directly on the host, install FFmpeg with the
 selected encoder and set `VIDEO_ENCODER` accordingly.
 
+The NVIDIA Compose override enables CUDA decoding for aligned composite video inputs while
+preserving the existing layout filters. Set `VIDEO_HWACCEL=none` to disable it. Without the
+override, the default is `none`. If the CUDA composite render fails, the worker retries with
+software decoding while keeping NVENC.
+
 ## Transcripts
 
 On by default. Each person's audio is transcribed separately with whisper.cpp (language
@@ -271,5 +276,3 @@ the broadcast in Tapry and verify it has ended in YouTube Live Control Room.
 If the key has already been removed while a feed is active, end the feed in
 YouTube and restore the previous Tapry configuration long enough for it to
 reconcile the existing broadcast.
-
-The NVIDIA Compose override enables CUDA decoding for aligned composite video inputs. Set `VIDEO_HWACCEL=none` to disable it; the default without the override is `none`.
