@@ -631,6 +631,8 @@ CREATE TABLE youtube_broadcasts (
   state text NOT NULL CHECK (state IN ('idle', 'starting', 'live', 'stopping', 'failed')),
   reachable boolean NOT NULL DEFAULT true,
   checked_at timestamptz NOT NULL DEFAULT now(),
+  poll_token text,
+  poll_until timestamptz,
   settle_at timestamptz NOT NULL
 );
 CREATE UNIQUE INDEX youtube_broadcast_destination ON youtube_broadcasts ((true))

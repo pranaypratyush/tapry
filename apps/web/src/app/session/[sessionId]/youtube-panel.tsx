@@ -1,6 +1,6 @@
 "use client";
 
-import { Button, Notice } from "@/components/ui";
+import { Button } from "@/components/ui";
 import { apiFetch } from "@/lib/client/api";
 import { useEffect, useRef, useState } from "react";
 import type { BroadcastStatus } from "@/server/youtube";
@@ -85,18 +85,4 @@ export function YouTubePanel({ sessionId, token, connected }: { sessionId: strin
       )}
     </section>
   );
-}
-
-export function YouTubeGuestNotice({ sessionId, token }: { sessionId: string; token: string }) {
-  const [notice, setNotice] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void apiFetch<BroadcastStatus>(`/sessions/${sessionId}/youtube`, { token, signal: controller.signal })
-      .then((result) => {
-        if (!controller.signal.aborted) setNotice(!result.enabled && result.notice === true);
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [sessionId, token]);
-  return notice ? <Notice tone="warn">The host may broadcast this call on YouTube.</Notice> : null;
 }

@@ -13,7 +13,7 @@ import { GuestHeading, GuestShell, Steps } from "../../join/shell";
 import { GreenRoom, type ReadyToJoin } from "./green-room";
 import { Room } from "./room";
 
-export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: { sessionId: string; brand?: Brand | null; /** The language for a guest; a host's studio is in English like their dashboard. */ locale?: Locale }) {
+export function SessionClient({ sessionId, brand, youtubeNotice, locale: guestLocale = "en" }: { sessionId: string; brand?: Brand | null; youtubeNotice: boolean; /** The language for a guest; a host's studio is in English like their dashboard. */ locale?: Locale }) {
   // undefined = still reading storage; null = no ticket in this browser.
   const [ticket, setTicket] = useState<SessionTicket | null | undefined>(undefined);
   const [ready, setReady] = useState<ReadyToJoin | null>(null);
@@ -76,7 +76,7 @@ export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: 
           <div className="flex animate-fade-up flex-col gap-[22px] p-[clamp(20px,4vw,36px)]">
             {intro}
             <LocaleProvider locale={locale}>
-              <GreenRoom ticket={ticket} onJoin={setReady} />
+              <GreenRoom ticket={ticket} onJoin={setReady} youtubeNotice={youtubeNotice} />
             </LocaleProvider>
           </div>
         </GuestShell>

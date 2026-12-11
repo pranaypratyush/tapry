@@ -5,7 +5,6 @@ import { checkStorage, requestPersistentStorage } from "@tapry/recorder";
 import { NO_FILTERS, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, cn, Field, Notice, RecDot, Select } from "@/components/ui";
-import { YouTubeGuestNotice } from "./youtube-panel";
 import { apiFetch } from "@/lib/client/api";
 import { estimateClock, type ClockEstimate } from "@/lib/client/clock";
 import { useFilterPrefs } from "@/lib/client/filters";
@@ -39,7 +38,7 @@ export interface ReadyToJoin {
  * Check camera, mic and browser before entering. The stream opened here is handed
  * to the room as-is, so guests don't see a second permission prompt or a flicker.
  */
-export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (ready: ReadyToJoin) => void }) {
+export function GreenRoom({ ticket, onJoin, youtubeNotice }: { ticket: SessionTicket; onJoin: (ready: ReadyToJoin) => void; youtubeNotice?: boolean }) {
   const { t } = useT();
   const settings = ticket.studio.settings;
   // Key named before the rename to Tapry, so saved device choices carry over.
@@ -192,7 +191,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
 
         <CheckList checks={checks} pending={measuring ? [t("gr.checking")] : []} />
 
-        {ticket.role === "guest" && !ticket.solo && <YouTubeGuestNotice sessionId={ticket.sessionId} token={ticket.token} />}
+        {youtubeNotice && !ticket.solo && <Notice tone="warn">The host may broadcast this call on YouTube.</Notice>}
         <Button variant="record" className="w-full" disabled={!canJoin} onClick={join}>
           <RecDot />
           {ticket.role === "host" ? t("gr.enter") : t("gr.join")}

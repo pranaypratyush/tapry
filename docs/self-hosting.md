@@ -256,3 +256,9 @@ The session’s Start/Stop Broadcast actions are independent of Record/Stop.
 Ending the session schedules broadcast cleanup. If the web server is down,
 it reconciles active broadcasts when it starts serving again. Stop the feed in
 YouTube if you need to end it while the studio server is unreachable.
+
+Before changing or removing the stream key or shutting down the overlay, stop
+the broadcast in Tapry and verify it has ended in YouTube Live Control Room.
+If the key has already been removed while a feed is active, end the feed in
+YouTube and restore the previous Tapry configuration long enough for it to
+reconcile the existing broadcast.
