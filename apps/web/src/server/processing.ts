@@ -75,7 +75,7 @@ export interface RecordingSummary {
     completeTracks: number;
     bytes: number;
   }>;
-  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip"; fileName: string; bytes: number; durationMs: number | null }>;
+  outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip"; fileName: string; contentType: string; bytes: number; durationMs: number | null }>;
 }
 
 /** A recording seen across all of a host's studios (the dashboard's Recordings, Guests, Transcripts). */
@@ -302,10 +302,11 @@ export class ProcessingService {
       recording_id: string;
       kind: RecordingSummary["outputs"][number]["kind"];
       file_name: string;
+      content_type: string;
       bytes: number;
       duration_ms: number | null;
     }>(
-      `SELECT o.id, o.recording_id, o.kind, o.file_name, o.bytes, o.duration_ms
+      `SELECT o.id, o.recording_id, o.kind, o.file_name, o.content_type, o.bytes, o.duration_ms
        FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = ANY($1::text[])
        ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
@@ -371,7 +372,7 @@ export class ProcessingService {
       bytes: r.bytes,
       outputs: outputs
         .filter((o) => o.recording_id === r.id)
-        .map((o) => ({ id: o.id, kind: o.kind, fileName: o.file_name, bytes: o.bytes, durationMs: o.duration_ms })),
+        .map((o) => ({ id: o.id, kind: o.kind, fileName: o.file_name, contentType: o.content_type, bytes: o.bytes, durationMs: o.duration_ms })),
     }));
   }
 

@@ -63,11 +63,15 @@ describe("clips", () => {
     expect((await t.hostBrowser.post(path(), { startMs: 0, endMs: 5000 }, ORIGIN)).status).toBe(429);
   });
 
-  it.skipIf(!hasFfmpeg)("are cut from the combined video, exact to the frame, and deleted with their file", { timeout: 120_000 }, async () => {
+  it.skipIf(!hasFfmpeg).each([
+    ["Combined.mp4", "video/mp4"],
+    ["Combined.mkv", "video/x-matroska"],
+  ])("cuts %s as video, exact to the frame, and deletes the clip with its file", { timeout: 120_000 }, async (name, type) => {
     const dir = mkdtempSync(join(tmpdir(), "tapry-clip-test-"));
-    const combined = join(dir, "Combined.mp4");
+    const combined = join(dir, name);
     execFileSync(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=12", "-f", "lavfi", "-i", "sine=frequency=440:duration=12", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", combined], { stdio: "ignore" });
-    await ready(12, { name: "Combined.mp4", data: readFileSync(combined), type: "video/mp4" });
+    await ready(12, { name, data: readFileSync(combined), type });
+    expect((await t.hostBrowser.post(path(), { startMs: 2000, endMs: 5500, captions: true }, ORIGIN)).body.error).toBe("no_transcript");
     await t.hostBrowser.post(path(), { startMs: 2000, endMs: 5500, title: "Middle" }, ORIGIN);
     await new JobRunner(t.db, storage, { ffmpeg, ffprobe }).drain();
 
@@ -84,7 +88,10 @@ describe("clips", () => {
     expect(Number(probe.trim().split("\n").at(-1))).toBeCloseTo(3.5, 1);
     // Listed with the recording's files.
     const listed = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body.recordings[0];
-    expect(listed.outputs.map((o: { kind: string }) => o.kind)).toContain("clip");
+    expect(listed.outputs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "combined", fileName: name, contentType: type }),
+      expect.objectContaining({ kind: "clip", fileName: "Clip 00.02-00.05 - Middle.mp4", contentType: "video/mp4" }),
+    ]));
 
     expect((await t.hostBrowser.del(`${path()}/${clip.id}`, ORIGIN)).status).toBe(204);
     expect(storage.objects.has(out!.storage_key)).toBe(false);

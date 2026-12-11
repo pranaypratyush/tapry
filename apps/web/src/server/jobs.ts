@@ -686,26 +686,26 @@ export class JobRunner {
     const clips = rec
       ? await this.db.query<{ id: string; start_ms: number; end_ms: number; title: string; shape: ClipShape; captions: boolean }>("SELECT id, start_ms, end_ms, title, shape, captions FROM clips WHERE recording_id = $1 AND status = 'queued' ORDER BY created_at", [rec.id])
       : [];
-    const [source] = rec ? await this.db.query<{ storage_key: string; file_name: string }>("SELECT storage_key, file_name FROM outputs WHERE recording_id = $1 AND kind = 'combined' LIMIT 1", [rec.id]) : [];
+    const [source] = rec ? await this.db.query<{ storage_key: string; content_type: string }>("SELECT storage_key, content_type FROM outputs WHERE recording_id = $1 AND kind = 'combined' LIMIT 1", [rec.id]) : [];
     if (!rec || clips.length === 0 || !source) {
       if (rec && !source) await this.db.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [rec.id]);
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       return;
     }
     const work = await mkdtemp(join(tmpdir(), "tapry-clips-"));
-    const srcExt = source.file_name.split(".").pop()!.toLowerCase();
-    const kind = srcExt === "mp4" ? ("video" as const) : srcExt === "flac" ? ("flac" as const) : ("wav" as const);
+    const kind = source.content_type.startsWith("video/") ? "video" : source.content_type === "audio/flac" ? "flac" : "wav";
     const ext = kind === "video" ? "mp4" : kind;
     const type = kind === "video" ? "video/mp4" : kind === "flac" ? "audio/flac" : "audio/wav";
     try {
-      const src = join(work, `source.${srcExt}`);
+      // FFmpeg probes the input container. The clip's output extension is chosen separately.
+      const src = join(work, "source");
       await this.storage.downloadTo(source.storage_key, src);
       // Square and vertical clips are built from each person's own camera file; captions from the transcript.
       const people: string[] = [];
       if (kind === "video" && clips.some((c) => c.shape !== "wide")) {
         const videos = await this.db.query<{ id: string; storage_key: string }>("SELECT id, storage_key FROM outputs WHERE recording_id = $1 AND kind = 'video' ORDER BY file_name, id", [rec.id]);
         for (const v of videos) {
-          const path = join(work, `person-${v.id}.mp4`);
+          const path = join(work, `person-${v.id}`);
           await this.storage.downloadTo(v.storage_key, path);
           people.push(path);
         }

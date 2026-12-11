@@ -62,7 +62,8 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
   const ready = r.processing === "ready";
   const media = r.outputs.filter((o) => o.kind !== "transcript" && o.kind !== "notes" && o.kind !== "clip");
   const transcriptFiles = r.outputs.filter((o) => o.kind === "transcript");
-  const sound = r.outputs.find((o) => o.kind === "combined") ?? r.outputs.find((o) => o.kind === "audio");
+  const combined = r.outputs.find((o) => o.kind === "combined");
+  const sound = combined ?? r.outputs.find((o) => o.kind === "audio");
   const lengthMs = (r.stoppedAt ?? now) - r.startedAt;
   const txt = transcriptFiles.find((o) => o.fileName.endsWith(".txt"));
   const srt = transcriptFiles.find((o) => o.fileName.endsWith(".srt"));
@@ -244,16 +245,16 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
               )}
             </div>
           )}
-          {ready && sound && <ShareCard studioId={r.studioId} recordingId={r.id} initial={share} hasTranscript={r.transcript === "ready"} video={sound.fileName.endsWith(".mp4")} />}
+          {ready && sound && <ShareCard studioId={r.studioId} recordingId={r.id} initial={share} hasTranscript={r.transcript === "ready"} video={sound.contentType.startsWith("video/")} />}
           <CommentsCard recordingId={r.id} comments={comments} />
           {r.transcript === "ready" && transcript.turns && transcript.turns.length > 0 && <SafeTranscript recordingId={r.id} />}
-          {ready && r.outputs.some((o) => o.kind === "combined") && <ClipsCard
+          {ready && combined && <ClipsCard
               studioId={r.studioId}
               recordingId={r.id}
               clips={clips}
               lengthMs={lengthMs}
               shapes={r.outputs.some((o) => o.kind === "video")}
-              captions={r.transcript === "ready" && r.outputs.some((o) => o.kind === "combined" && o.fileName.toLowerCase().endsWith(".mp4"))}
+              captions={r.transcript === "ready" && combined.contentType.startsWith("video/")}
             />}
           {markers.length > 0 && (
             <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] pt-1 pb-2" data-testid="markers">

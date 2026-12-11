@@ -46,6 +46,20 @@ describe("share pages", () => {
     expect((await t.services.share.view(code))!.turns).toBeNull();
   });
 
+  it.each([
+    ["Combined.mkv", "video/x-matroska", "video"],
+    ["Combined.m4a", "audio/mp4", "audio"],
+  ])("uses stored media type for the %s share player", async (name, type, player) => {
+    const key = `outputs/x/${name}`;
+    storage.put(key, "media bytes", type);
+    await t.db.query("UPDATE outputs SET file_name = $1, content_type = $2, storage_key = $3 WHERE id = 'out_c'", [name, type, key]);
+
+    const { code } = (await t.hostBrowser.put(path(), { enabled: true, transcript: false }, ORIGIN)).body;
+    expect(await t.services.share.view(code)).toMatchObject({ media: player });
+    const res = await media(code);
+    expect([res.status, res.headers.get("location")]).toEqual([302, expect.stringContaining(key)]);
+  });
+
   it("dies when sharing stops, a new link is made or the recording is deleted", async () => {
     const first = (await t.hostBrowser.put(path(), { enabled: true, transcript: false }, ORIGIN)).body.code;
     const second = (await t.hostBrowser.put(path(), { enabled: true, transcript: false, newLink: true }, ORIGIN)).body.code;

@@ -28,7 +28,7 @@ Errors are JSON: `{ "error": "<code>", "message": "<words>" }`.
 |---|---|
 | `GET /api/studios` | `{ studios: [...] }`: each studio's id, name, invite code and settings |
 | `GET /api/studios/:studioId` | One studio |
-| `GET /api/studios/:studioId/recordings` | `{ recordings: [...] }`: status, times, people, and `outputs` (id, kind, fileName, bytes) |
+| `GET /api/studios/:studioId/recordings` | `{ recordings: [...] }`: status, times, people, and `outputs` (id, kind, fileName, contentType, bytes) |
 | `GET /api/recordings` | Recordings across all studios |
 | `GET /api/recordings/:recordingId` | One recording |
 | `GET /api/recordings/:recordingId/transcript` | The transcript as turns: speaker, start, text |
