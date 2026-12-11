@@ -446,7 +446,7 @@ export interface OwnRecordings {
   recordings: Array<{
     number: number;
     processing: "pending" | "queued" | "processing" | "ready" | "failed";
-    /** Signed, short-lived download links; empty until processing is ready. */
+    /** Signed links to published files, which may be from an earlier processing revision. */
     files: Array<{ kind: "audio" | "video" | "screen"; fileName: string; bytes: number; url: string }>;
   }>;
   /** "Record your own" link (GUEST_PROMO_URL), or null when the server doesn't set one. */
