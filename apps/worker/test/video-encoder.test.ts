@@ -41,7 +41,7 @@ describe.skipIf(!hasFfmpeg)("H.264 pipeline encoder selection", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
-  async function fixture(name: string, failOn: "probe" | "combined" | "decode" | null = null) {
+  async function fixture(name: string, failOn: "probe" | "combined" | "piece" | "decode" | null = null) {
     const log = join(dir, `${name}.jsonl`);
     const bin = join(dir, `${name}.cjs`);
     // GPU availability and device failure are inputs to this fixture. All output files are
@@ -60,7 +60,8 @@ if (encoder >= 0) {
   const failure = ${JSON.stringify(failOn)};
   const target = args.at(-1);
   if ((failure === "probe" && target === "-") ||
-      (failure === "combined" && target.endsWith("/combined.mp4"))) {
+      (failure === "combined" && target.endsWith("/combined.mp4")) ||
+      (failure === "piece" && target.endsWith("/camera.part.mp4"))) {
     process.stderr.write("NVENC device unavailable in test fixture\\n");
     process.exit(1);
   }
@@ -128,19 +129,42 @@ process.exit(result.status ?? 1);
     await expectPlayableVideo(outputs[2]!.path);
   });
 
-  it("uses NVENC arguments for the joined export while keeping the recovery pieces on x264", async () => {
+  it("uses NVENC for rejoined pieces and their joined export", async () => {
     const { opts, encoders, commands } = await fixture("joined");
     const rejoin = { ...tracks[1]!, trackId: "camera-rejoin", offsetMs: 1000 };
     const outputs = await renderRecording([...tracks, rejoin], { ...opts, durationMs: 2000, videoEncoder: "h264_nvenc" });
     const outputFiles = (await commands()).filter((args) => args.at(-1)?.endsWith(".mp4") && args.includes("-c:v"));
     expect(outputFiles.map((args) => [args[args.indexOf("-c:v") + 1], args.at(-1)?.split("/").at(-1)])).toEqual([
-      ["libx264", "camera.part.mp4"], ["libx264", "camera-rejoin.part.mp4"], ["h264_nvenc", "camera.mp4"], ["h264_nvenc", "combined.mp4"],
+      ["h264_nvenc", "camera.part.mp4"], ["h264_nvenc", "camera-rejoin.part.mp4"], ["h264_nvenc", "camera.mp4"], ["h264_nvenc", "combined.mp4"],
     ]);
+    expect(outputFiles[0]).toEqual(expect.arrayContaining(["-cq", "16", "-f", "mov", "-c:a", "pcm_s16le"]));
     expect(outputFiles[2]).toEqual(expect.arrayContaining(["-cq", "20", "-rc", "vbr", "-maxrate", "4000000"]));
     expect(outputFiles[2]).not.toContain("-crf");
     expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "h264_nvenc" }]);
     await expectPlayableVideo(outputs[1]!.path);
     await expectPlayableVideo(outputs[2]!.path);
+  });
+
+  it("restarts on CPU when a rejoin piece hardware encode fails", async () => {
+    const { opts, encoders, skipped, commands } = await fixture("piece-failure", "piece");
+    const rejoin = { ...tracks[1]!, trackId: "camera-rejoin", offsetMs: 1000 };
+    const outputs = await renderRecording([...tracks, rejoin], { ...opts, durationMs: 2000, videoEncoder: "h264_nvenc" });
+    expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "libx264", fallback: "encode_failed" }]);
+    expect(skipped).toEqual([]);
+    expect((await readdir(opts.workDir)).some((name) => name.startsWith("nvenc-"))).toBe(false);
+    const pieces = (await commands()).filter((args) => args.at(-1)?.endsWith("camera.part.mp4"));
+    expect(pieces.map((args) => args[args.indexOf("-c:v") + 1])).toEqual(["h264_nvenc", "libx264"]);
+    expect(pieces[1]).toEqual(expect.arrayContaining(["-crf", "16", "-c:a", "pcm_s16le"]));
+    await expectPlayableVideo(outputs[1]!.path);
+  });
+
+  it("uses the effective encoder for a screen piece", async () => {
+    const { opts, commands } = await fixture("screen-piece");
+    const screen = { ...tracks[1]!, trackId: "screen", kind: "screen" as const, offsetMs: 500, endOffsetMs: 1500 };
+    const outputs = await renderRecording([...tracks, screen], { ...opts, durationMs: 2000, videoEncoder: "h264_nvenc" });
+    const piece = (await commands()).find((args) => args.at(-1)?.endsWith("screen.part.mp4"));
+    expect(piece).toEqual(expect.arrayContaining(["h264_nvenc", "-cq", "16", "-f", "mov"]));
+    expect(outputs.find((output) => output.kind === "screen")?.intervals).toEqual([[0.5, 1.5]]);
   });
 
   it("retries failed CUDA decode with the selected encoder and produces playable output", async () => {

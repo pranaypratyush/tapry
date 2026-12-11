@@ -979,8 +979,8 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
           }),
           "-map", "[v]", ...(hasAudio ? ["-map", "0:a:0"] : [])]
       : ["-vf", `${look ? `${look},` : ""}${align},${frame}${shareEnd}${mirror ? `,${mirror}` : ""},format=yuv420p`];
-    // Keep the short-lived, near-lossless intermediates on the established x264 profile.
-    const encoder = multi ? "libx264" : ctx.encoder;
+    // Use the effective encoder for intermediates too. A hardware failure restarts the whole render on CPU.
+    const encoder = ctx.encoder;
     await runVideo(
       opts.ffmpeg,
       [...INPUT_FLAGS, "-i", track.rawPath,
