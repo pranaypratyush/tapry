@@ -695,6 +695,9 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     requestRecap: asParticipant(async (svc, p, req) => json(200, await svc.recaps.request(p, (await parseBody(req, recapBody)).email))),
     /** LiveKit token for the live call (or enabled: false when no LiveKit is configured). */
     callToken: asParticipant(async (svc, p) => json(200, await svc.call.token(p))),
+    youtubeStatus: asParticipant(async (svc, p) => json(200, await svc.youtube.status(p))),
+    youtubeStart: asParticipant(async (svc, p) => json(200, await svc.youtube.start(p))),
+    youtubeStop: asParticipant(async (svc, p) => json(200, await svc.youtube.stop(p))),
 
     // ── Chunk uploads (docs/decisions/0001-one-object-per-chunk.md) ────────────
     createTrack: asParticipant(async (svc, p, req) =>

@@ -5,6 +5,7 @@ import { checkStorage, requestPersistentStorage } from "@tapry/recorder";
 import { NO_FILTERS, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, cn, Field, Notice, RecDot, Select } from "@/components/ui";
+import { YouTubeGuestNotice } from "./youtube-panel";
 import { apiFetch } from "@/lib/client/api";
 import { estimateClock, type ClockEstimate } from "@/lib/client/clock";
 import { useFilterPrefs } from "@/lib/client/filters";
@@ -191,6 +192,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
 
         <CheckList checks={checks} pending={measuring ? [t("gr.checking")] : []} />
 
+        {ticket.role === "guest" && !ticket.solo && <YouTubeGuestNotice sessionId={ticket.sessionId} token={ticket.token} />}
         <Button variant="record" className="w-full" disabled={!canJoin} onClick={join}>
           <RecDot />
           {ticket.role === "host" ? t("gr.enter") : t("gr.join")}

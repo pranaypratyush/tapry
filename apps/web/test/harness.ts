@@ -6,6 +6,7 @@ import type { WebhookConfig } from "../src/server/billing-webhooks";
 import type { PaddleOptions } from "../src/server/paddle";
 import { openDb } from "../src/server/db";
 import type { Mailer } from "../src/server/mail";
+import type { BroadcastEgress } from "../src/server/youtube";
 import { ROUTES } from "../src/server/routes";
 import { createServices } from "../src/server/services";
 import type { PresignedPut, Storage, StoredObject } from "../src/server/storage";
@@ -86,12 +87,13 @@ const ROUTE_PATTERNS = ROUTES.map(([method, path, name]) => {
 });
 
 /** A fresh in-memory server: services, handlers, and a fetch that routes like Next.js. */
-export async function createServer(storage: Storage = new FakeStorage(), opts: { allowSignup?: boolean; setupToken?: string; speedTestOrigins?: string[]; siteOrigins?: string[]; notes?: { local?: string | null; outside?: string | null }; mailer?: Mailer; bytesPerSecondCap?: number; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig; paddle?: PaddleOptions; guestPromoUrl?: string; appUrl?: string; ownStorage?: Parameters<typeof createServices>[2] extends infer O ? (O extends { ownStorage?: infer S } ? S : never) : never; /** Where the server's clock starts (ms). */ clockStart?: number } = {}) {
+export async function createServer(storage: Storage = new FakeStorage(), opts: { allowSignup?: boolean; youtube?: BroadcastEgress; setupToken?: string; speedTestOrigins?: string[]; siteOrigins?: string[]; notes?: { local?: string | null; outside?: string | null }; mailer?: Mailer; bytesPerSecondCap?: number; billing?: Omit<BillingOptions, "now">; billingWebhook?: WebhookConfig; paddle?: PaddleOptions; guestPromoUrl?: string; appUrl?: string; ownStorage?: Parameters<typeof createServices>[2] extends infer O ? (O extends { ownStorage?: infer S } ? S : never) : never; /** Where the server's clock starts (ms). */ clockStart?: number } = {}) {
   const db = await openDb("pglite://memory");
   let clock = opts.clockStart ?? 1_000_000;
   const services = createServices(db, storage, {
     auth: { allowSignup: opts.allowSignup ?? false, setupToken: opts.setupToken },
     bytesPerSecondCap: opts.bytesPerSecondCap,
+    youtube: opts.youtube,
     now: () => clock,
     speedTestOrigins: opts.speedTestOrigins,
     siteOrigins: opts.siteOrigins,

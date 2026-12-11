@@ -24,6 +24,7 @@ import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { ChatDot, ChatPanel, useChat, useChatPanel } from "./chat-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { RecapEmail } from "./recap-email";
+import { YouTubePanel } from "./youtube-panel";
 import { followSession, type ConnectionStatus } from "@/lib/client/session-events";
 import { FilterDot, type ReadyToJoin } from "./green-room";
 
@@ -958,6 +959,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
                   })}
                 </ul>
                 {(isHost || solo) && <GuidePanel ticket={ticket} recordingId={recording?.id ?? null} title={solo ? "Questions" : "Guide"} />}
+                {isHost && !solo && <YouTubePanel sessionId={ticket.sessionId} token={ticket.token} connected={call.status === "connected"} />}
                 {!isHost && (
                   <div className="flex flex-col gap-[9px] rounded-xl border border-border bg-surface p-3.5 text-sm leading-normal text-text-2">
                     <span>• {t("room.tipDrops")}</span>

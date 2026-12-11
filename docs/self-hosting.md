@@ -215,3 +215,31 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 - One web container. Live-session updates and the sign-in lockout are held in memory, so
   scaling to several web containers needs a shared channel first (Redis / Postgres NOTIFY).
 
+
+## Optional YouTube Live
+
+This self-hosted option sends the LiveKit call to YouTube. Guest cameras use the
+call's 360p copies. The LiveKit speaker layout makes the current speaker larger.
+The output is 720p30 H.264 and AAC over RTMPS. Guest-local recording files still
+use their studio settings.
+
+Add the stream key from YouTube Live Control Room to the Compose `.env` as
+`YOUTUBE_STREAM_KEY`. Keep it private. YouTube remains responsible for the event
+visibility and whether the incoming feed goes public. The operator's admin-owned
+studios can broadcast, one room at a time. Tell everyone the call will go to
+YouTube and get their agreement before pressing Start.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.youtube.yml up -d --build
+```
+
+The overlay runs Egress alongside LiveKit and Redis. Redis binds to host loopback
+on port 6380 by default. Change `YOUTUBE_REDIS_PORT` if that port is already in use.
+The web container connects to LiveKit through its configured public URL. Set
+`LIVEKIT_EGRESS_API_URL` if the web container needs a separate trusted URL to
+reach the same server, especially when developing with localhost aliases.
+
+The session’s Start/Stop Broadcast actions are independent of Record/Stop.
+Ending the session schedules broadcast cleanup. If the web server is down,
+it reconciles active broadcasts when it starts serving again. Stop the feed in
+YouTube if you need to end it while the studio server is unreachable.
