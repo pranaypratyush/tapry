@@ -1370,7 +1370,13 @@ async function renderCombined(
   const path = join(opts.workDir, "combined.mp4");
   const archivePath = join(opts.workDir, "combined-archive.mkv");
   const archive = opts.archiveEncoder;
-  const audioOutput = (label: string, codec: "aac" | "flac" | "opus" = "aac") => mixAudio ? ["-map", `[${label}]`, "-c:a", codec === "opus" ? "libopus" : codec, ...(codec === "aac" ? ["-b:a", "192k"] : codec === "opus" ? ["-ar", "48000", "-b:a", "192k"] : ["-ar", "48000", "-sample_fmt", "s32"])] : [];
+  const audioArgs: Record<"aac" | "flac" | "opus", string[]> = {
+    aac: ["-c:a", "aac", "-b:a", "192k"],
+    flac: ["-c:a", "flac", "-ar", "48000", "-sample_fmt", "s32"],
+    opus: ["-c:a", "libopus", "-ar", "48000", "-b:a", "192k"],
+  };
+  const audioOutput = (label: string, codec: keyof typeof audioArgs = "aac") =>
+    mixAudio ? ["-map", `[${label}]`, ...audioArgs[codec]] : [];
   const archiveArgs = archive ? [
     "-map", "[v_archive]", ...audioOutput("a_archive", opts.archiveAudio ?? "aac"), "-t", duration,
     ...archiveVideoArgs(archive, opts.archiveQuality), "-r", rate(opts), "-pix_fmt", "yuv420p", "-f", "matroska", archivePath,

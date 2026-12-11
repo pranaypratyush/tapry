@@ -1,0 +1,20 @@
+import { test, expect, signInHost, createStudio } from './fixtures';
+test('archive audio roundtrip', async ({ page }) => {
+  await signInHost(page); await createStudio(page, 'Archive audio');
+  await page.getByRole('tab', { name: 'Settings' }).click();
+  const encoder = page.getByLabel('Combined MKV archive');
+  await encoder.selectOption('av1_nvenc');
+  const audio = page.getByLabel('Archive audio');
+  await expect(audio).toHaveValue('aac');
+  await audio.selectOption('flac');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('✓ Saved')).toBeVisible();
+  await page.reload(); await page.getByRole('tab', { name: 'Settings' }).click();
+  await expect(encoder).toHaveValue('av1_nvenc'); await expect(audio).toHaveValue('flac');
+  await audio.selectOption('opus'); await audio.scrollIntoViewIfNeeded();
+  if (process.env.ARCHIVE_AUDIO_SCREENSHOT) await page.screenshot({ path: process.env.ARCHIVE_AUDIO_SCREENSHOT });
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('✓ Saved')).toBeVisible();
+  await page.reload(); await page.getByRole('tab', { name: 'Settings' }).click();
+  await expect(audio).toHaveValue('opus');
+});

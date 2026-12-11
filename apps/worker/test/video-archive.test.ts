@@ -61,7 +61,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const encoder = args.indexOf("libx265");
 const replacement = ${JSON.stringify(replaceArchiveWith ?? "")};
 if (encoder >= 0 && replacement) args[encoder] = replacement;
-if (encoder >= 0 && ${replaceAudio}) args[args.lastIndexOf("flac")] = "aac";
+if (encoder >= 0 && ${replaceAudio}) { args[args.lastIndexOf("flac")] = "aac"; args.splice(args.lastIndexOf("-sample_fmt"), 2); }
 if (encoder >= 0 && ${shortenArchive}) args[args.lastIndexOf("-t") + 1] = "0.4";
 const result = spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" });
 process.exit(result.status ?? 1);
