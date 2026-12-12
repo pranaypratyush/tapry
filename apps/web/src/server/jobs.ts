@@ -504,26 +504,44 @@ export class JobRunner {
     const ownsJob = "id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz";
     const done = (db: Queryable, error: string | null = null) =>
       db.query(`UPDATE jobs SET status = 'done', finished_at = now(), error = $4 WHERE ${ownsJob}`, [...claim, error]);
-    const readPublication = async (tx: Queryable) => {
+    type TrackEvidence = { id: string; status: string; recent: boolean; output_id: string | null; storage_key: string | null; bytes: number | null };
+    const requeue = (tx: Queryable) =>
+      tx.query(`UPDATE jobs SET status = 'queued', attempts = 0, locked_until = NULL, run_after = now() + interval '1 hour' WHERE ${ownsJob}`, claim);
+    const readPublication = async (tx: Queryable, before?: { started: string; tracks: TrackEvidence[] }) => {
       // Serialize with publication and enqueue, and fence the deletion marker against a new claim.
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
       const [owned] = await tx.query(`SELECT id FROM jobs WHERE ${ownsJob} AND locked_until > clock_timestamp() FOR UPDATE`, claim);
       if (!owned) return;
-      const [row] = await tx.query<{ session_id: string; processing: string; revision: number; processed_at: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; open_tracks: boolean; busy: boolean }>(
+      const [row] = await tx.query<{ session_id: string; processing: string; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
         `SELECT r.session_id, r.processing, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
-                EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS open_tracks,
+                r.processing_started_at::text AS started,
                 EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
          FROM recordings r WHERE r.id = $1`,
         [job.recording_id],
       );
       if (!row || row.deleted_at || row.raw_deleted_at) return void (await done(tx));
-      if (row.busy || row.processing === "queued" || row.processing === "processing") {
-        await tx.query(`UPDATE jobs SET status = 'queued', attempts = 0, locked_until = NULL, run_after = now() + interval '1 hour' WHERE ${ownsJob}`, claim);
-        return;
+      if (row.busy || row.processing === "queued" || row.processing === "processing") return void (await requeue(tx));
+      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at) return void (await done(tx, "kept: not fully processed"));
+
+      const tracks = await tx.query<TrackEvidence>(
+        `SELECT t.id, t.status,
+                EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id AND c.committed_at >= $2::timestamptz) AS recent,
+                o.id AS output_id, o.storage_key, o.bytes
+         FROM tracks t LEFT JOIN LATERAL (
+           SELECT id, storage_key, bytes FROM outputs WHERE recording_id = t.recording_id AND track_id = t.id AND kind = t.kind
+           ORDER BY id LIMIT 1
+         ) o ON true WHERE t.recording_id = $1 AND t.kind <> 'mask' ORDER BY t.id`,
+        [job.recording_id, row.started],
+      );
+      if (before && (row.started !== before.started || JSON.stringify(tracks) !== JSON.stringify(before.tracks))) {
+        return void (await requeue(tx));
       }
-      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at || row.open_tracks) return void (await done(tx, "kept: not fully processed"));
       // A track the files lack exists only in its upload.
       if (row.skipped_tracks.length > 0) return void (await done(tx, "kept: some tracks couldn't be read"));
+      if (!row.started || tracks.length === 0 ||
+          tracks.some((track) => track.status === "recording" || track.recent || !track.output_id || !track.storage_key || (track.bytes ?? 0) <= 0)) {
+        return void (await done(tx, "kept: track inclusion is not verified"));
+      }
 
       const files = await tx.query<{ id: string; kind: string; contentType: string; storage_key: string; bytes: number }>(
         `SELECT id, kind, content_type AS "contentType", storage_key, bytes FROM outputs
@@ -531,7 +549,7 @@ export class JobRunner {
         [job.recording_id],
       );
       if (!hasRequiredExports(files)) return void (await done(tx, "kept: required exports were not published"));
-      return { row, files };
+      return { row, files, started: row.started, tracks };
     };
     try {
       const snapshot = await this.db.transaction(readPublication);
@@ -539,7 +557,7 @@ export class JobRunner {
       // Resolving the storage route can query the database, so the checks run outside both transactions.
       const verified = await this.verifyPublishedExports(snapshot.files);
       const sessionId = await this.db.transaction(async (tx) => {
-        const current = await readPublication(tx);
+        const current = await readPublication(tx, snapshot);
         if (!current) return;
         const samePublication = current.row.revision === snapshot.row.revision &&
           current.row.processed_at === snapshot.row.processed_at && current.row.session_id === snapshot.row.session_id &&

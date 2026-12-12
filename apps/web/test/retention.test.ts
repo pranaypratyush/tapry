@@ -66,7 +66,7 @@ describe("raw upload retention", () => {
     const key = `outputs/${t.sessionId}/${t.recordingId}/out_a.wav`;
     storage.put(key, "processed audio");
     await t.db.query(
-      `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('out_a', $1, 'audio', 'Guest - audio.wav', 'audio/wav', $2, 15)`,
+      `INSERT INTO outputs (id, recording_id, participant_id, track_id, kind, file_name, content_type, storage_key, bytes) SELECT 'out_a', $1, participant_id, id, 'audio', 'Guest - audio.wav', 'audio/wav', $2, 15 FROM tracks WHERE recording_id = $1 AND kind = 'audio' ORDER BY created_at, id LIMIT 1`,
       [t.recordingId, key],
     );
     if (combined !== "missing row") {
@@ -79,7 +79,7 @@ describe("raw upload retention", () => {
         [t.recordingId, mix, data.length],
       );
     }
-    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processed_at = now() WHERE id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processed_at = clock_timestamp(), processing_started_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
     if (schedule) await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
     return key;
   }
@@ -238,6 +238,35 @@ describe("raw upload retention", () => {
 
     expect(keysUnder(`recordings/${t.sessionId}/${trackId}/`)).toHaveLength(1);
     expect((await rec()).raw_deleted_at).toBeNull();
+  });
+
+  it("keeps a late completed track when enqueue fails", async () => {
+    await uploadTrack(["first"]);
+    await processed();
+    const late = await uploadTrack(["late"], false);
+    vi.spyOn(t.services.processing, "maybeEnqueue").mockRejectedValueOnce(new Error("enqueue unavailable"));
+    await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 }));
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(keysUnder(`recordings/${t.sessionId}/${late}/`)).toHaveLength(1);
+  });
+
+  it("keeps originals when a verified output is missing", async () => {
+    const trackId = await uploadTrack(["abc"]);
+    const output = await processed();
+    storage.objects.delete(output);
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(keysUnder(`recordings/${t.sessionId}/${trackId}/`)).toHaveLength(1);
+  });
+
+  it("keeps originals when chunks arrived after processing began", async () => {
+    const trackId = await uploadTrack(["abc"]);
+    await processed();
+    await t.db.query("UPDATE recordings SET processing_started_at = (SELECT min(c.committed_at) FROM chunks c JOIN tracks t ON t.id = c.track_id WHERE t.recording_id = $1) WHERE id = $1", [t.recordingId]);
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(keysUnder(`recordings/${t.sessionId}/${trackId}/`)).toHaveLength(1);
   });
 
   it("waits while the recording is being processed again", async () => {

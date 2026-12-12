@@ -145,10 +145,11 @@ export class ProcessingService {
     const delayMs = opts.delayMs ?? 0;
     // The row lock orders this against publication and the retention job's deletion marker.
     const inserted = await this.db.transaction(async (tx) => {
-      const [locked] = await tx.query<{ archive_profile: unknown; raw_deleted_at: Date | null }>(
-        "SELECT archive_profile, raw_deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
+      const [locked] = await tx.query<{ archive_profile: unknown; raw_deleted_at: Date | null; deleted_at: Date | null }>(
+        "SELECT archive_profile, raw_deleted_at, deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
       );
       if (!locked || locked.raw_deleted_at) return null;
+      if (locked.deleted_at) return [];
       const rows = await tx.query(
         `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
          ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
