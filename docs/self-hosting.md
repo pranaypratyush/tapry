@@ -170,6 +170,8 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   Set `RAW_RETENTION_DAYS=7` in `.env` to remove them 7 days after a recording's files are ready
   (0: right away). That saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
   the recording can't be processed again, and a guest's upload arriving after that is turned away.
+  Originals are kept when the server cannot verify that every media track has a matching
+  processed file, including some recordings with merged tracks or older output metadata.
   The originals are the best-quality copies: keep them if you edit from the raw video.
 - **Upload-speed check:** `/tools/upload-speed` is a free, public page on your server that tells
   anyone (no account) whether their upload keeps up with recording. Its test data is read and

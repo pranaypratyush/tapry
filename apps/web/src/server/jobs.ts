@@ -493,24 +493,51 @@ export class JobRunner {
     const done = (error: string | null = null) =>
       this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = $2 WHERE id = $1", [job.id, error]);
     try {
-      const [rec] = await this.db.query<{ session_id: string; processing: string; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; open_tracks: number; busy: boolean }>(
-        `SELECT r.session_id, r.processing, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
-                (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS open_tracks,
-                EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
-         FROM recordings r WHERE r.id = $1`,
-        [job.recording_id],
-      );
+      // Read a candidate, verify storage without holding a database lock, then compare the
+      // complete evidence again under the lock shared with uploads and publication.
+      const snapshot = async (q: Queryable) => {
+        const [rec] = await q.query<{ session_id: string; processing: string; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; started: string | null; revision: number; busy: boolean }>(
+          `SELECT r.session_id, r.processing, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
+                  r.processing_started_at::text AS started, r.revision,
+                  EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
+           FROM recordings r WHERE r.id = $1`, [job.recording_id]);
+        const tracks = await q.query<{ id: string; status: string; recent: boolean; output_id: string | null; storage_key: string | null; bytes: number | null }>(
+          `SELECT t.id, t.status,
+                  EXISTS (SELECT 1 FROM chunks c JOIN recordings r ON r.id = t.recording_id
+                          WHERE c.track_id = t.id AND (r.processing_started_at IS NULL OR c.committed_at >= r.processing_started_at)) AS recent,
+                  o.id AS output_id, o.storage_key, o.bytes
+           FROM tracks t LEFT JOIN LATERAL (
+             SELECT id, storage_key, bytes FROM outputs WHERE recording_id = t.recording_id AND track_id = t.id AND kind = t.kind
+             ORDER BY id LIMIT 1
+           ) o ON true WHERE t.recording_id = $1 AND t.kind <> 'mask' ORDER BY t.id`, [job.recording_id]);
+        return { rec, tracks };
+      };
+      const candidate = await snapshot(this.db);
+      const rec = candidate.rec;
       if (!rec || rec.deleted_at || rec.raw_deleted_at) return void (await done());
       if (rec.busy || rec.processing === "queued" || rec.processing === "processing") {
         await this.db.query("UPDATE jobs SET status = 'queued', attempts = 0, locked_until = NULL, run_after = now() + interval '1 hour' WHERE id = $1", [job.id]);
         return;
       }
-      if (rec.processing !== "ready" || rec.open_tracks > 0) return void (await done("kept: not fully processed"));
-      // A track the files lack exists only in its upload.
-      if (rec.skipped_tracks.length > 0) return void (await done("kept: some tracks couldn't be read"));
-
-      // Mark first, so uploads and re-processing are refused while the files go.
-      await this.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
+      if (rec.processing !== "ready" || !rec.started || rec.skipped_tracks.length > 0 || candidate.tracks.length === 0 ||
+          candidate.tracks.some((t) => t.status === "recording" || t.recent || !t.output_id || !t.storage_key || !t.bytes || t.bytes <= 0)) {
+        return void (await done("kept: track inclusion is not verified"));
+      }
+      for (const track of candidate.tracks) {
+        const object = await this.storage.head(track.storage_key!);
+        if (!object || object.bytes !== track.bytes) return void (await done("kept: processed file missing or incomplete"));
+      }
+      const marked = await this.db.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
+        const current = await snapshot(tx);
+        if (JSON.stringify(current) !== JSON.stringify(candidate)) return false;
+        await tx.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
+        return true;
+      });
+      if (!marked) {
+        await this.db.query("UPDATE jobs SET status = 'queued', attempts = 0, locked_until = NULL, run_after = now() + interval '1 hour' WHERE id = $1", [job.id]);
+        return;
+      }
       const tracks = await this.db.query<{ id: string }>("SELECT id FROM tracks WHERE recording_id = $1", [job.recording_id]);
       let removed = 0;
       for (const t of tracks) removed += await this.storage.deletePrefix(`recordings/${rec.session_id}/${t.id}/`);
