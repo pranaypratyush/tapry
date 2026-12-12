@@ -168,7 +168,10 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   bandwidth. Zips can't be resumed if the connection drops; single files can.
 - **Keeping originals:** by default the original uploads are kept next to the processed files.
   Set `RAW_RETENTION_DAYS=7` in `.env` to remove them 7 days after a recording's files are ready
-  (0: right away). That saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
+  (0: right away). Before removing originals, the worker checks that the combined export and
+  the other published audio and video files are present at their recorded sizes. A required
+  combined export failure leaves the originals and the previous files available for retry.
+  Removing originals saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
   the recording can't be processed again, and a guest's upload arriving after that is turned away.
   The originals are the best-quality copies: keep them if you edit from the raw video.
 - **Upload-speed check:** `/tools/upload-speed` is a free, public page on your server that tells

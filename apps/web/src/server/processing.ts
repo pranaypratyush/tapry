@@ -14,6 +14,8 @@ export const MASK_GRACE_MS = 15_000;
 
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
 
+const originalsRemoved = () => new ApiError(409, "originals_removed", "The original uploads were removed after the retention period, so this recording can't be processed again");
+
 /** A running job's step: collecting the uploads, rendering file `done + 1` of `total`, saving, transcribing. */
 export interface RecordingProgress {
   stage: "collecting" | "rendering" | "saving" | "transcribing";
@@ -129,13 +131,15 @@ export class ProcessingService {
   /**
    * Queue (or re-queue) processing with whatever has arrived. A no-op while a job is open, except
    * that `rerunIfRunning` has a running job go again: it has already read its chunks, and a late
-   * track would otherwise be missing from "ready" files with nothing to say so.
+   * track would otherwise be missing from "ready" files with nothing to say so. Returns false
+   * if retention already marked the originals for deletion.
    */
   async enqueue(recordingId: string, opts: { rerunIfRunning?: boolean; /** Start no sooner than this (waiting for a mask). */ delayMs?: number } = {}) {
     const delayMs = opts.delayMs ?? 0;
-    // The row lock orders this against a job finishing, so the request can't fall between the two.
+    // The row lock orders this against publication and the retention job's deletion marker.
     const inserted = await this.db.transaction(async (tx) => {
-      await tx.query("SELECT 1 FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
+      const [rec] = await tx.query<{ raw_deleted_at: Date | null }>("SELECT raw_deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
+      if (!rec || rec.raw_deleted_at) return null;
       const rows = await tx.query(
         `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
          ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
@@ -158,9 +162,10 @@ export class ProcessingService {
       }
       return rows;
     });
+    if (!inserted) return false;
     if (inserted.length === 0) {
       if (delayMs === 0) this.onEnqueue();
-      return;
+      return true;
     }
     const [rec] = await this.db.query<{ session_id: string }>(
       "UPDATE recordings SET processing = 'queued', processing_error = NULL WHERE id = $1 RETURNING session_id",
@@ -169,15 +174,14 @@ export class ProcessingService {
     if (rec) this.onChange(rec.session_id);
     if (delayMs === 0) this.onEnqueue();
     else setTimeout(() => this.onEnqueue(), delayMs + 100).unref?.();
+    return true;
   }
 
   /** Host presses "Process now": go ahead without the tracks that never finished uploading. */
   async processNow(owner: User, studioId: string, recordingId: string, opts: { filters?: boolean } = {}) {
     const rec = await this.ownedRecording(owner, studioId, recordingId);
     if (rec.status !== "stopped") throw new ApiError(409, "still_recording", "Stop the recording first");
-    if (rec.raw_deleted_at) {
-      throw new ApiError(409, "originals_removed", "The original uploads were removed after the retention period, so this recording can't be processed again");
-    }
+    if (rec.raw_deleted_at) throw originalsRemoved();
     if (opts.filters !== undefined) {
       const [changed] = await this.db.query<{ session_id: string }>(
         "UPDATE recordings SET apply_filters = $2 WHERE id = $1 AND apply_filters <> $2 RETURNING session_id",
@@ -186,7 +190,7 @@ export class ProcessingService {
       if (changed) this.onChange(changed.session_id);
     }
     // A run already under way read the old choice when it started, so it goes again after.
-    await this.enqueue(recordingId, { rerunIfRunning: opts.filters !== undefined });
+    if (!(await this.enqueue(recordingId, { rerunIfRunning: opts.filters !== undefined }))) throw originalsRemoved();
   }
 
   /**

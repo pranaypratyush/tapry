@@ -731,15 +731,9 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
 
   const hasVideo = outputs.some((o) => o.kind === "video" || o.kind === "screen");
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });
-  // Only people with a file get a tile. People's own files matter most, so a failure here doesn't lose them.
+  // Only people with a file get a tile. The combined export is required for publication.
   const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
-  try {
-    const combined = await renderCombined(rendered, outputs, opts, timeoutMs);
-    if (combined) outputs.push(combined);
-  } catch (err) {
-    if (!(err instanceof FfmpegError)) throw err;
-    opts.onSkipped?.({ kind: "combined", reason: failureReason(err) });
-  }
+  outputs.push(await renderCombined(rendered, outputs, opts, timeoutMs));
   // FLAC last, from the finished WAVs: alignment and levelling are done once, the same either way.
   if (opts.audioFormat === "flac") {
     for (const o of outputs) if (o.contentType === "audio/wav") await toFlac(o, opts, timeoutMs);
@@ -1106,9 +1100,8 @@ async function renderCombined(
   rendered: OutputFile[],
   opts: PipelineOptions,
   timeoutMs: number,
-): Promise<OutputFile | null> {
+): Promise<OutputFile> {
   const participants = [...new Set(tracks.map((t) => t.participantId))];
-  if (participants.length === 0) return null;
   if (!rendered.some((o) => o.kind === "video" || o.kind === "screen")) return renderMix(rendered, opts, timeoutMs);
   const tiles = gridLayout(participants.length);
   const duration = sec(opts.durationMs);
@@ -1247,9 +1240,8 @@ async function renderCombined(
 }
 
 /** Nobody had video (an audio-only show, or everyone's camera off): everyone's voices mixed into one WAV. */
-async function renderMix(rendered: OutputFile[], opts: PipelineOptions, timeoutMs: number): Promise<OutputFile | null> {
+async function renderMix(rendered: OutputFile[], opts: PipelineOptions, timeoutMs: number): Promise<OutputFile> {
   const voices = rendered.filter((o) => o.kind === "audio" && !o.original).map((o) => o.path);
-  if (voices.length === 0) return null;
   const duration = sec(opts.durationMs);
   const inputs = voices.flatMap((p) => ["-i", p]);
   const mix =
