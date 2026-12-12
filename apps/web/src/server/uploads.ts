@@ -226,11 +226,11 @@ export class UploadService {
       const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
       if (!recording || recording.deleted_at || recording.raw_deleted_at) throw recordingGone();
       return tx.query(
-      `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (track_id, seq) DO NOTHING
-       RETURNING seq`,
-      [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
+        `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key, committed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+         ON CONFLICT (track_id, seq) DO NOTHING
+         RETURNING seq`,
+        [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
       );
     });
     if (inserted.length === 0) {
