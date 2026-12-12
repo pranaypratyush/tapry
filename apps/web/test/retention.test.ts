@@ -1,12 +1,25 @@
 import { chunkStorageKey } from "@tapry/shared";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { renderRecording } from "@tapry/worker";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRunner } from "../src/server/jobs";
+import { RoutedStorage, StorageTargets } from "../src/server/own-storage";
+import type { Storage } from "../src/server/storage";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 const MIME = "audio/webm;codecs=opus";
+
+async function duringHead<T>(operation: Promise<T>, onBlocked: () => T): Promise<T> {
+  const timer = new AbortController();
+  try {
+    // The old runner held the PGlite transaction. Release this test's wait so it can fail cleanly.
+    return await Promise.race([operation, delay(1000, undefined, { signal: timer.signal }).then(onBlocked)]);
+  } finally {
+    timer.abort();
+  }
+}
 
 vi.mock("@tapry/worker", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tapry/worker")>(),
@@ -26,7 +39,7 @@ describe("raw upload retention", () => {
   });
   afterEach(() => t?.db.close());
 
-  const runner = () => new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 });
+  const runner = (target: Storage = storage, lockMs?: number) => new JobRunner(t.db, target, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0, lockMs });
   const rec = async () =>
     (await t.db.query<{ processing: string; raw_deleted_at: Date | null }>("SELECT processing, raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]))[0]!;
   const keysUnder = (prefix: string) => [...storage.objects.keys()].filter((k) => k.startsWith(prefix));
@@ -116,6 +129,75 @@ describe("raw upload retention", () => {
     expect((await rec()).raw_deleted_at).not.toBeNull();
     const [recording] = (await expectOk(t.hostBrowser.get(`/studios/${t.studio.id}/recordings`))).body.recordings;
     expect(recording).toMatchObject({ rawDeleted: true, bytes: 28, processing: "ready" });
+  });
+
+  it("resolves an uncached storage route through PGlite while verifying exports", async () => {
+    const trackId = await uploadTrack(["abc"]);
+    await processed();
+    const targets = new StorageTargets(t.db, "test-only-key");
+    const lookup = targets.forSession.bind(targets);
+    vi.spyOn(targets, "forSession").mockImplementation((id) => duringHead(lookup(id), () => {
+      throw new Error("PGlite storage route lookup blocked behind the purge transaction");
+    }));
+
+    await runner(new RoutedStorage(storage, targets)).drain();
+
+    expect(targets.forSession).toHaveBeenCalledWith(t.sessionId);
+    expect((await rec()).raw_deleted_at).not.toBeNull();
+    expect(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 0))).toBe(false);
+  });
+
+  it("cancels stalled storage checks and retries without deleting originals", async () => {
+    const trackId = await uploadTrack(["abc"]);
+    await processed();
+    const cancelled: string[] = [];
+    vi.spyOn(storage, "head").mockImplementation((key, signal?: AbortSignal) => {
+      if (!signal) throw new Error("storage verification had no abort signal");
+      return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
+        cancelled.push(key);
+        reject(signal.reason);
+      }, { once: true }));
+    });
+
+    await runner(new RoutedStorage(storage, new StorageTargets(t.db, null)), 2000).drain();
+
+    expect.soft(cancelled.map((key) => key.split("/").at(-1)).sort()).toEqual(["out_a.wav", "out_mix.wav"]);
+    expect.soft(await rec()).toEqual({ processing: "ready", raw_deleted_at: null });
+    expect.soft(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([
+      { status: "queued", error: expect.stringMatching(/timeout/i) },
+    ]);
+    expect(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 0))).toBe(true);
+  });
+
+  it.each([
+    ["revision", "UPDATE recordings SET revision = revision + 1 WHERE id = $1"],
+    ["publication time", "UPDATE recordings SET processed_at = processed_at + interval '1 microsecond' WHERE id = $1"],
+    ["output identity", "UPDATE outputs SET id = 'out_replaced' WHERE recording_id = $1 AND kind = 'combined'"],
+    ["eligibility", "UPDATE recordings SET processing = 'queued' WHERE id = $1"],
+    ["raw deletion marker", "UPDATE recordings SET raw_deleted_at = TIMESTAMPTZ '2000-01-01' WHERE id = $1"],
+    ["job claim", "UPDATE jobs SET attempts = attempts + 1, status = 'done', error = 'other owner' WHERE id = 'job_raw' AND recording_id = $1"],
+  ])("keeps originals when %s changes during storage verification", async (change, sql) => {
+    const trackId = await uploadTrack(["abc"]);
+    await processed();
+    const head = storage.head.bind(storage);
+    let update: Promise<unknown> | undefined;
+    let blocked = false;
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
+      update = t.db.query(sql, [t.recordingId]);
+      await duringHead(update, () => { blocked = true; });
+      return head(key);
+    });
+
+    await runner().drain();
+    await update;
+
+    expect.soft(blocked).toBe(false);
+    expect.soft((await rec()).raw_deleted_at).toEqual(change === "raw deletion marker" ? new Date("2000-01-01Z") : null);
+    expect.soft(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 0))).toBe(true);
+    expect.soft(await t.db.query("SELECT seq FROM chunks WHERE track_id = $1", [trackId])).toEqual([{ seq: 0 }]);
+    if (change === "job claim") {
+      expect(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: "other owner" }]);
+    }
   });
 
   it.each(["missing row", "missing object", "truncated object"] as const)(
