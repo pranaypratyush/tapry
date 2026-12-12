@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { JobRunner } from "../src/server/jobs";
 import { FakeStorage, setup, sha256 } from "./harness";
 
@@ -39,7 +39,7 @@ describe("recording processing", () => {
   /** Register a track for the guest and upload `parts` as its chunks, the way the recorder does. */
   async function uploadTrack(parts: Buffer[], opts: { complete?: boolean; token?: string; kind?: "audio" | "video"; mimeType?: string } = {}) {
     const token = opts.token ?? t.guest.token;
-    const mimeType = opts.mimeType ?? MIME;
+    const mimeType = opts.mimeType ?? (opts.kind === "video" ? "video/webm;codecs=vp8" : MIME);
     const { trackId } = (
       await t.call(
         `/sessions/${t.sessionId}/tracks`,
@@ -231,14 +231,16 @@ describe("recording processing", () => {
 
   describe.skipIf(!hasFfmpeg)("job runner with ffmpeg", () => {
     let media: Buffer;
+    let dir: string;
 
     beforeEach(() => {
-      const dir = mkdtempSync(join(tmpdir(), "tapry-proc-test-"));
+      dir = mkdtempSync(join(tmpdir(), "tapry-proc-test-"));
       const file = join(dir, "a.webm");
       execFileSync(ffmpeg, ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
         "-af", "volume=4", "-c:a", "libopus", file]);
       media = readFileSync(file);
     });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
     const split = (data: Buffer, n: number) => {
       const size = Math.ceil(data.length / n);
@@ -253,6 +255,107 @@ describe("recording processing", () => {
       chmodSync(failAac, 0o700);
       return new JobRunner(t.db, storage, { ffmpeg: failAac, ffprobe, maxAttempts: 1, rawRetentionMs: 0 });
     };
+
+    describe("required combined export", () => {
+      const snapshot = () => t.db.query(
+        "SELECT processing, revision, processed_at, raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId],
+      );
+      const published = () => t.db.query<{ kind: string; file_name: string; storage_key: string }>(
+        "SELECT kind, file_name, storage_key FROM outputs WHERE recording_id = $1 ORDER BY id", [t.recordingId],
+      );
+      const raw = (trackId: string) => ({
+        key: chunkStorageKey(t.sessionId, trackId, 0),
+        chunks: () => t.db.query("SELECT seq FROM chunks WHERE track_id = $1", [trackId]),
+      });
+
+      function failCombined() {
+        const bin = join(dir, "fail-combined");
+        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+        writeFileSync(bin, `#!/bin/bash
+case "\${!#}" in
+  */combined.mp4|*/combined.wav) echo 'test: combined encoder failed' >&2; exit 23 ;;
+esac
+exec ${quote(ffmpeg)} "$@"
+`, { mode: 0o700 });
+        return bin;
+      }
+
+      function camera() {
+        const file = join(dir, "camera.webm");
+        execFileSync(ffmpeg, ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=160x90:r=10:d=1", "-c:v", "libvpx", file]);
+        return readFileSync(file);
+      }
+
+      it.each(["audio", "video"] as const)("keeps %s originals when the required combined render fails", async (kind) => {
+        const input = kind === "video" ? camera() : media;
+        const track = raw(await uploadTrack([input], { kind }));
+        t.tick(1000);
+        await stop();
+
+        await new JobRunner(t.db, storage, { ffmpeg: failCombined(), ffprobe, maxAttempts: 1, rawRetentionMs: 0 }).drain();
+
+        expect.soft(await snapshot()).toEqual([{ processing: "failed", revision: 0, processed_at: null, raw_deleted_at: null }]);
+        expect.soft(await published()).toEqual([]);
+        expect.soft(storage.objects.get(track.key)?.data).toEqual(input);
+        expect.soft(await track.chunks()).toEqual([{ seq: 0 }]);
+        expect(await t.db.query("SELECT type, status, error FROM jobs WHERE recording_id = $1", [t.recordingId])).toEqual([
+          { type: "process_recording", status: "failed", error: expect.stringContaining("test: combined encoder failed") },
+        ]);
+      });
+
+      it("publishes and retains the combined MP4 from a camera without a microphone", async () => {
+        const track = raw(await uploadTrack([camera()], { kind: "video" }));
+        t.tick(1000);
+        await stop();
+
+        await new JobRunner(t.db, storage, { ffmpeg, ffprobe, rawRetentionMs: 0 }).drain();
+
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 1, raw_deleted_at: expect.any(Date) });
+        const files = await published();
+        expect(files.map((o) => o.file_name).sort()).toEqual(["Combined.mp4", "Guest - video.mp4"]);
+        for (const o of files) expect(storage.objects.get(o.storage_key)?.data.subarray(4, 8).toString()).toBe("ftyp");
+        expect(storage.objects.has(track.key)).toBe(false);
+        expect(await track.chunks()).toEqual([]);
+      });
+
+      it("keeps the previous revision on failure and replaces it when a retry succeeds", async () => {
+        const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { audioOnly: true, audioFormat: "flac" } });
+        expect(settings.status).toBe(200);
+        const track = raw(await uploadTrack([media]));
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const [first] = await snapshot();
+        expect(first).toMatchObject({ processing: "ready", revision: 1, raw_deleted_at: null });
+        const original = await published();
+        expect(original.map((o) => o.file_name).sort()).toEqual(["Combined.flac", "Guest - audio.flac"]);
+        for (const o of original) expect(storage.objects.get(o.storage_key)?.data.subarray(0, 4).toString()).toBe("fLaC");
+
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        await new JobRunner(t.db, storage, { ffmpeg: failCombined(), ffprobe, maxAttempts: 2, rawRetentionMs: 0 }).drain();
+
+        expect.soft(await snapshot()).toEqual([{ ...first, processing: "queued" }]);
+        expect.soft(await published()).toEqual(original);
+        for (const o of original) expect.soft(storage.objects.get(o.storage_key)?.data.subarray(0, 4).toString()).toBe("fLaC");
+        expect.soft(storage.objects.get(track.key)?.data).toEqual(media);
+        expect.soft(await track.chunks()).toEqual([{ seq: 0 }]);
+        const [retry] = await t.db.query<{ id: string; status: string; error: string }>(
+          "SELECT id, status, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording' AND attempts = 1 ORDER BY created_at DESC LIMIT 1", [t.recordingId],
+        );
+        expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("test: combined encoder failed") });
+
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
+        await new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts: 2, rawRetentionMs: 0 }).drain();
+
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2, raw_deleted_at: expect.any(Date) });
+        const replacement = await published();
+        expect(replacement.map((o) => o.file_name).sort()).toEqual(["Combined.flac", "Guest - audio.flac"]);
+        for (const o of replacement) expect(storage.objects.get(o.storage_key)?.data.subarray(0, 4).toString()).toBe("fLaC");
+        for (const o of original) expect(storage.objects.has(o.storage_key)).toBe(false);
+        expect(storage.objects.has(track.key)).toBe(false);
+        expect(await track.chunks()).toEqual([]);
+      });
+    });
 
     it("a studio's own keeping time: the recording is deleted that many days after its files are ready, on any server", async () => {
       await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { deleteAfterDays: 7 } });

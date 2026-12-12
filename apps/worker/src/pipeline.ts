@@ -787,21 +787,14 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     throw new Error("No readable video for the requested combined archive", { cause: firstFailure });
   }
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Combined video" : "Everyone, mixed" });
-  // Only people with a file get a tile. People's own files matter most, so a failure here doesn't lose them.
+  // Only people with a file get a tile. The combined export is required for publication.
   const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
-  try {
-    outputs.push(...await renderCombined(rendered, outputs, opts, timeoutMs, encoder));
-  } catch (err) {
-    if ((opts.archiveEncoder && hasVideo) || !(err instanceof FfmpegError)) throw err;
-    opts.onSkipped?.({ kind: "combined", reason: failureReason(err) });
-  }
+  const combined = await renderCombined(rendered, outputs, opts, timeoutMs, encoder);
+  outputs.push(...combined);
   if (opts.aacAudio) {
     const audio = outputs.filter((o) => o.kind === "audio" && !o.original);
     if (audio.length) {
-      const mixed = outputs.find((o) => o.kind === "combined");
-      // A requested mix is required for this export. Retry the job before replacing its old files.
-      if (!mixed) throw new AudioDeliveryError("Could not make the standalone AAC mix because the combined output failed");
-      for (const source of [...audio, mixed]) outputs.push(await toAac(source, opts, timeoutMs));
+      for (const source of [...audio, combined[0]]) outputs.push(await toAac(source, opts, timeoutMs));
     }
   }
   // FLAC last, from the finished WAVs: alignment and levelling are done once, the same either way.
@@ -1203,12 +1196,10 @@ async function renderCombined(
   opts: PipelineOptions,
   timeoutMs: number,
   encoder: VideoEncoder,
-): Promise<OutputFile[]> {
+): Promise<[combined: OutputFile] | [combined: OutputFile, archive: OutputFile]> {
   const participants = [...new Set(tracks.map((t) => t.participantId))];
-  if (participants.length === 0) return [];
   if (!rendered.some((o) => o.kind === "video" || o.kind === "screen")) {
-    const mix = await renderMix(rendered, opts, timeoutMs);
-    return mix ? [mix] : [];
+    return [await renderMix(rendered, opts, timeoutMs)];
   }
   const tiles = gridLayout(participants.length);
   const duration = sec(opts.durationMs);
@@ -1440,9 +1431,8 @@ async function verifyVideoOutput(ffprobe: string, path: string, video: string, a
 }
 
 /** Nobody had video (an audio-only show, or everyone's camera off): everyone's voices mixed into one WAV. */
-async function renderMix(rendered: OutputFile[], opts: PipelineOptions, timeoutMs: number): Promise<OutputFile | null> {
+async function renderMix(rendered: OutputFile[], opts: PipelineOptions, timeoutMs: number): Promise<OutputFile> {
   const voices = rendered.filter((o) => o.kind === "audio" && !o.original).map((o) => o.path);
-  if (voices.length === 0) return null;
   const duration = sec(opts.durationMs);
   const inputs = voices.flatMap((p) => ["-i", p]);
   const mix =

@@ -30,7 +30,7 @@ export interface StoredObject {
 
 export interface Storage {
   presignPut(key: string, opts: { bytes: number; sha256: string; contentType: string }): Promise<PresignedPut>;
-  head(key: string): Promise<StoredObject | null>;
+  head(key: string, signal?: AbortSignal): Promise<StoredObject | null>;
   /** Stream an object (the zip download reads outputs this way). Aborting `signal` stops the transfer. */
   openRead(key: string, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>;
   /** Download an object to a local file (the worker reads chunks this way). */
@@ -98,10 +98,11 @@ export class S3Storage implements Storage {
     return { url, headers: { "content-type": opts.contentType, "x-amz-checksum-sha256": checksum } };
   }
 
-  async head(key: string): Promise<StoredObject | null> {
+  async head(key: string, signal?: AbortSignal): Promise<StoredObject | null> {
     try {
       const res = await this.client.send(
         new HeadObjectCommand({ Bucket: this.config.bucket, Key: key, ChecksumMode: "ENABLED" }),
+        { abortSignal: signal },
       );
       return {
         bytes: res.ContentLength ?? 0,
