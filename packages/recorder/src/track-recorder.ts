@@ -35,6 +35,8 @@ export interface TrackRecorderOptions {
 
 export type TrackRecorderState = "idle" | "recording" | "stopping" | "stopped";
 
+const STOP_TIMEOUT_MS = 30_000;
+
 /**
  * Records one MediaStream to the local chunk store and hands each chunk to
  * the upload queue. Chunks are written strictly in order: a chunk is queued
@@ -52,6 +54,8 @@ export class TrackRecorder {
   private lastTs = 0;
   private writes: Promise<void> = Promise.resolve();
   private finished?: Promise<CompletedTrack>;
+  private finish?: (interrupted?: boolean) => void;
+  private stopTimer?: ReturnType<typeof setTimeout>;
   private releaseLock: () => void = () => {};
   private watchdog?: ReturnType<typeof setInterval>;
   private lastDataAt = 0;
@@ -80,20 +84,39 @@ export class TrackRecorder {
     }
 
     try {
-    const recorder = new MR(stream, {
-      mimeType: this.mimeType,
-      videoBitsPerSecond: this.opts.videoBitsPerSecond,
-      audioBitsPerSecond: this.opts.audioBitsPerSecond,
-    });
-    this.recorder = recorder;
-    recorder.addEventListener("dataavailable", (e) => this.onData(e.data));
-    recorder.addEventListener("error", (e) => this.opts.onError?.(e));
-    this.finished = new Promise((resolve) =>
-      recorder.addEventListener("stop", () => resolve(this.finalize()), { once: true }),
-    );
+      const recorder = new MR(stream, {
+        mimeType: this.mimeType,
+        videoBitsPerSecond: this.opts.videoBitsPerSecond,
+        audioBitsPerSecond: this.opts.audioBitsPerSecond,
+      });
+      this.recorder = recorder;
+      const onData = (e: BlobEvent) => this.onData(e.data);
+      const onError = (e: Event) => this.opts.onError?.(e);
+      const onStop = () => this.finish?.();
+      const detach = () => {
+        this.finish = undefined;
+        clearTimeout(this.stopTimer);
+        recorder.removeEventListener("dataavailable", onData);
+        recorder.removeEventListener("error", onError);
+        recorder.removeEventListener("stop", onStop);
+      };
+      recorder.addEventListener("dataavailable", onData);
+      recorder.addEventListener("error", onError);
+      recorder.addEventListener("stop", onStop);
+      this.finished = new Promise((resolve) => {
+        this.finish = (interrupted = false) => {
+          detach();
+          resolve(this.finalize(interrupted));
+        };
+      });
 
-    this.lastTs = startedAt;
-    recorder.start(this.opts.timesliceMs ?? 4000);
+      this.lastTs = startedAt;
+      try {
+        recorder.start(this.opts.timesliceMs ?? 4000);
+      } catch (err) {
+        detach();
+        throw err;
+      }
     } catch (err) {
       await this.writes;
       if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
@@ -118,9 +141,15 @@ export class TrackRecorder {
   /** Stops recording. Resolves once every chunk is durable locally (upload continues in the queue). */
   stop(): Promise<CompletedTrack> {
     if (!this.finished) return Promise.reject(new Error("Recorder was never started"));
-    if (this.state === "recording") {
+    if (this.state === "recording" && this.finish) {
       this.state = "stopping";
-      this.recorder!.stop();
+      this.stopTimer = setTimeout(() => this.finish?.(true), STOP_TIMEOUT_MS);
+      // An inactive recorder may already have a stop event queued.
+      try {
+        if (this.recorder!.state !== "inactive") this.recorder!.stop();
+      } catch {
+        this.finish?.(true);
+      }
     }
     return this.finished;
   }
@@ -153,8 +182,7 @@ export class TrackRecorder {
     }
     if (capacity === "full" && this.state === "recording") {
       this.opts.onError?.(new CaptureCapacityError());
-      this.state = "stopping";
-      this.recorder!.stop();
+      void this.stop();
     }
   }
 
@@ -180,15 +208,22 @@ export class TrackRecorder {
     }
   }
 
-  private async finalize(): Promise<CompletedTrack> {
+  private async finalize(interrupted: boolean): Promise<CompletedTrack> {
     clearInterval(this.watchdog);
     const unexpected = this.state === "recording";
     if (unexpected) {
       // MediaRecorder stopped by itself: device unplugged, permission revoked, track ended.
       this.opts.onError?.(new Error("Recording stopped unexpectedly"));
+    } else if (interrupted) {
+      this.opts.onError?.(new Error(`The ${this.opts.kind} recorder did not finish stopping. Captured chunks will keep uploading.`));
     }
     await this.writes;
-    const info: CompletedTrack = { ...this.info!, stoppedAt: this.now(), lastSeq: this.seq - 1 };
+    const info: CompletedTrack = {
+      ...this.info!,
+      stoppedAt: interrupted ? this.lastTs : this.now(),
+      lastSeq: this.seq - 1,
+      ...(interrupted && { interrupted: true }),
+    };
     try {
       await this.opts.store.putTrack(info);
     } catch (err) {

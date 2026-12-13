@@ -408,56 +408,66 @@ export function startFilteredTrack(
 ): FilteredTrack {
   let filters = opts.filters;
   const video = document.createElement("video");
-  video.muted = true;
-  video.playsInline = true;
-  video.setAttribute("playsinline", "");
-  if (opts.inPage) {
-    video.setAttribute("aria-hidden", "true");
-    video.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1";
-    document.body.appendChild(video);
-  }
-  video.srcObject = new MediaStream([source]);
-  void video.play().catch(() => {});
-
-  const canvas = document.createElement("canvas");
-  const settings = source.getSettings();
-  const first = fitSize(settings.width ?? 640, settings.height ?? 360, opts.maxHeight);
-  canvas.width = first.width;
-  canvas.height = first.height;
-  const ctx = canvas.getContext("2d", { alpha: false })!;
-  ctx.fillRect(0, 0, canvas.width, canvas.height); // black until the first frame, like a camera starting
-  const track = canvas.captureStream(opts.frameRate).getVideoTracks()[0]!;
-
-  const draw = () => {
-    // Camera off in the call: the track is disabled, so nothing would be sent anyway.
-    if (!track.enabled || video.readyState < 2) return;
-    const size = fitSize(video.videoWidth, video.videoHeight, opts.maxHeight);
-    if (!size.width) return;
-    if (canvas.width !== size.width || canvas.height !== size.height) {
-      canvas.width = size.width;
-      canvas.height = size.height;
-    }
-    drawFiltered(ctx, video, canvas.width, canvas.height, filters, filters.background === "blur" ? (opts.mask?.() ?? null) : null);
-  };
-  let stopLoop = onEachFrame(video, opts.frameRate, draw, true);
-
+  let track: MediaStreamTrack | undefined;
+  let stopLoop = () => {};
   const stop = () => {
     stopLoop();
     stopLoop = () => {};
     source.removeEventListener("ended", stop);
-    track.stop();
+    track?.stop();
+    track = undefined;
     video.pause();
     video.srcObject = null;
     video.remove();
   };
-  // The camera went away (unplugged): nothing more to draw.
-  source.addEventListener("ended", stop);
 
-  return {
-    track,
-    setFilters(next) {
-      filters = next;
-    },
-    stop,
-  };
+  try {
+    // Only mount the video once the browser can draw and capture the canvas.
+    const canvas = document.createElement("canvas");
+    const settings = source.getSettings();
+    const first = fitSize(settings.width ?? 640, settings.height ?? 360, opts.maxHeight);
+    canvas.width = first.width;
+    canvas.height = first.height;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) throw new Error("Could not create a canvas context for the call camera");
+    ctx.fillRect(0, 0, canvas.width, canvas.height); // black until the first frame, like a camera starting
+    const pictureTrack = canvas.captureStream(opts.frameRate).getVideoTracks()[0];
+    if (!pictureTrack) throw new Error("The canvas did not provide a camera track");
+    track = pictureTrack;
+
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    if (opts.inPage) {
+      video.setAttribute("aria-hidden", "true");
+      video.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1";
+      document.body.appendChild(video);
+    }
+    video.srcObject = new MediaStream([source]);
+    void video.play().catch(() => {});
+
+    const draw = () => {
+      // Camera off in the call: the track is disabled, so nothing would be sent anyway.
+      if (!pictureTrack.enabled || video.readyState < 2) return;
+      const size = fitSize(video.videoWidth, video.videoHeight, opts.maxHeight);
+      if (!size.width) return;
+      if (canvas.width !== size.width || canvas.height !== size.height) {
+        canvas.width = size.width;
+        canvas.height = size.height;
+      }
+      drawFiltered(ctx, video, canvas.width, canvas.height, filters, filters.background === "blur" ? (opts.mask?.() ?? null) : null);
+    };
+    stopLoop = onEachFrame(video, opts.frameRate, draw, true);
+    source.addEventListener("ended", stop); // the camera was unplugged or lost permission
+    return {
+      track: pictureTrack,
+      setFilters(next) {
+        filters = next;
+      },
+      stop,
+    };
+  } catch (err) {
+    stop();
+    throw err;
+  }
 }

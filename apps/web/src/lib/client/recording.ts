@@ -245,7 +245,7 @@ interface PlannedTrack {
 
 /** Starts and stops this participant's local recorders as the host presses Record and Stop. */
 export class RecordingController {
-  private active: { recordingId: string; recorders: TrackRecorder[]; restarts: number; hasVideo: boolean; plans: PlannedTrack[]; startedKinds: Set<TrackKind>; startAttempts: Map<TrackKind, number>; startTimers: Map<TrackKind, ReturnType<typeof setTimeout>>; mask?: TrackRecorder; maskOf?: MediaStream; screen?: TrackRecorder; screenOf?: MediaStream } | null = null;
+  private active: { recordingId: string; recorders: Map<TrackKind, TrackRecorder>; restarts: number; hasVideo: boolean; plans: PlannedTrack[]; startAttempts: Map<TrackKind, number>; startTimers: Map<TrackKind, ReturnType<typeof setTimeout>>; mask?: TrackRecorder; maskOf?: MediaStream; screen?: TrackRecorder; screenOf?: MediaStream } | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   /** Where the person is, as a video to record beside the camera; null when blur is off or not ready. */
   private maskStream: MediaStream | null = null;
@@ -263,7 +263,13 @@ export class RecordingController {
     this.chain = this.chain
       .then(async () => {
         if (this.active?.recordingId === recordingId) {
-          if (this.active) await this.startMissing(this.active);
+          const active = this.active;
+          if (active) {
+            const changed = await this.refreshPlans(active);
+            await this.startMissing(active);
+            if (changed && this.opts.stream.getTracks().every((track) => track.readyState === "live")
+              && active.plans.every((plan) => active.recorders.has(plan.kind))) this.opts.onRecovered?.();
+          }
           return;
         }
         await this.stopActive();
@@ -412,17 +418,50 @@ export class RecordingController {
     if (mask) void mask.stop().catch(() => {});
   }
 
-  private async start(recordingId: string) {
+  private planInputs(previous: PlannedTrack[] = []): PlannedTrack[] {
     const { ticket, stream } = this.opts;
-    const audio = stream.getAudioTracks()[0];
-    const video = stream.getVideoTracks()[0];
+    const audio = stream.getAudioTracks().find((track) => track.readyState === "live");
+    const video = stream.getVideoTracks().find((track) => track.readyState === "live");
     const plan: PlannedTrack[] = [];
-    // Audio on its own: the clean track podcasters edit with.
-    if (audio) plan.push({ kind: "audio", stream: new MediaStream([audio]) });
-    // Camera with sound, so the video file is usable on its own too.
-    if (video) plan.push({ kind: "video", stream, videoBitsPerSecond: videoBitrate(ticket.studio.settings.videoQuality, video.getSettings().height) });
+    const add = (kind: TrackKind, tracks: MediaStreamTrack[], videoBitsPerSecond?: number) => {
+      const old = previous.find((entry) => entry.kind === kind);
+      const original = old?.stream.getTracks();
+      if (old && original?.length === tracks.length && original.every((track) => tracks.includes(track))) {
+        plan.push(old);
+      } else {
+        plan.push({ kind, stream: new MediaStream(tracks), videoBitsPerSecond });
+      }
+    };
+    if (audio) add("audio", [audio]);
+    // MediaRecorder cannot accept a changed track set. Each piece owns its own stream.
+    if (video) add("video", audio ? [video, audio] : [video], videoBitrate(ticket.studio.settings.videoQuality, video.getSettings().height));
+    return plan;
+  }
 
-    const active: NonNullable<RecordingController["active"]> = { recordingId, recorders: [], restarts: 0, hasVideo: !!video, plans: plan, startedKinds: new Set(), startAttempts: new Map(), startTimers: new Map() };
+  private async refreshPlans(active: NonNullable<RecordingController["active"]>) {
+    const previous = active.plans;
+    active.plans = this.planInputs(previous);
+    active.hasVideo = active.plans.some((plan) => plan.kind === "video");
+    const retiring: TrackRecorder[] = [];
+    for (const old of previous) {
+      if (active.plans.includes(old)) continue;
+      clearTimeout(active.startTimers.get(old.kind));
+      active.startTimers.delete(old.kind);
+      active.startAttempts.delete(old.kind);
+      const recorder = active.recorders.get(old.kind);
+      active.recorders.delete(old.kind);
+      if (recorder) retiring.push(recorder);
+    }
+    await Promise.all(retiring.map((recorder) => recorder.stop().catch(this.opts.onError)));
+    return previous.length !== active.plans.length || previous.some((old) => !active.plans.includes(old));
+  }
+
+  private async start(recordingId: string) {
+    const plan = this.planInputs();
+    const active: NonNullable<RecordingController["active"]> = {
+      recordingId, recorders: new Map(), restarts: 0, hasVideo: plan.some((p) => p.kind === "video"),
+      plans: plan, startAttempts: new Map(), startTimers: new Map(),
+    };
     this.active = active;
     this.opts.onLocalActive?.(true);
     await this.startMissing(active);
@@ -434,10 +473,10 @@ export class RecordingController {
 
   private async startMissing(active: NonNullable<RecordingController["active"]>) {
     for (const p of active.plans) {
-      if (this.active !== active || active.startedKinds.has(p.kind) || active.startTimers.has(p.kind)) continue;
+      if (this.active !== active || active.recorders.has(p.kind) || active.startTimers.has(p.kind)) continue;
+      if (p.stream.getTracks().some((track) => track.readyState !== "live")) continue;
       try {
         const id = await this.startTrack(active, p);
-        active.startedKinds.add(p.kind);
         active.startAttempts.delete(p.kind);
         await this.register([id]);
       } catch (err) {
@@ -462,7 +501,7 @@ export class RecordingController {
     const { ticket, clockOffsetMs } = this.opts;
     const { store, queue } = await getPipeline();
     const trackId = newTrackId();
-    const recorder = new TrackRecorder({
+    const recorder: TrackRecorder = new TrackRecorder({
       sessionId: ticket.sessionId,
       trackId,
       kind: p.kind,
@@ -478,10 +517,10 @@ export class RecordingController {
       meta: trackMeta(ticket, active.recordingId),
       onError: this.opts.onError,
       onRecovered: this.opts.onRecovered,
-      onUnexpectedStop: () => this.restart(active, p),
+      onUnexpectedStop: () => this.restart(active, p, recorder),
     });
     await recorder.start();
-    active.recorders.push(recorder);
+    active.recorders.set(p.kind, recorder);
     const video = p.stream.getVideoTracks()[0];
     const s = video?.getSettings();
     (this.note ??= diagFor(ticket))(
@@ -493,14 +532,17 @@ export class RecordingController {
 
   /**
    * A recorder stopped by itself mid-recording: carry on in a new track, which processing merges
-   * with the first. Not possible when the device itself is gone; the alert stays up then.
+   * with the first. A replacement device is handled by the next input refresh.
    */
-  private restart(active: NonNullable<RecordingController["active"]>, p: PlannedTrack) {
+  private restart(active: NonNullable<RecordingController["active"]>, p: PlannedTrack, recorder: TrackRecorder) {
+    const canRestart = () => this.active === active && active.restarts < MAX_RESTARTS
+      && active.recorders.get(p.kind) === recorder
+      && p.stream.getTracks().every((t) => t.readyState === "live");
     this.chain = this.chain
       .then(async () => {
+        if (!canRestart()) return;
         await new Promise((r) => setTimeout(r, RESTART_DELAY_MS));
-        if (this.active !== active || active.restarts >= MAX_RESTARTS) return;
-        if (!p.stream.getTracks().every((t) => t.readyState === "live")) return;
+        if (!canRestart()) return;
         active.restarts++;
         await this.register([await this.startTrack(active, p)]);
         this.opts.onRecovered?.();
@@ -525,7 +567,7 @@ export class RecordingController {
     this.stopMask(active); // not waited for: the mask never holds up the real tracks
     try {
       // The screen is a real track of the recording: its end is waited for like the others'.
-      await Promise.all([...active.recorders.map((r) => r.stop()), this.stopScreen(active)]);
+      await Promise.all([...Array.from(active.recorders.values(), (r) => r.stop()), this.stopScreen(active)]);
     } finally {
       this.opts.onLocalActive?.(false);
     }

@@ -52,17 +52,17 @@ interface LocalTracks {
   /** The call's own copies (clones) of the mic and camera. Filters only ever touch these. */
   mic?: MediaStreamTrack;
   cam?: MediaStreamTrack;
+  micSource?: MediaStreamTrack;
+  cameraSource?: MediaStreamTrack;
   /** While the person has picture filters: the camera copy drawn with them, sent instead of it. */
   picture?: FilteredTrack;
-  /** What a picture is drawn from: `cam`, or on Apple's WebKit the camera itself (only read, never stopped). */
-  source?: MediaStreamTrack;
   /** Apple's WebKit: the call always sends a drawn picture, filters or not (see publishCamera). */
   alwaysPicture?: boolean;
   /** Noise removal on the mic copy: whether it is on, and what the copy had before. */
   noise?: { on: boolean; before: boolean | undefined };
   /** This browser can't give the mic copy its own noise removal: the live part is skipped. */
   noiseUnavailable?: boolean;
-  /** Filter changes, one after the other. */
+  /** Input and filter changes, one after the other. */
   chain?: Promise<void>;
   /** Stops reporting what the camera copy sends (diagnostics). */
   stopStats?: () => void;
@@ -77,7 +77,7 @@ interface LocalTracks {
  * The person's filters are shown on those clones only (picture: drawn on a canvas; noise
  * removal: the browser's own, on the mic clone); the recorder's tracks are never involved.
  */
-export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boolean, filters: TrackFilters = NO_FILTERS) {
+export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boolean, filters: TrackFilters = NO_FILTERS, capture = stream) {
   const [state, setState] = useState<CallState>({ status: "off", peers: [], localSpeaking: false, audioBlocked: false });
   const room = useRef<Room | null>(null);
   const local = useRef<LocalTracks>({});
@@ -155,12 +155,14 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       // Drop the previous room completely before joining again.
       const previous = current;
       current = null;
+      room.current = null;
       if (previous) {
         previous.removeAllListeners();
+        stopLocalInputs(local.current);
         void previous.disconnect();
       }
-      // This effect's tracks: after cleanup, `local.current` is the next effect's.
-      const tracks = local.current;
+      const tracks: LocalTracks = {};
+      local.current = tracks;
       try {
         const t = await apiFetch<CallToken>(`/sessions/${ticket.sessionId}/call-token`, { body: {}, token: ticket.token });
         if (cancelled) return;
@@ -207,16 +209,17 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         await r.connect(t.url, t.token, relayOnly ? { rtcConfig: { iceTransportPolicy: "relay" } } : undefined);
         if (cancelled) return void r.disconnect();
         note("call.connected");
-        releasePicture(tracks); // a rejoin starts from fresh clones
-        await publish(r, stream, tracks, wanted.current, note);
-        // Whatever changed while this was publishing (nothing to do when there are no filters).
-        await syncFilters(tracks, stream, () => wanted.current);
+        await syncInputs(r, tracks, stream, () => wanted.current, note);
+        // Device recovery can happen while LiveKit is reconnecting on its own.
+        r.on(RoomEvent.Reconnected, () => {
+          void syncInputs(r, tracks, stream, () => wanted.current, note).catch(reportInputError);
+        });
         // Sharing a screen when the call (re)connected: the others get it again.
         await publishScreen(r, tracks, sharing.current).catch((err) => console.warn("[call] screen", err));
-        if (cancelled) return releasePicture(tracks);
+        if (cancelled) return stopLocalInputs(tracks);
         snapshot(r);
       } catch (err) {
-        releasePicture(tracks);
+        stopLocalInputs(tracks);
         if (cancelled) return;
         note("call.failed", errorLine(err));
         console.error("[call]", err);
@@ -231,22 +234,23 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       clearTimeout(retry);
       note("call.left");
       clearInterval(watchPictures);
-      local.current.stopStats?.();
       camera?.removeEventListener("mute", onMute);
       camera?.removeEventListener("unmute", onUnmute);
       camera?.removeEventListener("ended", onEnded);
       document.removeEventListener("visibilitychange", onVisibility);
       void current?.disconnect(); // stops the call clones only; the recording's tracks are untouched
-      releasePicture(local.current);
+      stopLocalInputs(local.current);
       room.current = null;
       local.current = {};
     };
   }, [ticket, stream, enabled]);
 
-  // The person changed their filters: show them on the call's copies.
+  // Publish replacement inputs and filter changes in the existing room.
   useEffect(() => {
-    void syncFilters(local.current, stream, () => wanted.current);
-  }, [filters, stream]);
+    const r = room.current;
+    if (r?.state !== ConnectionState.Connected) return;
+    void syncInputs(r, local.current, stream, () => wanted.current, noteRef.current).catch(reportInputError);
+  }, [capture, filters, stream]);
 
   const startAudio = useCallback(() => void room.current?.startAudio(), []);
 
@@ -310,18 +314,37 @@ async function publishScreen(r: Room, local: LocalTracks, track: MediaStreamTrac
 }
 
 async function publish(r: Room, stream: MediaStream, local: LocalTracks, filters: TrackFilters, note: Note) {
-  const mic = stream.getAudioTracks()[0];
-  const cam = stream.getVideoTracks()[0];
-  if (mic) {
+  const mic = stream.getAudioTracks().find((track) => track.readyState === "live");
+  const cam = stream.getVideoTracks().find((track) => track.readyState === "live");
+  if (mic && mic !== local.micSource) {
     const clone = mic.clone();
     clone.enabled = mic.enabled;
+    try {
+      if (local.audio) await r.localParticipant.unpublishTrack(local.audio);
+      local.mic?.stop();
+      const audio = new LocalAudioTrack(clone, undefined, true);
+      await r.localParticipant.publishTrack(audio, { source: Track.Source.Microphone, dtx: true, red: true });
+      local.audio = audio;
+      if (!mic.enabled) await audio.mute().catch(reportInputError);
+    } catch (err) {
+      clone.stop();
+      throw err;
+    }
     local.mic = clone;
+    local.micSource = mic;
     local.noise = undefined;
-    local.audio = new LocalAudioTrack(clone, undefined, true);
-    await r.localParticipant.publishTrack(local.audio, { source: Track.Source.Microphone, dtx: true, red: true });
+    local.noiseUnavailable = undefined;
     note("call.audio_published");
   }
-  if (cam) await publishCamera(r, cam, local, filters, note);
+  if (cam && cam !== local.cameraSource) {
+    if (local.video) await r.localParticipant.unpublishTrack(local.video);
+    local.stopStats?.();
+    releasePicture(local);
+    local.cam?.stop();
+    local.cam = local.video = undefined;
+    await publishCamera(r, cam, local, filters, note);
+    local.cameraSource = cam;
+  }
 }
 
 /** What the camera copy is sending, a few times early on and then every minute: for the log only. */
@@ -385,12 +408,12 @@ function reportSent(video: LocalVideoTrack, note: Note) {
  */
 async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, filters: TrackFilters, note: Note) {
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
-    if (r.state !== ConnectionState.Connected) return;
+    if (r.state !== ConnectionState.Connected) return false;
     const began = performance.now();
-    const picture = filteredCopy(cam, drawable(filters), true);
+    let picture: FilteredTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
-      local.source = cam;
+      picture = filteredCopy(cam, drawable(filters), true);
       local.alwaysPicture = true;
       local.picture = picture;
       video = new LocalVideoTrack(picture.track, undefined, true);
@@ -404,18 +427,23 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       note("call.video_published", `try ${attempt}, ${Math.round(performance.now() - began)} ms, drawn from ${s.width ?? "?"}x${s.height ?? "?"}`);
       local.stopStats?.();
       local.stopStats = reportSent(video, note);
-      return;
+      return true;
     } catch (err) {
       note("call.video_publish_failed", `try ${attempt}, drawn: ${errorLine(err)}`);
       console.warn("[call] camera", err);
+      // Without a canvas picture, publish the plain camera copy.
+      if (!picture) return false;
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
       picture.stop();
-      if (local.picture === picture) local.picture = undefined;
+      if (local.picture === picture) {
+        local.picture = undefined;
+        local.alwaysPicture = undefined;
+      }
       if (local.video === video) local.video = undefined;
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
-  note("call.video_given_up");
+  return false;
 }
 
 /** How many times the camera is offered to a call before it carries on with sound only. */
@@ -433,15 +461,16 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
   // Apple's WebKit has one capture for every copy of a camera: asking this copy for a small
   // size can change or stall the camera the recorder is using. There the encoder scales instead.
   const shared = typeof navigator !== "undefined" && isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
-  if (shared) return publishDrawnCamera(r, cam, local, filters, note);
+  if (shared && await publishDrawnCamera(r, cam, local, filters, note)) return;
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
     if (r.state !== ConnectionState.Connected) return;
     const began = performance.now();
     const took = () => `${Math.round(performance.now() - began)} ms`;
-    const clone = cam.clone();
-    clone.enabled = cam.enabled;
+    let clone: MediaStreamTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
+      clone = cam.clone();
+      clone.enabled = cam.enabled;
       // Scales only the clone; the original keeps recording at full resolution.
       const sized = shared
         ? "left to the encoder"
@@ -452,9 +481,8 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
             new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), SIZE_WAIT_MS)),
           ]);
       local.cam = clone;
-      local.source = clone;
       // With picture filters, the others never see the plain picture, not even for a moment.
-      if (hasVideoFilters(filters) && canPreviewFilters()) local.picture = filteredCopy(clone, filters);
+      if (!shared && hasVideoFilters(filters) && canPreviewFilters()) local.picture = filteredCopy(clone, filters);
       video = new LocalVideoTrack(local.picture?.track ?? clone, undefined, true);
       local.video = video;
       await r.localParticipant.publishTrack(video, {
@@ -485,7 +513,7 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       // Leave nothing half-published behind, then offer it again with a fresh copy.
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
       releasePicture(local);
-      clone.stop();
+      clone?.stop();
       if (local.video === video) local.video = undefined;
       if (local.cam === clone) local.cam = undefined;
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
@@ -514,19 +542,32 @@ function releasePicture(local: LocalTracks) {
   local.alwaysPicture = undefined;
 }
 
+function stopLocalInputs(local: LocalTracks) {
+  local.stopStats?.();
+  releasePicture(local);
+  local.mic?.stop();
+  local.cam?.stop();
+}
+
+const reportInputError = (err: unknown) => console.warn("[call] could not publish the replacement input", err);
+
 /**
- * Brings the call's copies in line with the person's filters: one change after the other, each
- * reading the latest choice when its turn comes. Without filters, and none before, it does nothing.
+ * Apply input replacements and filters in order, reading the latest inputs at each turn.
  */
-function syncFilters(local: LocalTracks, stream: MediaStream, latest: () => TrackFilters) {
-  local.chain = (local.chain ?? Promise.resolve())
-    .then(async () => {
-      const filters = latest();
+function syncInputs(r: Room, local: LocalTracks, stream: MediaStream, latest: () => TrackFilters, note: Note) {
+  const update = (local.chain ?? Promise.resolve()).then(async () => {
+    if (r.state !== ConnectionState.Connected) return;
+    await publish(r, stream, local, latest(), note);
+    const filters = latest();
+    try {
       await syncPicture(local, filters);
       await syncNoise(local, stream, filters.noiseRemoval);
-    })
-    .catch((err) => console.warn("[call] could not show the filters in the call", err));
-  return local.chain;
+    } catch (err) {
+      console.warn("[call] could not show the filters in the call", err);
+    }
+  });
+  local.chain = update.catch(() => {});
+  return update;
 }
 
 async function syncPicture(local: LocalTracks, filters: TrackFilters) {
