@@ -718,8 +718,8 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
       const [owned] = await tx.query(`SELECT id FROM jobs WHERE ${ownsJob} AND locked_until > clock_timestamp() FOR UPDATE`, claim());
       if (!owned) return;
-      const [row] = await tx.query<{ session_id: string; processing: string; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
-        `SELECT r.session_id, r.processing, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
+      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
+        `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 r.processing_started_at::text AS started,
                 EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
          FROM recordings r WHERE r.id = $1`,
@@ -733,7 +733,7 @@ export class JobRunner {
         return { resumeSessionId: row.session_id };
       }
       if (row.busy || row.processing === "queued" || row.processing === "processing") return void (await requeue(tx));
-      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at) return void (await done(tx, "kept: not fully processed"));
+      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at || row.processing_error || row.media_version !== row.published_media_version) return void (await done(tx, "kept: not fully processed"));
 
       const tracks = await tx.query<TrackEvidence>(
         `SELECT t.id, t.status,
