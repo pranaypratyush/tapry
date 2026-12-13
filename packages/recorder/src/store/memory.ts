@@ -40,6 +40,11 @@ export class MemoryChunkStore implements ChunkStore {
     return out.sort((a, b) => a.seq - b.seq);
   }
 
+  async replaceFinalChunk(track: TrackInfo, original: StoredChunk, slices: StoredChunk[]) {
+    for (const slice of slices) this.chunks.set(chunkKey(slice.sessionId, slice.trackId, slice.seq), { ...slice });
+    this.tracks.set(trackKey(track.sessionId, track.trackId), { ...track, lastSeq: original.seq + slices.length - 1 });
+  }
+
   async deleteChunk(sessionId: string, trackId: string, seq: number) {
     this.chunks.delete(chunkKey(sessionId, trackId, seq));
   }

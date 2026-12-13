@@ -58,6 +58,8 @@ export interface ChunkStore {
   /** Sorted by seq. Does not load chunk data. */
   listChunks(sessionId: string, trackId: string): Promise<ChunkMeta[]>;
   deleteChunk(sessionId: string, trackId: string, seq: number): Promise<void>;
+  /** Atomically replace a stopped track's final oversized chunk and advance lastSeq. */
+  replaceFinalChunk?(track: TrackInfo, original: StoredChunk, slices: StoredChunk[]): Promise<void>;
 }
 
 /**

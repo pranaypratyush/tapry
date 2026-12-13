@@ -1,3 +1,4 @@
+import { splitStoredChunk } from "./chunk-slicing.js";
 import { isLockHeld, legacyTrackLockName, trackLockName } from "./locks.js";
 import { isTrackGone, type ChunkMeta, type ChunkStore, type ChunkTransport, type CompletedTrack, type StoredChunk, type TrackInfo } from "./types.js";
 
@@ -118,13 +119,27 @@ export class UploadQueue {
    * one for the recording and one for its helper tracks, so each reports its own progress).
    */
   async resume(opts: { only?: (track: TrackInfo) => boolean } = {}) {
-    for (const track of await this.store.listTracks()) {
+    for (let track of await this.store.listTracks()) {
       if (opts.only && !opts.only(track)) continue;
       if (await isLockHeld(trackLockName(track.sessionId, track.trackId))) continue;
       if (await isLockHeld(legacyTrackLockName(track.sessionId, track.trackId))) continue;
       const key = trackKey(track.sessionId, track.trackId);
       this.mimeTypes.set(key, track.mimeType);
-      const chunks = await this.store.listChunks(track.sessionId, track.trackId);
+      let chunks = await this.store.listChunks(track.sessionId, track.trackId);
+      // Only the final sequence is safe to expand: later sequences may already be on the server.
+      const tail = chunks.at(-1);
+      if (tail && tail.bytes > 64 * 1024 * 1024 && track.stoppedAt !== undefined &&
+          track.lastSeq === tail.seq && this.store.replaceFinalChunk) {
+        try {
+          const original = await this.store.getChunk(track.sessionId, track.trackId, tail.seq);
+          if (original && original.data.byteLength === tail.bytes) {
+            const slices = splitStoredChunk(original);
+            await this.store.replaceFinalChunk(track, original, slices);
+            track = { ...track, lastSeq: tail.seq + slices.length - 1 };
+            chunks = await this.store.listChunks(track.sessionId, track.trackId);
+          }
+        } catch (err) { this.lastError = err; }
+      }
       for (const meta of chunks) this.enqueue(meta);
 
       if (track.stoppedAt !== undefined) {
@@ -145,8 +160,8 @@ export class UploadQueue {
 
   /** Skip backoff and retry everything now (called automatically on the `online` event). */
   retryNow() {
-    for (const job of this.waiting.values()) job.notBefore = 0;
-    for (const job of this.tracksWaiting.values()) job.notBefore = 0;
+    for (const job of this.waiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
+    for (const job of this.tracksWaiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
     this.pump();
   }
 
@@ -234,7 +249,9 @@ export class UploadQueue {
         this.lastError = err;
         // An answer that says no (a status code), as opposed to no answer at all (offline).
         if (isRefusal(err)) this.refusedSince ??= this.now();
-        this.waiting.set(key, this.backoff(job));
+        // 413 cannot succeed by retrying identical bytes. Retain the local chunk and block completion.
+        this.waiting.set(key, (err as { status?: unknown } | null)?.status === 413
+          ? { ...job, notBefore: Infinity } : this.backoff(job));
       }
     }
     this.pump();
@@ -248,7 +265,8 @@ export class UploadQueue {
       if (isTrackGone(err)) await this.dropTrack(job.info.sessionId, job.info.trackId);
       else {
         this.lastError = err;
-        this.tracksWaiting.set(key, this.backoff(job));
+        this.tracksWaiting.set(key, (err as { status?: unknown } | null)?.status === 413
+          ? { ...job, notBefore: Infinity } : this.backoff(job));
       }
     }
     this.tracksCompleting.delete(key);

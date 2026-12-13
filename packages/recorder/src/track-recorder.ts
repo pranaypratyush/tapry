@@ -1,3 +1,4 @@
+import { CHUNK_SLICE_BYTES } from "./chunk-slicing.js";
 import { pickMimeType } from "./codecs.js";
 import { holdLock, trackLockName } from "./locks.js";
 import type { ChunkMeta, ChunkStore, CompletedTrack, TrackInfo, TrackKind } from "./types.js";
@@ -123,16 +124,19 @@ export class TrackRecorder {
       this.stalled = false;
       this.opts.onRecovered?.();
     }
-    const meta: ChunkMeta = {
-      sessionId: this.opts.sessionId,
-      trackId: this.opts.trackId,
-      seq: this.seq++,
-      startTs: this.lastTs,
-      endTs,
-      bytes: blob.size,
-    };
+    const startTs = this.lastTs;
+    for (let offset = 0; offset < blob.size; offset += CHUNK_SLICE_BYTES) {
+      const end = Math.min(offset + CHUNK_SLICE_BYTES, blob.size);
+      const part = blob.slice(offset, end);
+      const meta: ChunkMeta = {
+        sessionId: this.opts.sessionId, trackId: this.opts.trackId, seq: this.seq++,
+        startTs: startTs + Math.round((endTs - startTs) * offset / blob.size),
+        endTs: startTs + Math.round((endTs - startTs) * end / blob.size),
+        bytes: part.size,
+      };
+      this.writes = this.writes.then(() => this.persist(meta, part));
+    }
     this.lastTs = endTs;
-    this.writes = this.writes.then(() => this.persist(meta, blob));
   }
 
   private async persist(meta: ChunkMeta, blob: Blob) {
