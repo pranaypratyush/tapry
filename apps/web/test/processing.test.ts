@@ -87,13 +87,24 @@ describe("recording processing", () => {
     await stop();
   }
 
-  it("accepts two one-hour cameras when 40 GB scratch is available", async () => {
+  it("accepts two one-hour cameras when 50 GB scratch is available", async () => {
     await largeVideoInputs();
-    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(50_000_000_000);
     const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("download reached"));
     try {
       await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
       expect(download).toHaveBeenCalled();
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
+
+  it("refuses two one-hour cameras when 40 GB is below the estimate", async () => {
+    await largeVideoInputs();
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
+    const download = vi.spyOn(storage, "downloadTo");
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+      expect(download).not.toHaveBeenCalled();
+      expect(await jobs()).toEqual([{ status: "failed" }]);
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
