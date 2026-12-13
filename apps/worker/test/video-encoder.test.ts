@@ -41,7 +41,7 @@ describe.skipIf(!hasFfmpeg)("H.264 pipeline encoder selection", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
-  async function fixture(name: string, failOn: "probe" | "combined" | "decode" | null = null) {
+  async function fixture(name: string, failOn: "probe" | "combined" | "decode" | "decode-frame" | null = null) {
     const log = join(dir, `${name}.jsonl`);
     const bin = join(dir, `${name}.cjs`);
     // GPU availability and device failure are inputs to this fixture. All output files are
@@ -51,13 +51,17 @@ const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+const failure = ${JSON.stringify(failOn)};
+const cudaDecode = args.includes("-hwaccel");
+const limit = args.indexOf("-max_error_rate");
+const rejectFrameError = limit >= 0 && args[limit + 1] === "0";
+if (limit >= 0) args.splice(limit, 2);
 while (args.includes("-hwaccel")) {
-  if (${JSON.stringify(failOn)} === "decode") process.exit(1);
+  if (failure === "decode") process.exit(1);
   args.splice(args.indexOf("-hwaccel"), 2);
 }
 const encoder = args.indexOf("h264_nvenc");
 if (encoder >= 0) {
-  const failure = ${JSON.stringify(failOn)};
   const target = args.at(-1);
   if ((failure === "probe" && target === "-") ||
       (failure === "combined" && target.endsWith("/combined.mp4"))) {
@@ -68,6 +72,10 @@ if (encoder >= 0) {
   args.splice(encoder + 1, 10, "-preset", "veryfast", "-crf", "20");
 }
 const result = spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" });
+if (result.status === 0 && cudaDecode && failure === "decode-frame") {
+  process.stderr.write("Error while decoding a CUDA video frame\\n");
+  process.exit(rejectFrameError ? 69 : 0);
+}
 process.exit(result.status ?? 1);
 `);
     await chmod(bin, 0o755);
@@ -143,8 +151,8 @@ process.exit(result.status ?? 1);
     await expectPlayableVideo(outputs[2]!.path);
   });
 
-  it("retries failed CUDA decode with the selected encoder and produces playable output", async () => {
-    const { opts, encoders, skipped, commands } = await fixture("decode-failure", "decode");
+  it.each(["decode", "decode-frame"] as const)("retries %s errors with software decoding and the selected encoder", async (failure) => {
+    const { opts, encoders, skipped, commands } = await fixture(failure, failure);
     const secondCamera = { ...tracks[1]!, trackId: "second-camera", participantId: "lee", participantName: "Lee" };
     const outputs = await renderRecording([...tracks, secondCamera], {
       ...opts, videoEncoder: "h264_nvenc", videoHwaccel: "cuda",
@@ -153,11 +161,12 @@ process.exit(result.status ?? 1);
     expect(calls).toHaveLength(2);
     const cuda = calls[0]!;
     const software = calls[1]!;
-    const inputArgs = cuda.slice(3, cuda.indexOf("-filter_complex"));
+    expect(cuda.slice(0, 2)).toEqual(["-max_error_rate", "0"]);
+    const inputArgs = cuda.slice(5, cuda.indexOf("-filter_complex"));
     expect(inputArgs.map((arg) => arg.split("/").at(-1))).toEqual([
       "-hwaccel", "cuda", "-i", "camera.mp4", "-hwaccel", "cuda", "-i", "second-camera.mp4", "-i", "mic.wav",
     ]);
-    expect(software).toEqual(cuda.filter((arg, index) => arg !== "-hwaccel" && cuda[index - 1] !== "-hwaccel"));
+    expect(software).toEqual(cuda.slice(2).filter((arg, index, args) => arg !== "-hwaccel" && args[index - 1] !== "-hwaccel"));
     expect(software).toContain("h264_nvenc");
     expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "h264_nvenc" }]);
     expect(skipped).toEqual([]);

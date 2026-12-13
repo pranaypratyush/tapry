@@ -1302,7 +1302,9 @@ async function renderCombined(
     "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
   ];
   try {
-    await runVideo(opts.ffmpeg, compositeArgs, encoder, timeoutMs);
+    // FFmpeg otherwise tolerates some failed decoded frames and can return success.
+    const attempt = acceleratedInputs.length ? ["-max_error_rate", "0", ...compositeArgs] : compositeArgs;
+    await runVideo(opts.ffmpeg, attempt, encoder, timeoutMs);
   } catch (err) {
     if (acceleratedInputs.length === 0 || !(err instanceof VideoEncodeError)) throw err;
     console.warn("CUDA composite render failed; retrying with software decoding");
