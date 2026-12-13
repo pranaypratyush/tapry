@@ -127,6 +127,8 @@ it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repe
   const { t, other, storage, first, key } = f;
   try {
     expect(await other.query("SHOW default_transaction_isolation")).toEqual([{ default_transaction_isolation: "repeatable read" }]);
+    // Model a late chunk with no processing job to exercise the evidence recheck itself.
+    vi.spyOn(t.services.processing, "maybeEnqueue").mockResolvedValueOnce(undefined);
     const head = storage.head.bind(storage);
     let late: ReturnType<typeof holdLateChunk> | undefined;
     let signal!: (chunk: ReturnType<typeof holdLateChunk>) => void;
@@ -157,7 +159,7 @@ it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repe
     expect.soft(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
     expect.soft(storage.objects.has(chunkStorageKey(t.sessionId, first, 1))).toBe(true);
     expect(await other.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
-    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
+    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([]);
   } finally {
     await other.close();
     await t.db.close();
@@ -401,6 +403,7 @@ it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late
   try {
     const chunkKey = chunkStorageKey(t.sessionId, first, 1);
     storage.put(chunkKey, "late");
+    vi.spyOn(t.services.processing, "maybeEnqueue").mockResolvedValueOnce(undefined);
     const head = storage.head.bind(storage);
     const runner = new JobRunner(other, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 });
     let called = 0;
@@ -419,7 +422,7 @@ it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late
     expect(called).toBe(1);
     expect(row!.raw_deleted_at).toBeNull();
     expect(job!.status).toBe("queued");
-    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
+    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([]);
     expect(storage.objects.has(chunkKey)).toBe(true);
     expect(storage.objects.has(chunkStorageKey(t.sessionId, first, 0))).toBe(true);
     expect(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
