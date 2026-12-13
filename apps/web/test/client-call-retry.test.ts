@@ -128,6 +128,53 @@ it("keeps the second room and its picture when a stale publish rejects", async (
   }
 });
 
+it("stops a replacement mic clone that finishes publishing after the call rejoins", async () => {
+  let completePublish!: () => void;
+  const pendingPublish = new Promise<void>((resolve) => { completePublish = resolve; });
+  fake.publish.mockReturnValueOnce(pendingPublish);
+  vi.stubGlobal("fetch", vi.fn(async () => tokenResponse()));
+
+  const oldClone = { readyState: "live", stop: vi.fn() };
+  const newClone = { readyState: "live", stop: vi.fn() };
+  const mic = {
+    readyState: "live",
+    enabled: true,
+    clone: vi.fn(() => newClone).mockReturnValueOnce(oldClone),
+    stop: vi.fn(),
+  };
+  let recovered = false;
+  const stream = {
+    getAudioTracks: () => recovered ? [mic] : [],
+    getVideoTracks: () => [],
+  } as unknown as MediaStream;
+  const stop = startCall(stream);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.statuses.at(-1)).toBe("connected");
+    expect(fake.publish).not.toHaveBeenCalled();
+
+    recovered = true;
+    fake.effects[1]!(); // Run the input effect for the changed capture.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.publish.mock.calls).toEqual([["mic"]]);
+
+    fake.disconnected[0]!();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fake.statuses.at(-1)).toBe("connected");
+    expect(fake.publish.mock.calls).toEqual([["mic"], ["mic"]]);
+    expect(oldClone.stop).not.toHaveBeenCalled();
+
+    completePublish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oldClone.stop).toHaveBeenCalledTimes(1);
+    expect(newClone.stop).not.toHaveBeenCalled();
+    expect(mic.stop).not.toHaveBeenCalled();
+  } finally {
+    completePublish();
+    stop();
+  }
+});
+
 it("aborts a stalled call-token request and retries into a connected room", async () => {
   const aborted = vi.fn();
   const fetchToken = vi.fn(async (_url: string, _init: RequestInit) => tokenResponse()).mockImplementationOnce(
