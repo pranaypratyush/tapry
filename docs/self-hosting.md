@@ -171,6 +171,14 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   (0: right away). That saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
   the recording can't be processed again, and a guest's upload arriving after that is turned away.
   The originals are the best-quality copies: keep them if you edit from the raw video.
+- **Processing recovery:** if a worker loses its lock, another can pick up the job until it
+  reaches the attempt limit (three attempts by default). An expired job at the limit is marked
+  failed. Hosts can try processing again from the original uploads.
+  Media metadata probes have 60 seconds and a 64 KiB output limit. A mask's packet scan has
+  15 minutes, 32 MiB of output, and a limit of 2 million frame timestamps. The scan rejects
+  rates above 120 packets per second of timestamp span, with one second of headroom.
+  Each mask is probed separately. At 60 fps, a three-hour mask has 648,000 timestamps
+  (about 8 MiB of probe output) and is about 203 MB at the recorder's 150 kbps mask bitrate.
 - **Upload-speed check:** `/tools/upload-speed` is a free, public page on your server that tells
   anyone (no account) whether their upload keeps up with recording. Its test data is read and
   thrown away, at most 64 MB a minute per address. Set `SPEED_TEST_ORIGINS` only to let another
