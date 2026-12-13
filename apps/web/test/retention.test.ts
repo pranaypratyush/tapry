@@ -36,7 +36,7 @@ describe("raw upload retention", () => {
   }
 
   /** The state a successful processing run leaves: a processed file, and the purge_raw job due. */
-  async function processed() {
+  async function processed(combined = true) {
     await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
     await t.db.query("DELETE FROM jobs WHERE recording_id = $1", [t.recordingId]); // skip real processing
     const key = `outputs/${t.sessionId}/${t.recordingId}/out_a.wav`;
@@ -45,6 +45,15 @@ describe("raw upload retention", () => {
       `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('out_a', $1, 'audio', 'Guest - audio.wav', 'audio/wav', $2, 15)`,
       [t.recordingId, key],
     );
+    if (combined) {
+      const combinedKey = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
+      storage.put(combinedKey, "processed mix");
+      await t.db.query(
+        `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes)
+         VALUES ('out_mix', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 13)`,
+        [t.recordingId, combinedKey],
+      );
+    }
     await t.db.query("UPDATE recordings SET processing = 'ready' WHERE id = $1", [t.recordingId]);
     await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
     return key;
@@ -59,7 +68,18 @@ describe("raw upload retention", () => {
     expect(storage.objects.has(output)).toBe(true);
     expect((await rec()).raw_deleted_at).not.toBeNull();
     const [recording] = (await expectOk(t.hostBrowser.get(`/studios/${t.studio.id}/recordings`))).body.recordings;
-    expect(recording).toMatchObject({ rawDeleted: true, bytes: 15, processing: "ready" });
+    expect(recording).toMatchObject({ rawDeleted: true, bytes: 28, processing: "ready" });
+  });
+
+  it("keeps the originals of a published revision without a combined file", async () => {
+    const trackId = await uploadTrack(["original"]);
+    const output = await processed(false);
+    await runner().drain();
+
+    expect(storage.objects.get(chunkStorageKey(t.sessionId, trackId, 0))?.data.toString()).toBe("original");
+    expect(await t.db.query("SELECT seq FROM chunks WHERE track_id = $1", [trackId])).toEqual([{ seq: 0 }]);
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(storage.objects.has(output)).toBe(true);
   });
 
   it("then refuses to process again, and turns away a late upload (410) instead of half-using it", async () => {
