@@ -166,13 +166,6 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       }
     };
 
-    const releaseTracks = (tracks: LocalTracks) => {
-      tracks.stopStats?.();
-      tracks.stopStats = undefined;
-      releasePicture(tracks);
-      tracks.mic?.stop();
-      tracks.cam?.stop();
-    };
     const disconnect = (owner: Attempt) => {
       owner.room?.removeAllListeners();
       void owner.room?.disconnect().catch((err) => console.warn("[call] disconnect", err));
@@ -286,7 +279,10 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
   useEffect(() => {
     const r = room.current;
     if (r?.state !== ConnectionState.Connected) return;
-    void syncInputs(r, local.current, stream, () => wanted.current, noteRef.current).catch(reportInputError);
+    const tracks = local.current;
+    void syncInputs(r, tracks, stream, () => wanted.current, noteRef.current)
+      .catch(reportInputError)
+      .finally(() => { if (local.current !== tracks) releaseTracks(tracks); });
   }, [capture, filters, stream]);
 
   const startAudio = useCallback(() => void room.current?.startAudio(), []);
@@ -577,6 +573,14 @@ function releasePicture(local: LocalTracks) {
   // which is the recorder's and is never stopped here.
   local.cam?.stop();
   local.alwaysPicture = undefined;
+}
+
+function releaseTracks(tracks: LocalTracks) {
+  tracks.stopStats?.();
+  tracks.stopStats = undefined;
+  releasePicture(tracks);
+  tracks.mic?.stop();
+  tracks.cam?.stop();
 }
 
 const reportInputError = (err: unknown) => console.warn("[call] could not publish the replacement input", err);
