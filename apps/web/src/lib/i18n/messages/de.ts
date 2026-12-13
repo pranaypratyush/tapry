@@ -78,6 +78,7 @@ export const de: Messages = {
   "chk.https": "Diese Seite muss über https geöffnet werden, um Ihre Kamera zu nutzen.",
   "chk.noRecorder": "Dieser Browser kann nicht aufnehmen. Nutzen Sie Chrome, Edge, Firefox oder Safari.",
   "chk.recorderOk": "Aufnahme wird unterstützt ({format})",
+  "chk.noAudio": "Dieser Browser kann Ton nicht in einem unterstützten Format aufnehmen. Probieren Sie Chrome oder Edge.",
   "chk.noVideo": "Dieser Browser kann kein Video aufnehmen. Probieren Sie Chrome oder Edge.",
   "chk.storageOk": "Lokaler Sicherungsspeicher verfügbar",
   "chk.storageBlocked": "Der Browserspeicher ist blockiert (privates Fenster?). Ihre Aufnahme kann nicht gegen Abstürze geschützt werden.",

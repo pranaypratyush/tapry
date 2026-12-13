@@ -78,6 +78,7 @@ export const ar: Messages = {
   "chk.https": "يجب فتح هذه الصفحة عبر https لاستخدام الكاميرا.",
   "chk.noRecorder": "هذا المتصفح لا يستطيع التسجيل. استخدم Chrome أو Edge أو Firefox أو Safari.",
   "chk.recorderOk": "التسجيل مدعوم ({format})",
+  "chk.noAudio": "لا يستطيع هذا المتصفح تسجيل الصوت بتنسيق مدعوم. جرّب Chrome أو Edge.",
   "chk.noVideo": "هذا المتصفح لا يستطيع تسجيل الفيديو. جرّب Chrome أو Edge.",
   "chk.storageOk": "التخزين المحلي الاحتياطي متاح",
   "chk.storageBlocked": "تخزين المتصفح محظور (نافذة خاصة؟). لا يمكن حماية تسجيلك من الأعطال.",

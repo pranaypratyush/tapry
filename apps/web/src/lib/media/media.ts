@@ -239,7 +239,7 @@ export function browserChecks(env: BrowserEnv): Check[] {
         pickMimeType("audio", env.isTypeSupported);
         checks.push({ id: "recorder", tone: "ok", label: `Recording supported (${format})`, msg: ["chk.recorderOk", { format }] });
       } catch {
-        checks.push({ id: "recorder", tone: "danger", label: "This browser can't record in a supported audio format. Try Chrome or Edge.", msg: ["chk.noRecorder"] });
+        checks.push({ id: "recorder", tone: "danger", label: "This browser can't record in a supported audio format. Try Chrome or Edge.", msg: ["chk.noAudio"] });
       }
     }
   }

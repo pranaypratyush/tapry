@@ -82,6 +82,7 @@ export const en = {
   "chk.https": "This page must be opened over https to use your camera.",
   "chk.noRecorder": "This browser can't record. Use Chrome, Edge, Firefox or Safari.",
   "chk.recorderOk": "Recording supported ({format})",
+  "chk.noAudio": "This browser can't record sound in a supported format. Try Chrome or Edge.",
   "chk.noVideo": "This browser can't record video. Try Chrome or Edge.",
   "chk.storageOk": "Local backup storage available",
   "chk.storageBlocked": "Browser storage is blocked (private window?). Your recording can't be protected against crashes.",
