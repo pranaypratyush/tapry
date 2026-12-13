@@ -39,3 +39,5 @@ export {
   type SpeakerTranscript,
   type WhisperOptions,
 } from "./transcribe.js";
+
+export { cleanupTemporaryDirectories, makeTemporaryDirectory, withTemporaryJob } from "./temporary.js";

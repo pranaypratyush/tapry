@@ -1,8 +1,11 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { ffmpegFrameRate, filterTimeline, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
 import {
+  cleanupTemporaryDirectories,
+  makeTemporaryDirectory,
+  withTemporaryJob,
   CancelledError,
   concatChunks,
   FfmpegError,
@@ -132,6 +135,11 @@ export class JobRunner {
   private stopped = false;
   private kicked = false;
   private current: JobRow | null = null;
+  private active: Promise<void> | null = null;
+  private abort: AbortController | null = null;
+  private shuttingDown = false;
+  private pendingClaim: Promise<JobRow | null> | null = null;
+  private abandoned: JobRow | null = null;
   private beat: ReturnType<typeof setInterval> | undefined;
   private info: Promise<WorkerInfo> | undefined;
   private nextRecapSweep = 0;
@@ -147,6 +155,12 @@ export class JobRunner {
 
   start() {
     this.stopped = false;
+    void cleanupTemporaryDirectories(tmpdir(), (this.opts.lockMs ?? 10 * 60_000) + 10 * 60_000, async (id) => {
+      const rows = await this.db.query<{ removable: boolean }>(
+        "SELECT ((status <> 'running' AND locked_until IS NULL) OR locked_until < now() - interval '10 minutes') AS removable FROM jobs WHERE id = $1", [id],
+      );
+      return rows[0]?.removable === true;
+    }).catch((err) => console.error("[worker] temporary cleanup failed:", err));
     this.schedule(0);
     void this.heartbeat();
     clearInterval(this.beat);
@@ -205,21 +219,41 @@ export class JobRunner {
    */
   async shutdown() {
     this.stop();
-    const job = this.current;
-    if (!job) return null;
-    await this.db.query(
-      `UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now(), attempts = GREATEST(attempts - 1, 0)
-       WHERE id = $1 AND status = 'running'`,
-      [job.id],
-    );
-    if (job.type === "clip_recording") {
-      // Its clips are still waiting: nothing to mark.
-    } else if (job.type === "notes_recording") {
-      await this.db.query("UPDATE recordings SET notes = 'queued' WHERE id = $1", [job.recording_id]);
-    } else if (job.type !== "purge_recording" && job.type !== "purge_raw") {
-      await this.db.query(`UPDATE recordings SET ${STATUS_COLUMN[job.type]} = 'queued' WHERE id = $1`, [job.recording_id]);
+    this.shuttingDown = true;
+    this.abort?.abort();
+    if (this.pendingClaim) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const claimed = await Promise.race([
+        this.pendingClaim.then(() => true, () => true),
+        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000); }),
+      ]);
+      clearTimeout(timer);
+      if (!claimed) return null;
     }
-    return job.id;
+    const job = this.current ?? this.abandoned;
+    if (!job) return null;
+    const active = this.active;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finished = await Promise.race([
+      (active ?? Promise.resolve()).then(() => true, () => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000); }),
+    ]);
+    clearTimeout(timer);
+    if (!finished) return null; // Leave the running claim intact until its lock expires.
+    return this.db.transaction(async (tx) => {
+      const released = await tx.query<{ id: string }>(
+        `UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now(), attempts = GREATEST(attempts - 1, 0)
+         WHERE id = $1 AND status = 'running' RETURNING id`,
+        [job.id],
+      );
+      if (!released.length) return null;
+      if (job.type === "notes_recording") {
+        await tx.query("UPDATE recordings SET notes = 'queued' WHERE id = $1", [job.recording_id]);
+      } else if (job.type !== "clip_recording" && job.type !== "purge_recording" && job.type !== "purge_raw") {
+        await tx.query(`UPDATE recordings SET ${STATUS_COLUMN[job.type]} = 'queued' WHERE id = $1`, [job.recording_id]);
+      }
+      return job.id;
+    });
   }
 
   /** Look for work now (a job was just queued). */
@@ -235,7 +269,15 @@ export class JobRunner {
     try {
       do {
         this.kicked = false;
-        for (let job = await this.claim(); job && !this.stopped; job = await this.claim()) {
+        while (!this.stopped) {
+          this.pendingClaim = this.claim();
+          const job = await this.pendingClaim;
+          this.pendingClaim = null;
+          if (!job) break;
+          if (this.stopped) {
+            this.abandoned = job;
+            break;
+          }
           this.current = job;
           const { id, attempts } = job;
           const lockSeconds = this.lockSeconds();
@@ -248,9 +290,13 @@ export class JobRunner {
             ).catch((err) => console.error(`[worker] could not renew the lock on ${id}`, err));
           }, Math.min(60_000, (lockSeconds * 1000) / 3));
           try {
-            await this.process(job);
+            this.abort = new AbortController();
+            this.active = withTemporaryJob(job.id, () => withCancel(this.abort!.signal, () => this.process(job)));
+            await this.active;
           } finally {
             clearInterval(renew);
+            this.active = null;
+            this.abort = null;
             this.current = null;
           }
         }
@@ -423,6 +469,8 @@ export class JobRunner {
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
     // once, for a job that was stopped while it waited to be picked up again.
     const stop = new AbortController();
+    if (this.abort?.signal.aborted) stop.abort();
+    else this.abort?.signal.addEventListener("abort", () => stop.abort(), { once: true });
     const lookForStop = () =>
       this.db
         .query<{ cancel_requested: boolean }>("SELECT cancel_requested FROM jobs WHERE id = $1", [job.id])
@@ -432,7 +480,7 @@ export class JobRunner {
         .catch((err) => console.error(`[worker] could not check ${job.id} for a stop`, err));
     await lookForStop();
     const watch = setInterval(() => void lookForStop(), CANCEL_CHECK_MS);
-    const work = await mkdtemp(join(tmpdir(), "tapry-job-"));
+    const work = await makeTemporaryDirectory("job");
     const started = Date.now();
     try {
       await withCancel(stop.signal, async () => {
@@ -442,6 +490,7 @@ export class JobRunner {
       });
       console.log(`[worker] ${job.type} ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s`);
     } catch (err) {
+      if (this.shuttingDown) return;
       if (stop.signal.aborted) {
         // Stopped on purpose: no retry, and nothing is wrong with the recording.
         console.log(`[worker] ${job.type} ${job.id} for ${rec.id} stopped by the host after ${((Date.now() - started) / 1000).toFixed(1)} s`);
@@ -729,7 +778,7 @@ export class JobRunner {
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       return;
     }
-    const work = await mkdtemp(join(tmpdir(), "tapry-clips-"));
+    const work = await makeTemporaryDirectory("clips");
     const srcExt = source.file_name.split(".").pop()!.toLowerCase();
     const kind = srcExt === "mp4" ? ("video" as const) : srcExt === "flac" ? ("flac" as const) : ("wav" as const);
     const ext = kind === "video" ? "mp4" : kind;
@@ -791,6 +840,7 @@ export class JobRunner {
       }
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
     } catch (err) {
+      if (this.shuttingDown) return;
       const again = job.attempts < (this.opts.maxAttempts ?? 3);
       console.error(`[worker] clip_recording ${job.id} attempt ${job.attempts} failed:`, String(err).slice(0, 300));
       await this.db.query(
@@ -862,7 +912,7 @@ export class JobRunner {
     }
     await this.db.query("UPDATE recordings SET notes = 'processing', notes_error = NULL WHERE id = $1", [rec.id]);
     this.opts.onChange?.(rec.session_id);
-    const work = await mkdtemp(join(tmpdir(), "tapry-notes-"));
+    const work = await makeTemporaryDirectory("notes");
     const started = Date.now();
     try {
       // Checked by size before reading: a transcript too long for the model is never loaded.
@@ -899,6 +949,7 @@ export class JobRunner {
       await this.removeReplaced(replaced);
       console.log(`[worker] notes_recording ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s (${model.where} model)`);
     } catch (err) {
+      if (this.shuttingDown) return;
       // The reason by code only: an error's message could quote the transcript.
       const problem = err instanceof NotesError ? err : new NotesError("failed", true, err instanceof Error ? err.name : "unknown");
       const again = problem.retry && job.attempts < (this.opts.maxAttempts ?? 3);

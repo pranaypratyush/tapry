@@ -1,6 +1,6 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { makeTemporaryDirectory } from "./temporary.js";
 import { run } from "./ffmpeg.js";
 import { zipStored } from "./zip.js";
 
@@ -32,7 +32,7 @@ export interface SpeakerTranscript {
 
 /** Transcribe one person's audio (any format ffmpeg reads). */
 export async function transcribeAudio(audioPath: string, opts: WhisperOptions): Promise<{ language: string | null; segments: Segment[] }> {
-  const work = await mkdtemp(join(tmpdir(), "tapry-whisper-"));
+  const work = await makeTemporaryDirectory("whisper");
   try {
     // whisper.cpp wants 16 kHz mono PCM.
     const wav16 = join(work, "in.wav");

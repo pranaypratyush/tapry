@@ -225,3 +225,11 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 - One web container. Live-session updates and the sign-in lockout are held in memory, so
   scaling to several web containers needs a shared channel first (Redis / Postgres NOTIFY).
 
+
+At startup workers remove old temporary media belonging to known jobs whose database locks expired
+more than ten minutes ago, or whose jobs have finished and hold no lock. Temporary directories must
+also be older than the configured job lock duration plus ten minutes. Legacy directories without an
+owner marker are removed by this age rule; directories belonging to unknown jobs are retained.
+This follows queue lock ownership: a worker paused beyond its lock expiry is not protected, even if
+its process remains alive. Graceful shutdown waits up to eight seconds for a running job to clean up
+before handing it back; if the wait expires, the existing job lock remains in place for recovery.
