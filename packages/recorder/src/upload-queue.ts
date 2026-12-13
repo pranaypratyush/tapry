@@ -85,6 +85,8 @@ export class UploadQueue {
   private volatileBytes = 0;
   private volatileBudgetBytes: number;
   private volatileWaiters = new Map<string, Array<() => void>>();
+  private recoveryPending = false;
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
   private onOnline = () => this.retryNow();
 
   constructor(opts: UploadQueueOptions) {
@@ -140,7 +142,13 @@ export class UploadQueue {
     if (typeof window !== "undefined" && !globalThis.navigator?.locks && !opts.allowUnsafeRecovery) {
       throw new Error("Automatic recovery requires browser locks; pending recordings remain on this device.");
     }
-    for (let track of await this.store.listTracks()) {
+    let failed = false;
+    let tracks: TrackInfo[];
+    try { tracks = await this.store.listTracks(); }
+    catch (err) { this.lastError = err; this.scheduleRecovery(opts); throw err; }
+    this.recoveryPending = true;
+    for (let track of tracks) {
+      try {
       if (opts.only && !opts.only(track)) continue;
       if (await isLockHeld(trackLockName(track.sessionId, track.trackId))) continue;
       if (await isLockHeld(legacyTrackLockName(track.sessionId, track.trackId))) continue;
@@ -176,7 +184,17 @@ export class UploadQueue {
         await this.store.putTrack(info);
         this.finishTrack(info);
       }
+      } catch (err) { failed = true; this.lastError = err; }
     }
+    if (failed) this.scheduleRecovery(opts);
+    else { this.recoveryPending = false; clearTimeout(this.recoveryTimer); this.pump(); }
+  }
+
+  private scheduleRecovery(opts: { only?: (track: TrackInfo) => boolean; allowUnsafeRecovery?: boolean }) {
+    this.recoveryPending = true;
+    clearTimeout(this.recoveryTimer);
+    if (!this.closed) this.recoveryTimer = setTimeout(() => { void this.resume(opts).catch(() => {}); }, this.retryBaseMs);
+    this.pump();
   }
 
   /** Keep the recorder's ownership until all non-durable chunks have left memory. */
@@ -223,7 +241,7 @@ export class UploadQueue {
       uploadedChunks: this.uploadedChunks,
       uploadedBytes: this.uploadedBytes,
       oldestPendingTs,
-      pendingTracks: this.tracksWaiting.size + this.tracksCompleting.size,
+      pendingTracks: this.tracksWaiting.size + this.tracksCompleting.size + (this.recoveryPending ? 1 : 0),
       lastError: this.lastError,
       refusedSince: this.refusedSince,
       idle: this.isIdle(),
@@ -233,6 +251,7 @@ export class UploadQueue {
   close() {
     this.closed = true;
     clearTimeout(this.timer);
+    clearTimeout(this.recoveryTimer);
     globalThis.removeEventListener?.("online", this.onOnline);
   }
 
@@ -367,6 +386,7 @@ export class UploadQueue {
 
   private isIdle() {
     return (
+      !this.recoveryPending &&
       this.waiting.size === 0 &&
       this.uploading.size === 0 &&
       this.tracksWaiting.size === 0 &&
