@@ -8,7 +8,8 @@ vi.mock("@tapry/recorder", async (importOriginal) => {
 vi.mock("../src/lib/client/api", () => ({ loadTicket: () => ({ token: "x", participantId: "p" }) }));
 vi.mock("../src/lib/client/filters", () => ({ fileFilters: () => ({}), getFilterPrefs: () => ({}), parseFilters: () => undefined, trackRegistered: () => {} }));
 import { MemoryChunkStore } from "@tapry/recorder";
-import { getPipeline, rescanPipeline } from "../src/lib/client/recording";
+import { getPipeline } from "../src/lib/client/recording";
+import * as recording from "../src/lib/client/recording";
 
 it("rescans both upload queues after the recording tab loses its locks", async () => {
   const store = new MemoryChunkStore(); state.store = store;
@@ -25,7 +26,9 @@ it("rescans both upload queues after the recording tab loses its locks", async (
   expect((await store.listTracks()).length).toBe(2);
   expect(requests).toEqual([]);
   held = false;
-  await rescanPipeline();
+  // Older clients only reopened the cached pipeline after acquiring the lock.
+  if ("rescanPipeline" in recording) await recording.rescanPipeline();
+  else await getPipeline();
   await Promise.all([pipeline.queue.drain(), pipeline.maskQueue.drain()]);
   expect(await store.listTracks()).toEqual([]);
   expect(requests.filter(url => url.endsWith("/complete"))).toHaveLength(2);
