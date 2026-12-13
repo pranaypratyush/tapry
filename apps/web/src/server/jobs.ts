@@ -24,6 +24,7 @@ import {
   transcribeAudio,
   type SpeakerTranscript,
   type TrackInput,
+  type VideoEncoder,
   type WhisperOptions,
   withCancel,
   throwIfCancelled,
@@ -66,6 +67,8 @@ export interface JobRunnerOptions {
   ffprobe: string;
   /** Connection URL used only to scope temporary-file ownership. */
   databaseUrl?: string;
+  videoEncoder?: VideoEncoder;
+  videoHwaccel?: "none" | "cuda";
   /** How often to look for work when nothing kicked us. */
   pollMs?: number;
   maxAttempts?: number;
@@ -1343,6 +1346,11 @@ export class JobRunner {
       onFilterFailed: (f: FilterFailure) => filtersFailed.push({ name: f.name, kind: f.kind }),
       ffmpeg: this.opts.ffmpeg,
       ffprobe: this.opts.ffprobe,
+      videoEncoder: this.opts.videoEncoder,
+      videoHwaccel: this.opts.videoHwaccel,
+      onVideoEncoder: ({ requested, actual, fallback }) => {
+        if (requested !== "libx264") console.info(`[worker] ${rec.id}: video encoder ${actual}${fallback ? ` (${fallback})` : ""}`);
+      },
       workDir: join(work, "out"),
       durationMs: Math.max(1000, (rec.stopped_at ?? lastEnd) - rec.started_at),
       videoQuality: settings.videoQuality,
