@@ -6,6 +6,7 @@ import { chunkStorageKey } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
+import * as workerInfo from "../src/server/worker-info";
 import { MIGRATIONS } from "../src/server/migrations";
 import { FakeStorage, setup, sha256 } from "./harness";
 
@@ -60,6 +61,23 @@ describe("recording processing", () => {
     }
     return trackId as string;
   }
+
+  it("fails before downloading media when scratch space is insufficient", async () => {
+    await uploadTrack([Buffer.from("media")]);
+    await stop();
+    const download = vi.spyOn(storage, "downloadTo");
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(1);
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+      expect(download).not.toHaveBeenCalled();
+      const [job] = await t.db.query<{ status: string; error: string }>("SELECT status, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      expect(job?.status).toBe("failed");
+      expect(job?.error).toMatch(/insufficient scratch space/i);
+    } finally {
+      space.mockRestore();
+      download.mockRestore();
+    }
+  });
 
   describe("when processing is queued", () => {
     it("waits for the last upload after Stop", async () => {

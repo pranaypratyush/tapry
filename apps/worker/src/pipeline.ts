@@ -720,6 +720,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
         }
         if (parts.length === 0) continue;
         await mergePieces(first.kind === "audio" ? "audio" : "video", parts, path, { ...ctx, gainDb });
+        await Promise.all(parts.map((part) => rm(part.path, { force: true })));
         hasAudio = parts.some((p) => p.hasAudio);
       }
     } catch (err) {
@@ -1307,6 +1308,7 @@ async function renderCombined(
     for (const index of acceleratedInputs.reverse()) softwareArgs.splice(index + prefix.length, 2);
     await runVideo(opts.ffmpeg, softwareArgs, encoder, timeoutMs);
   }
+  if (mixAudio && opts.loudness) await rm(join(opts.workDir, "mix.wav"), { force: true });
   return { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",
     durationMs: await probeDurationMs(opts.ffprobe, path), ...(gainDb !== undefined && { gainDb }) };
 }

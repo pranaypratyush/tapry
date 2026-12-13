@@ -161,6 +161,7 @@ interface RenderChunk {
   seq: number;
   storage_key: string;
   end_ts: number;
+  bytes: string | number;
 }
 
 class ProcessingClaimLost extends Error {}
@@ -1262,7 +1263,7 @@ export class JobRunner {
     const chunks = new Map<string, RenderChunk[]>();
     if (tracks.length > 0) {
       const rows = await tx.query<RenderChunk>(
-        "SELECT track_id, seq, storage_key, end_ts FROM chunks WHERE track_id = ANY($1::text[]) ORDER BY track_id, seq",
+        "SELECT track_id, seq, storage_key, end_ts, bytes FROM chunks WHERE track_id = ANY($1::text[]) ORDER BY track_id, seq",
         [[...tracks, ...masks].map(({ id }) => id)],
       );
       for (const row of rows) {
@@ -1280,6 +1281,19 @@ export class JobRunner {
     { tracks, masks, changes, chunks }: Awaited<ReturnType<JobRunner["readRenderInputs"]>>,
   ) {
     if (tracks.length === 0) throw new Error("No uploaded media for this recording");
+    // Estimate scratch before the first download; keep a 5 GiB filesystem reserve.
+    // Inputs can temporarily be duplicated during concatenation, and long, sparse
+    // recordings can expand far beyond their compressed source size when rendered.
+    const sourceBytes = [...chunks.values()].flat().reduce((sum, c) => sum + Number(c.bytes), 0);
+    const seconds = Math.max(1, ((rec.stopped_at ?? [...chunks.values()].flat().reduce((latest, c) => Math.max(latest, Number(c.end_ts)), rec.started_at)) - rec.started_at) / 1000);
+    const videos = new Set(tracks.filter((t) => t.kind !== "audio").map((t) => `${t.participant_id}:${t.kind}`)).size;
+    const audios = new Set(tracks.filter((t) => t.kind === "audio").map((t) => t.participant_id)).size;
+    const reserve = 5 * 1024 ** 3;
+    const required = reserve + 2 * sourceBytes + seconds * (videos ? (videos + 1) * 6_000_000 : 0) + seconds * 96_000 * (3 * audios + 3);
+    const available = await freeBytes(work);
+    if (available === null) throw new Error("Cannot determine free scratch space before processing");
+    if (available < required) throw new Error(`Insufficient scratch space: need approximately ${Math.ceil(required / 1024 ** 3)} GiB including reserve, have ${Math.floor(available / 1024 ** 3)} GiB`);
+
     const timelines = new Map<string, ReturnType<typeof filterTimeline>>();
     for (const id of new Set(changes.map((c) => c.participant_id))) {
       timelines.set(id, filterTimeline(changes.filter((c) => c.participant_id === id).map((c) => ({ atMs: Number(c.at_ms), filters: filtersFor(c.filters).filters ?? null }))));
@@ -1412,6 +1426,9 @@ export class JobRunner {
       onProgress: (p) => void this.progress(rec, { stage: "rendering", ...p }),
     });
     if (!hasRequiredExports(files)) throw new Error("Required combined export is missing or has the wrong format");
+    // Inputs and masks are no longer read after the pipeline returns.
+    await Promise.all([...new Set([...inputs.map((t) => t.rawPath), ...[...collectedMasks.values()].filter((m): m is MaskInput => m !== null).map((m) => m.rawPath)])].map((path) => rm(path, { force: true })));
+
 
     const uploaded = [];
     for (const [i, f] of files.entries()) {
@@ -1423,6 +1440,7 @@ export class JobRunner {
       const bytes = await this.storage.uploadFrom(key, f.path, f.contentType, currentCancelSignal());
       if (bytes <= 0) throw new Error("Rendered export is empty");
       uploaded.push({ ...f, id, key, bytes });
+      if (!files.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
     }
     for (const kind of ["audio", "video"] as const) {
       const count = filtersFailed.filter((f) => f.kind === kind).length;
