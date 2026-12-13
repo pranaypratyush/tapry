@@ -622,4 +622,15 @@ CREATE INDEX filter_changes_recording ON filter_changes (recording_id, participa
   `ALTER TABLE recordings ADD COLUMN revision integer NOT NULL DEFAULT 0;
 UPDATE recordings SET revision = 1 WHERE processed_at IS NOT NULL;
 `,
+  // Version zero represents the media already covered by the last render.
+  `ALTER TABLE recordings ADD COLUMN media_version bigint NOT NULL DEFAULT 0;
+ALTER TABLE recordings ADD COLUMN scheduled_media_version bigint;
+ALTER TABLE recordings ADD COLUMN published_media_version bigint NOT NULL DEFAULT 0;
+UPDATE recordings SET scheduled_media_version = 0 WHERE processing <> 'pending' OR revision > 0;
+UPDATE recordings r SET media_version = 1
+WHERE r.processing_started_at IS NOT NULL AND EXISTS (
+  SELECT 1 FROM tracks t JOIN chunks c ON c.track_id = t.id
+  WHERE t.recording_id = r.id AND c.committed_at >= r.processing_started_at
+);
+`,
 ];

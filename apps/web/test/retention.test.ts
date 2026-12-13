@@ -369,12 +369,13 @@ describe("raw upload retention", () => {
     expect((await rec()).raw_deleted_at).toBeNull();
   });
 
-  it("keeps a late completed track when enqueue fails", async () => {
+  it("keeps a late track when enqueue fails and rolls back its completion", async () => {
     await uploadTrack(["first"]);
     await processed();
     const late = await uploadTrack(["late"], false);
     vi.spyOn(t.services.processing, "maybeEnqueue").mockRejectedValueOnce(new Error("enqueue unavailable"));
-    await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 }));
+    expect((await t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 })).status).toBe(500);
+    expect(await t.db.query("SELECT status FROM tracks WHERE id = $1", [late])).toEqual([{ status: "recording" }]);
     await runner().drain();
     expect((await rec()).raw_deleted_at).toBeNull();
     expect(keysUnder(`recordings/${t.sessionId}/${late}/`)).toHaveLength(1);

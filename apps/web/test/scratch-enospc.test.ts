@@ -25,8 +25,8 @@ it("retries after scratch creation fails and clears both polling and lease timer
       return [];
     });
     const runner = new JobRunner({ query } as unknown as Db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused", lockMs: 1000 });
-    const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<string>; processRecording: () => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
-    internal.startProcessing = vi.fn(async () => "2026-01-01T00:00:00Z");
+    const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<unknown>; processRecording: () => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
+    internal.startProcessing = vi.fn(async () => ({ started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
     internal.claim = vi.fn(async () => {
       if (status !== "queued" || Date.now() < due) return null;
       status = "running";

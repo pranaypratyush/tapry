@@ -12,6 +12,9 @@ export const PROCESSING_STOPPED_TEXT = "You stopped this before the files were f
 
 export const MASK_GRACE_MS = 15_000;
 
+/** Persists scheduling in the caller's transaction. Invoke the returned notification after commit. */
+export type ScheduleProcessing = (recordingId: string, tx: Queryable) => Promise<(() => void) | undefined>;
+
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
 
 const originalsRemoved = () => new ApiError(409, "originals_removed", "The original uploads were removed after the retention period, so this recording can't be processed again");
@@ -112,72 +115,80 @@ export class ProcessingService {
    * blur is reported as not applied). When it does arrive, this is called again like for any
    * late track, and the files are made again with it.
    */
-  async maybeEnqueue(recordingId: string) {
-    const [r] = await this.db.query<{ status: string; tracks: number; open: number; open_masks: number }>(
-      `SELECT r.status,
+  async maybeEnqueue(recordingId: string, tx: Queryable): Promise<(() => void) | undefined> {
+    // The caller holds the recording lock from the Stop or upload change.
+    const [r] = await tx.query<{ status: string; session_id: string; tracks: number; open: number; open_masks: number; media_version: number; scheduled_media_version: number | null }>(
+      `SELECT r.status, r.session_id, r.media_version, r.scheduled_media_version,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask') AS tracks,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS open,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind = 'mask' AND t.status = 'recording') AS open_masks
        FROM recordings r WHERE r.id = $1 AND r.deleted_at IS NULL AND r.raw_deleted_at IS NULL`,
       [recordingId],
     );
-    if (r?.status === "stopped" && r.tracks > 0 && r.open === 0) {
-      // Everyone's upload is in (the first time only: a late re-upload doesn't move it).
-      await this.db.query("UPDATE recordings SET uploaded_at = coalesce(uploaded_at, now()) WHERE id = $1", [recordingId]);
-      await this.enqueue(recordingId, { rerunIfRunning: true, delayMs: r.open_masks > 0 ? this.maskGraceMs : 0 });
+    if (r?.status !== "stopped" || r.tracks === 0 || r.open > 0) return;
+
+    // The first time every media track finishes uploading.
+    await tx.query("UPDATE recordings SET uploaded_at = now() WHERE id = $1 AND uploaded_at IS NULL", [recordingId]);
+    const delayMs = r.open_masks > 0 ? this.maskGraceMs : 0;
+    if (r.scheduled_media_version === r.media_version) {
+      // A final mask can finish empty or interrupted. End the wait even when it added no media.
+      if (delayMs === 0 && await this.endMaskWait(tx, recordingId)) return () => this.onEnqueue();
+      return;
     }
+    const notify = await this.enqueueIn(tx, recordingId, r.session_id, delayMs, true);
+    await tx.query("UPDATE recordings SET scheduled_media_version = media_version WHERE id = $1", [recordingId]);
+    return notify;
   }
 
   /**
-   * Queue (or re-queue) processing with whatever has arrived. A no-op while a job is open, except
-   * that `rerunIfRunning` has a running job go again: it has already read its chunks, and a late
-   * track would otherwise be missing from "ready" files with nothing to say so. Returns false
-   * if retention already marked the originals for deletion.
+   * Queue explicit host processing. If requested, a running job goes again to apply
+   * the host's new settings. Returns false if retention marked the originals for deletion.
    */
-  async enqueue(recordingId: string, opts: { rerunIfRunning?: boolean; /** Start no sooner than this (waiting for a mask). */ delayMs?: number } = {}) {
-    const delayMs = opts.delayMs ?? 0;
-    // The row lock orders this against publication and the retention job's deletion marker.
-    const inserted = await this.db.transaction(async (tx) => {
-      const [recording] = await tx.query<{ raw_deleted_at: Date | null; deleted_at: Date | null }>(
-        "SELECT raw_deleted_at, deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
+  async enqueue(recordingId: string, opts: { rerunIfRunning?: boolean } = {}) {
+    const notify = await this.db.transaction(async (tx) => {
+      const [recording] = await tx.query<{ raw_deleted_at: Date | null; deleted_at: Date | null; session_id: string }>(
+        "SELECT raw_deleted_at, deleted_at, session_id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
       );
       if (!recording || recording.raw_deleted_at) return null;
-      if (recording.deleted_at) return [];
-      const rows = await tx.query(
-        `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
-         ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
-        [newId("job"), recordingId, delayMs / 1000],
-      );
-      if (rows.length === 0 && delayMs === 0) {
-        // Nothing left to wait for (the mask arrived, or the host said go): a job that was waiting starts now.
-        await tx.query(
-          `UPDATE jobs SET run_after = now() WHERE recording_id = $1 AND type = 'process_recording'
-             AND status = 'queued' AND attempts = 0 AND run_after > now()`,
-          [recordingId],
-        );
-      }
-      if (rows.length === 0 && opts.rerunIfRunning) {
+      if (recording.deleted_at) return undefined;
+      return this.enqueueIn(tx, recordingId, recording.session_id, 0, opts.rerunIfRunning ?? false);
+    });
+    notify?.();
+    return notify !== null;
+  }
+
+  private async endMaskWait(tx: Queryable, recordingId: string) {
+    const rows = await tx.query(
+      `UPDATE jobs SET run_after = now() WHERE recording_id = $1 AND type = 'process_recording'
+         AND status = 'queued' AND attempts = 0 AND run_after > now() RETURNING id`,
+      [recordingId],
+    );
+    return rows.length > 0;
+  }
+
+  private async enqueueIn(tx: Queryable, recordingId: string, sessionId: string, delayMs: number, rerunIfRunning: boolean) {
+    const inserted = await tx.query(
+      `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
+       ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
+      [newId("job"), recordingId, delayMs / 1000],
+    );
+    if (inserted.length === 0) {
+      if (delayMs === 0) await this.endMaskWait(tx, recordingId);
+      if (rerunIfRunning) {
         await tx.query(
           `UPDATE recordings SET rerun_requested = true WHERE id = $1 AND EXISTS (
              SELECT 1 FROM jobs WHERE recording_id = $1 AND type = 'process_recording' AND status = 'running')`,
           [recordingId],
         );
       }
-      return rows;
-    });
-    if (!inserted) return false;
-    if (inserted.length === 0) {
-      if (delayMs === 0) this.onEnqueue();
-      return true;
+      return () => { if (delayMs === 0) this.onEnqueue(); };
     }
-    const [rec] = await this.db.query<{ session_id: string }>(
-      "UPDATE recordings SET processing = 'queued', processing_error = NULL WHERE id = $1 RETURNING session_id",
-      [recordingId],
-    );
-    if (rec) this.onChange(rec.session_id);
-    if (delayMs === 0) this.onEnqueue();
-    else setTimeout(() => this.onEnqueue(), delayMs + 100).unref?.();
-    return true;
+    await tx.query("UPDATE recordings SET processing = 'queued', processing_error = NULL WHERE id = $1", [recordingId]);
+    return () => {
+      this.onChange(sessionId);
+      if (delayMs === 0) this.onEnqueue();
+      else setTimeout(() => this.onEnqueue(), delayMs + 100).unref?.();
+    };
   }
 
   /** Host presses "Process now": go ahead without the tracks that never finished uploading. */

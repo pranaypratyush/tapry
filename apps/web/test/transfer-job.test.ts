@@ -18,8 +18,8 @@ it("cancels a stalled transfer and lets the next queued job run", async () => {
     let entered = false;
     let nextRan = false;
     const runner = new JobRunner({ query } as unknown as Db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused" });
-    const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<string>; processRecording: (rec: { id: string }) => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
-    internal.startProcessing = vi.fn(async () => "2026-01-01T00:00:00Z");
+    const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<unknown>; processRecording: (rec: { id: string }) => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
+    internal.startProcessing = vi.fn(async () => ({ started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
     internal.claim = vi.fn()
       .mockResolvedValueOnce({ id: "job_1", type: "process_recording", recording_id: "rec_1", attempts: 1 })
       .mockResolvedValueOnce({ id: "job_2", type: "process_recording", recording_id: "rec_2", attempts: 1 })

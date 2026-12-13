@@ -98,11 +98,11 @@ it("forwards shutdown cancellation to actual processing and does not mark it fai
   });
   const db = { query, transaction: async (fn: (tx: { query: typeof query }) => Promise<unknown>) => fn({ query }) } as unknown as Db;
   const runner = new JobRunner(db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused" });
-  const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<string>; processRecording: () => Promise<void> };
+  const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<unknown>; processRecording: () => Promise<void> };
   let release!: () => void;
   let cancelled = false;
   internal.claim = vi.fn().mockResolvedValueOnce({ id: "job_5", type: "process_recording", recording_id: "rec_5", attempts: 1 });
-  internal.startProcessing = vi.fn(async () => "2026-01-01T00:00:00Z");
+  internal.startProcessing = vi.fn(async () => ({ started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
   internal.processRecording = vi.fn(async () => {
     await new Promise<void>((resolve) => { release = resolve; });
     try { throwIfCancelled(); } catch (err) { cancelled = err instanceof Error && err.message === "Stopped before it finished"; throw err; }
@@ -173,12 +173,12 @@ it("does not publish completed output after cancellation during rendering", asyn
   const runner = new JobRunner({ transaction } as unknown as Db, { delete: remove } as unknown as Storage, { ffmpeg: "unused", ffprobe: "unused" });
   const internal = runner as unknown as {
     render: () => Promise<{ outputs: unknown[]; skipped: unknown[]; filtersFailed: unknown[] }>;
-    processRecording: (rec: unknown, work: string, job: unknown, startedAt: string) => Promise<void>;
+    processRecording: (rec: unknown, work: string, job: unknown, render: unknown) => Promise<void>;
   };
   let complete!: () => void;
   internal.render = vi.fn(() => new Promise<{ outputs: unknown[]; skipped: unknown[]; filtersFailed: unknown[] }>((resolve) => { complete = () => resolve({ outputs: [{ key: "unpublished-key" }], skipped: [], filtersFailed: [] }); }));
   const controller = new AbortController();
-  const pending = withCancel(controller.signal, () => internal.processRecording({ id: "rec_8", session_id: "session_8", settings: {} }, "unused", { id: "job_8" }, "2026-01-01T00:00:00Z"));
+  const pending = withCancel(controller.signal, () => internal.processRecording({ id: "rec_8", session_id: "session_8", settings: {} }, "unused", { id: "job_8" }, { started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
   await vi.waitFor(() => expect(internal.render).toHaveBeenCalled());
   controller.abort();
   complete();
