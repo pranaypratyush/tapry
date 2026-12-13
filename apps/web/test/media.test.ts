@@ -183,6 +183,34 @@ describe("parseSse", () => {
 });
 
 describe("estimateClock", () => {
+  it("uses one longer clock sample and warns when all short samples time out", async () => {
+    let now = 1000;
+    let shortCalls = 0;
+    let fallbackCalls = 0;
+    const options = {
+      now: () => now,
+      fallback: async () => {
+        fallbackCalls++;
+        now += 4500;
+        return now - 2250 + 5000;
+      },
+    };
+    const result = await estimateClock(async () => {
+      shortCalls++;
+      now += 3000;
+      throw new Error("Network request timed out");
+    }, options);
+    expect(result).toEqual({ offsetMs: 5000, rttMs: 4500, samples: 1 });
+    expect(networkCheck(result.rttMs)).toMatchObject({
+      id: "network",
+      tone: "warn",
+      label: expect.stringMatching(/4500 ms round trip.*combined recording may be out of sync by up to about 2250 ms/),
+      msg: ["chk.netSlowSync", { ms: 4500, syncMs: 2250 }],
+    });
+    expect(shortCalls).toBe(5);
+    expect(fallbackCalls).toBe(1);
+  });
+
   it("uses the lowest-latency sample", async () => {
     let t = 1000;
     const rtts = [80, 20, 50];

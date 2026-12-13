@@ -88,6 +88,7 @@ export const es: Messages = {
   "chk.diskLow": "Solo {gb} GB libres. Una grabación larga puede no caber si tu subida es lenta. Libera espacio.",
   "chk.netNone": "No se puede conectar con el servidor. Comprueba tu conexión.",
   "chk.netSlow": "Conexión lenta ({ms} ms). La llamada puede ir con retraso; tu grabación se guarda igualmente con la máxima calidad.",
+  "chk.netSlowSync": "Conexión lenta ({ms} ms de ida y vuelta). La llamada puede ir con retraso. Tu parte de la grabación combinada puede quedar desincronizada hasta unos {syncMs} ms.",
   "chk.netOk": "Conexión correcta ({ms} ms)",
   "chk.uploadNone": "No se pudo medir tu subida. Comprueba tu conexión e inténtalo de nuevo.",
   "chk.uploadOk": "Subida de {mbps} Mbit/s: sigue el ritmo de la grabación",

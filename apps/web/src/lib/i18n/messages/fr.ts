@@ -88,6 +88,7 @@ export const fr: Messages = {
   "chk.diskLow": "Seulement {gb} Go libres. Un long enregistrement risque de ne pas tenir si votre envoi est lent. Libérez de l'espace.",
   "chk.netNone": "Impossible de joindre le serveur. Vérifiez votre connexion.",
   "chk.netSlow": "Connexion lente ({ms} ms). L'appel peut saccader ; votre enregistrement reste en pleine qualité.",
+  "chk.netSlowSync": "Connexion lente ({ms} ms aller-retour). L'appel peut avoir du retard. Votre partie de l'enregistrement combiné peut être décalée d'environ {syncMs} ms au maximum.",
   "chk.netOk": "Connexion correcte ({ms} ms)",
   "chk.uploadNone": "Impossible de tester votre débit d'envoi. Vérifiez votre connexion et réessayez.",
   "chk.uploadOk": "Envoi à {mbps} Mbit/s : suit le rythme de l'enregistrement",

@@ -1,5 +1,5 @@
 // Pure green-room logic: no React, no live devices. Unit-tested in test/media.test.ts.
-import type { MessageKey, Vars } from "@/lib/i18n";
+import { translate, type MessageKey, type Vars } from "@/lib/i18n";
 import { pickMimeType } from "@tapry/recorder";
 import type { StudioSettings } from "@tapry/shared";
 import { videoTier } from "@tapry/shared";
@@ -279,6 +279,11 @@ export function storageCheck(freeBytes: number | null, ok: boolean): Check {
 
 export function networkCheck(rttMs: number | null): Check {
   if (rttMs === null) return { id: "network", tone: "danger", label: "Can't reach the server. Check your connection.", msg: ["chk.netNone"] };
+  if (rttMs > 3000) {
+    // The midpoint estimate can be off by half the round trip if delay is all in one direction.
+    const vars = { ms: rttMs, syncMs: Math.ceil(rttMs / 2) };
+    return { id: "network", tone: "warn", label: translate("en", "chk.netSlowSync", vars), msg: ["chk.netSlowSync", vars] };
+  }
   if (rttMs > 400) {
     return {
       id: "network",
