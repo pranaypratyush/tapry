@@ -4,6 +4,7 @@ const RETRY_MS = 3_000;
 const MAX_RETRY_MS = 30_000;
 const MAX_REACQUIRES_PER_TAKE = 3;
 const TEMPORARY_ERRORS = new Set(["NotReadableError", "AbortError", "NotFoundError", "OverconstrainedError"]);
+const retryDelay = (step: number) => Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** step);
 
 /** Reacquire only a track that ended. The room keeps ownership of the capture stream. */
 export function watchInputRecovery(
@@ -18,9 +19,9 @@ export function watchInputRecovery(
   const pending = new Set<MediaStreamTrack>();
   const retryAfterPending = new Set<MediaStreamTrack>();
   const timers = new Map<MediaStreamTrack, ReturnType<typeof setTimeout>>();
-  const attempts = {
-    audio: { count: 0, nextAt: 0, limitReported: false },
-    video: { count: 0, nextAt: 0, limitReported: false },
+  const budgets = {
+    audio: { replacements: 0, failures: 0, nextAt: 0, limitReported: false },
+    video: { replacements: 0, failures: 0, nextAt: 0, limitReported: false },
   };
   let disposed = false;
 
@@ -29,8 +30,8 @@ export function watchInputRecovery(
     const kind = old.kind === "audio" ? "audio" : "video";
     const requested = constraints[kind];
     if (!requested) return;
-    const budget = attempts[kind];
-    if (recordingId && budget.count >= MAX_REACQUIRES_PER_TAKE) {
+    const budget = budgets[kind];
+    if (recordingId && budget.replacements >= MAX_REACQUIRES_PER_TAKE) {
       if (!budget.limitReported) {
         budget.limitReported = true;
         onError(new Error(`The ${kind === "audio" ? "microphone" : "camera"} could not stay connected. Check the device before the next take.`));
@@ -51,21 +52,18 @@ export function watchInputRecovery(
     clearTimeout(timers.get(old));
     timers.delete(old);
     pending.add(old);
-    const retryMs = Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** budget.count);
-    budget.count++;
     let retry = false;
     try {
       const captured = await devices.getUserMedia(request)
         .catch((error: unknown) => {
           if (disposed || !["NotFoundError", "OverconstrainedError"].includes((error as Error)?.name)) throw error;
           return devices.getUserMedia(withoutDeviceIds(request));
-        })
-        .finally(() => { budget.nextAt = Date.now() + retryMs; });
+        });
       const replacement = captured.getTracks().find((track) => track.kind === kind && track.readyState === "live");
       for (const track of captured.getTracks()) {
         if (track !== replacement) track.stop();
       }
-      if (!replacement) throw new Error(`No live ${kind} input was returned`);
+      if (!replacement) throw new DOMException(`No live ${kind} input was returned`, "NotReadableError");
       if (disposed || !stream.getTracks().includes(old)) {
         replacement.stop();
         return;
@@ -76,10 +74,15 @@ export function watchInputRecovery(
       watched.delete(old);
       stream.removeTrack(old);
       stream.addTrack(replacement);
+      budget.nextAt = Date.now() + retryDelay(budget.replacements);
+      budget.replacements++;
+      budget.failures = 0;
       watch(replacement);
       onReplacement();
     } catch (error) {
       if (!disposed && watched.has(old)) {
+        budget.nextAt = Date.now() + retryDelay(budget.failures);
+        budget.failures++;
         onError(error);
         // A phone interruption can end without a devicechange or visibilitychange event.
         retry = TEMPORARY_ERRORS.has((error as Error)?.name);
