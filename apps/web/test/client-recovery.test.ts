@@ -1,7 +1,7 @@
 import type { TrackInfo } from "@tapry/recorder";
 import type { SessionTicket } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { uploadToken } from "../src/lib/client/recording";
+import { getPipeline, uploadToken } from "../src/lib/client/recording";
 import { followSession, SSE_SILENCE_MS } from "../src/lib/client/session-events";
 
 const ticket = (participantId: string, token: string) => ({ participantId, token }) as SessionTicket;
@@ -21,6 +21,53 @@ describe("which token a track uploads with", () => {
     expect(uploadToken(ticket("par", "current"), track({ recordingId: "rec" }))).toBe("current");
     expect(() => uploadToken(null, track({ recordingId: "rec" }))).toThrow(/No access/);
   });
+});
+
+it("retries registration after a deadline without dropping the chunk", async () => {
+  vi.useFakeTimers();
+  const data = new Uint8Array([7]).buffer;
+  const info: TrackInfo = {
+    ...track({ recordingId: "rec", participantId: "par", token: "own" }),
+    kind: "audio", mimeType: "audio/webm", startedAt: 0,
+  };
+  const chunk = { sessionId: info.sessionId, trackId: info.trackId, seq: 0, startTs: 0, endTs: 1, bytes: 1 };
+  const aborted = vi.fn();
+  let registrations = 0;
+  vi.stubGlobal("crypto", { subtle: { digest: async () => new Uint8Array(32).buffer } });
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/tracks") && ++registrations === 1) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted();
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+    }
+    if (url.endsWith("/upload-url")) return Response.json({ committed: true });
+    return Response.json({});
+  }));
+  const { store, queue, maskQueue } = await getPipeline();
+  try {
+    await store.putTrack(info);
+    await store.putChunk(chunk, data);
+    queue.enqueue(chunk);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(registrations).toBe(1);
+    expect(aborted).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(aborted).toHaveBeenCalledTimes(1);
+    expect((await store.getChunk(info.sessionId, info.trackId, 0))?.data).toEqual(data);
+    queue.retryNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registrations).toBe(2);
+    expect(queue.progress()).toMatchObject({ uploadedChunks: 1, idle: true });
+    expect(await store.getChunk(info.sessionId, info.trackId, 0)).toBeUndefined();
+  } finally {
+    queue.close();
+    maskQueue.close();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 describe("following a session", () => {
