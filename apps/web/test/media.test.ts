@@ -201,7 +201,12 @@ describe("estimateClock", () => {
       throw new Error("Network request timed out");
     }, options);
     expect(result).toEqual({ offsetMs: 5000, rttMs: 4500, samples: 1 });
-    expect(networkCheck(result.rttMs)).toMatchObject({ id: "network", tone: "warn" });
+    expect(networkCheck(result.rttMs)).toMatchObject({
+      id: "network",
+      tone: "warn",
+      label: expect.stringMatching(/4500 ms round trip.*combined recording may be out of sync by up to about 2250 ms/),
+      msg: ["chk.netSlowSync", { ms: 4500, syncMs: 2250 }],
+    });
     expect(shortCalls).toBe(5);
     expect(fallbackCalls).toBe(1);
   });

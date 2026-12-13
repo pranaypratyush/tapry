@@ -88,6 +88,7 @@ export const de: Messages = {
   "chk.diskLow": "Nur {gb} GB frei. Lange Aufnahmen passen bei langsamem Upload vielleicht nicht. Geben Sie Speicherplatz frei.",
   "chk.netNone": "Der Server ist nicht erreichbar. Prüfen Sie Ihre Verbindung.",
   "chk.netSlow": "Langsame Verbindung ({ms} ms). Das Gespräch kann verzögert sein; Ihre Aufnahme wird trotzdem in voller Qualität gespeichert.",
+  "chk.netSlowSync": "Langsame Verbindung ({ms} ms für Hin- und Rückweg). Das Gespräch kann verzögert sein. Ihr Beitrag in der kombinierten Aufnahme kann um bis zu etwa {syncMs} ms versetzt sein.",
   "chk.netOk": "Verbindung in Ordnung ({ms} ms)",
   "chk.uploadNone": "Ihr Upload konnte nicht gemessen werden. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
   "chk.uploadOk": "Upload {mbps} Mbit/s: hält mit der Aufnahme Schritt",

@@ -92,6 +92,7 @@ export const en = {
   "chk.diskLow": "Only {gb} GB free. Long recordings may not fit if your upload is slow. Free up some space.",
   "chk.netNone": "Can't reach the server. Check your connection.",
   "chk.netSlow": "Slow connection ({ms} ms). The call may lag; your recording is still saved at full quality.",
+  "chk.netSlowSync": "Slow connection ({ms} ms round trip). The call may lag. Your part in the combined recording may be out of sync by up to about {syncMs} ms.",
   "chk.netOk": "Connection OK ({ms} ms)",
   "chk.uploadNone": "Couldn't test your upload. Check your connection and try again.",
   "chk.uploadOk": "Upload {mbps} Mbit/s: keeps up with the recording",

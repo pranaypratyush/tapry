@@ -113,7 +113,9 @@ test("lets a guest join after a slow clock check", async ({ page: host, browser 
     await guest.getByRole("checkbox").check();
     await guest.getByRole("button", { name: "Continue" }).click();
     const join = guest.getByRole("button", { name: "Join the studio" });
-    await expect(guest.locator('[data-check="network"]')).toHaveAttribute("data-tone", "warn", { timeout: 35_000 });
+    const network = guest.locator('[data-check="network"]');
+    await expect(network).toHaveAttribute("data-tone", "warn", { timeout: 35_000 });
+    await expect(network).toHaveText(/\d+ ms round trip.*combined recording may be out of sync by up to about \d+ ms/);
     await expect(join).toBeEnabled();
     await join.click();
     await expect(guest.getByText("Waiting for the host to start recording.")).toBeVisible();
