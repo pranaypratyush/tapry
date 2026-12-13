@@ -17,6 +17,8 @@ export interface TrackRecorderOptions {
   audioBitsPerSecond?: number;
   /** MediaRecorder timeslice. Default 4000 ms. */
   timesliceMs?: number;
+  /** Maximum wait for a browser start event before using the start call time. */
+  startTimeoutMs?: number;
   /** Server-clock time in ms (see packages/sync). Defaults to Date.now. */
   now?: () => number;
   /** Non-fatal problems: a chunk that could not be persisted, an unexpected stop. */
@@ -83,6 +85,11 @@ export class TrackRecorder {
       throw err;
     }
 
+    let startupSignalled = false;
+    let startupFailed = false;
+    let startTimer: ReturnType<typeof setTimeout> | undefined;
+    let detach: (() => void) | undefined;
+    let rejectFinished: ((reason: unknown) => void) | undefined;
     try {
       const recorder = new MR(stream, {
         mimeType: this.mimeType,
@@ -90,41 +97,93 @@ export class TrackRecorder {
         audioBitsPerSecond: this.opts.audioBitsPerSecond,
       });
       this.recorder = recorder;
-      const onData = (e: BlobEvent) => this.onData(e.data);
-      const onError = (e: Event) => this.opts.onError?.(e);
+      let rejectStarted!: (reason: Error) => void;
+      let resolveStarted!: (value: Promise<void>) => void;
+      const started = new Promise<void>((resolve, reject) => {
+        resolveStarted = resolve;
+        rejectStarted = reject;
+      });
+      const failStartup = (message: string) => {
+        if (startupSignalled || startupFailed) return;
+        startupFailed = true;
+        clearTimeout(startTimer);
+        rejectStarted(new Error(message));
+      };
+      const signalStarted = (at: number) => {
+        if (startupSignalled || startupFailed) return;
+        startupSignalled = true;
+        clearTimeout(startTimer);
+        const info = { ...this.info!, startedAt: at };
+        this.info = info;
+        this.lastTs = at;
+        this.writes = this.writes.then(async () => {
+          try { await store.putTrack(info); }
+          catch (err) { this.opts.onError?.(err); }
+        });
+        resolveStarted(this.writes);
+      };
+      const onStart = () => signalStarted(this.now());
+      const onData = (e: BlobEvent) => {
+        if (!startupFailed) this.onData(e.data);
+      };
+      const onError = (e: Event) => {
+        failStartup("MediaRecorder failed before starting");
+        this.opts.onError?.(e);
+      };
       const onStop = () => this.finish?.();
-      const detach = () => {
+      const detachListeners = () => {
         this.finish = undefined;
+        clearTimeout(startTimer);
         clearTimeout(this.stopTimer);
+        recorder.removeEventListener("start", onStart);
         recorder.removeEventListener("dataavailable", onData);
         recorder.removeEventListener("error", onError);
         recorder.removeEventListener("stop", onStop);
       };
+      detach = detachListeners;
+      recorder.addEventListener("start", onStart, { once: true });
       recorder.addEventListener("dataavailable", onData);
       recorder.addEventListener("error", onError);
       recorder.addEventListener("stop", onStop);
-      this.finished = new Promise((resolve) => {
+      this.finished = new Promise((resolve, reject) => {
+        rejectFinished = reject;
         this.finish = (interrupted = false) => {
-          detach();
+          if (!startupSignalled) {
+            failStartup("MediaRecorder stopped before starting");
+            return;
+          }
+          detachListeners();
           resolve(this.finalize(interrupted));
         };
       });
+      // A startup failure also settles any concurrent stop. There may be no stop caller.
+      void this.finished.catch(() => {});
 
       this.lastTs = startedAt;
-      try {
-        recorder.start(this.opts.timesliceMs ?? 4000);
-      } catch (err) {
-        detach();
-        throw err;
+      // Mark active before waiting: a stop during the row write must restart this track.
+      this.state = "recording";
+      recorder.start(this.opts.timesliceMs ?? 4000);
+      const fallbackStart = this.now();
+      if (!startupSignalled && !startupFailed) {
+        this.lastTs = fallbackStart;
+        startTimer = setTimeout(() => signalStarted(fallbackStart), this.opts.startTimeoutMs ?? 3000);
       }
+      await started;
     } catch (err) {
+      startupFailed = true;
+      detach?.();
+      rejectFinished?.(err);
+      if (this.recorder && this.recorder.state !== "inactive") {
+        try { this.recorder.stop(); } catch {}
+      }
       await this.writes;
       if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
       this.releaseLock();
       this.finished = undefined;
+      this.state = "stopped";
       throw err;
     }
-    this.state = "recording";
+    if (this.state !== "recording") return;
     this.lastDataAt = this.now();
     const stallMs = this.opts.stallMs ?? 15_000;
     if (stallMs > 0) {

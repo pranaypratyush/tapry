@@ -24,6 +24,7 @@ export class FakeMediaRecorder extends EventTarget {
   start(timeslice?: number) {
     this.state = "recording";
     this.timeslice = timeslice;
+    this.dispatchEvent(new Event("start"));
   }
 
   emit(content: string | number) {

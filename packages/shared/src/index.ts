@@ -577,11 +577,16 @@ export const createTrackBody = z.object({
   trackId: z.string().regex(trackIdPattern).optional(),
   recordingId: z.string().min(1).max(100),
   kind: trackKind,
-  mimeType,
+  // The worker accepts these containers; parameters such as codecs remain intact.
+  mimeType: mimeType.refine((type) => /^(audio|video)\/(webm|mp4|x-matroska)$/i.test(type.split(";")[0]!.trim()),
+    { message: "Recording format must be WebM, MP4 or Matroska" }),
   startedAt: serverTime,
   /** The person's filters when this track started (absent: none). */
   filters: trackFilters.optional(),
 });
+
+/** Registration permits an existing legacy format to reach the ownership check. */
+export const createTrackRegistrationBody = createTrackBody.extend({ mimeType });
 
 export const uploadUrlBody = z.object({
   bytes: z.number().int().positive().max(MAX_CHUNK_BYTES),

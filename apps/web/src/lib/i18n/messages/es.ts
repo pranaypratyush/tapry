@@ -78,6 +78,7 @@ export const es: Messages = {
   "chk.https": "Esta página debe abrirse por https para usar tu cámara.",
   "chk.noRecorder": "Este navegador no puede grabar. Usa Chrome, Edge, Firefox o Safari.",
   "chk.recorderOk": "Grabación compatible ({format})",
+  "chk.noAudio": "Este navegador no puede grabar sonido en un formato compatible. Prueba con Chrome o Edge.",
   "chk.noVideo": "Este navegador no puede grabar vídeo. Prueba con Chrome o Edge.",
   "chk.storageOk": "Almacenamiento local de respaldo disponible",
   "chk.storageBlocked": "El almacenamiento del navegador está bloqueado (¿ventana privada?). Tu grabación no puede protegerse frente a un fallo.",

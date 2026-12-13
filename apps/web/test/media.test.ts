@@ -140,7 +140,7 @@ describe("browser checks", () => {
   it("blocks admission before Record when the camera supports WebM but the mic only supports Ogg", () => {
     const supports = new Set(["video/webm;codecs=vp9,opus", "audio/ogg;codecs=opus"]);
     const check = () => browserChecks({ ...chrome, isTypeSupported: (type) => supports.has(type) }).find((c) => c.id === "recorder");
-    expect(check()).toMatchObject({ tone: "danger", msg: ["chk.noRecorder"] });
+    expect(check()).toMatchObject({ tone: "danger", msg: ["chk.noAudio"] });
 
     supports.add("audio/mp4;codecs=mp4a.40.2");
     expect(check()).toMatchObject({ tone: "ok" });

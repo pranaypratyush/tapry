@@ -4,7 +4,7 @@ import {
   type TrackFilters,
   type commitChunkBody,
   type completeTrackBody,
-  type createTrackBody,
+  createTrackBody,
   type UploadUrlResponse,
   type uploadUrlBody,
 } from "@tapry/shared";
@@ -119,6 +119,15 @@ export class UploadService {
     }
     if (body.kind === "screen" && !/^video\//i.test(body.mimeType)) {
       throw new ApiError(400, "invalid_screen", "A screen track must be a video");
+    }
+    // Only an already-owned, matching legacy track may bypass the current format rule.
+    if (!createTrackBody.safeParse(body).success) {
+      const [existing] = body.trackId ? await this.db.query<{ id: string }>(
+        `SELECT id FROM tracks WHERE id = $1 AND session_id = $2 AND recording_id = $3
+           AND participant_id = $4 AND kind = $5 AND mime_type = $6`,
+        [body.trackId, p.sessionId, body.recordingId, p.id, body.kind, body.mimeType],
+      ) : [];
+      if (!existing) createTrackBody.parse(body);
     }
     const trackId = body.trackId ?? newId("trk");
     if (recording.mine >= MAX_TRACKS_PER_PERSON) {
