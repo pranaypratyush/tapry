@@ -14,8 +14,8 @@ export function legacyTrackLockName(sessionId: string, trackId: string) {
 export function holdLock(name: string): Promise<() => void> {
   const locks = globalThis.navigator?.locks;
   if (!locks) return Promise.resolve(() => {});
-  return new Promise((acquired) => {
-    void locks.request(name, () => new Promise<void>((release) => acquired(release)));
+  return new Promise((acquired, reject) => {
+    void locks.request(name, () => new Promise<void>((release) => acquired(release))).catch(reject);
   });
 }
 
