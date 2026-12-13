@@ -87,13 +87,25 @@ describe("recording processing", () => {
     await stop();
   }
 
-  it("accepts two one-hour cameras when 40 GB scratch is available", async () => {
+  it("accepts two one-hour cameras when 50 GB scratch is available", async () => {
     await largeVideoInputs();
-    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(50_000_000_000);
     const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("download reached"));
     try {
       await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
       expect(download).toHaveBeenCalled();
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
+
+  // The 5x estimate deliberately changes this 7.2 GB input from accepted to refused at 40 GB.
+  it("refuses two one-hour cameras when 40 GB is below the estimate", async () => {
+    await largeVideoInputs();
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
+    const download = vi.spyOn(storage, "downloadTo");
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+      expect(download).not.toHaveBeenCalled();
+      expect(await jobs()).toEqual([{ status: "failed" }]);
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
@@ -110,6 +122,23 @@ describe("recording processing", () => {
       expect(recording.processing).toBe("failed");
       expect(recording.processingError).toMatch(/(?:need|needed).*GiB.*(?:free|available).*GiB/i);
       expect(recording.processingError).toContain(tmpdir());
+      expect(recording.processingError).toContain("Original recordings are kept. Free space on the server, then use Process again.");
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
+
+  it("reserves at least 25 percent above the sampled peak for the four-camera take total input size", async () => {
+    const trackId = await uploadTrack([Buffer.from("media")], { kind: "video" });
+    await t.db.query("UPDATE chunks SET bytes = 1326777468 WHERE track_id = $1", [trackId]);
+    t.tick(1_800_000);
+    await stop();
+    // Free space of reserve plus 1.25x the sampled peak must still be refused.
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(5 * 1024 ** 3 + Math.ceil(4_845_746_327 * 1.25));
+    const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("unexpected download"));
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+      expect(download).not.toHaveBeenCalled();
+      const [job] = await t.db.query<{ status: string; attempts: number }>("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      expect(job).toEqual({ status: "failed", attempts: 1 });
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
