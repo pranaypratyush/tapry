@@ -1,6 +1,6 @@
 // What one guest's token may do: upload within the recording's window and a sane amount, and
 // nothing that could fail everyone's files or fill the disk. Plus who may create accounts.
-import { chunkStorageKey } from "@tapry/shared";
+import { chunkStorageKey, MAX_CHUNK_BYTES } from "@tapry/shared";
 import { describe, expect, it } from "vitest";
 import { AuthService } from "../src/server/auth";
 import { MAX_TRACKS_PER_PERSON, UPLOAD_GRACE_DAYS } from "../src/server/uploads";
@@ -47,6 +47,16 @@ describe("a track's time window", () => {
 });
 
 describe("how much one person may upload", () => {
+  it("refuses a chunk over the byte cap as an invalid body", async () => {
+    const t = await setup();
+    const { trackId } = (await expectOk(guestTrack(t))).body;
+    const res = await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/0/upload-url`, {
+      bytes: MAX_CHUNK_BYTES + 1, sha256: sha256("oversized"), mimeType: MIME,
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("invalid_body");
+  });
+
   it(`allows ${MAX_TRACKS_PER_PERSON} tracks per person and recording, and still a retry of a known one`, async () => {
     const t = await setup();
     let last = "";

@@ -67,6 +67,60 @@ describe("UploadQueue", () => {
     expect(transport.uploaded.has("t1/0")).toBe(true);
   });
 
+  it.each([
+    { hint: undefined, attemptsAt: [0, 500, 1250, 2000] },
+    { hint: "2", attemptsAt: [0, 2000] },
+    { hint: "Thu, 01 Jan 1970 00:00:03 GMT", attemptsAt: [0, 3000] },
+  ])("uploads a quota-refused chunk when eligible (Retry-After: $hint)", async ({ hint, attemptsAt }) => {
+    queue.close();
+    vi.setSystemTime(0);
+    const [meta] = await putChunks(store, 1);
+    // Resolve the actual checksum without depending on native crypto scheduling under fake timers.
+    const checksum = await crypto.subtle.digest("SHA-256", bytes("chunk-0"));
+    const digest = vi.spyOn(crypto.subtle, "digest").mockResolvedValue(checksum);
+    const attempts: number[] = [];
+    const fetch = vi.fn(async (request: RequestInfo | URL) => {
+      const url = String(request);
+      if (url.endsWith("/upload-url")) {
+        attempts.push(Date.now());
+        if (Date.now() < attemptsAt.at(-1)!) {
+          return Response.json({ error: "upload_quota" }, {
+            status: 413, headers: hint ? { "Retry-After": hint } : undefined,
+          });
+        }
+        return Response.json({ url: "https://storage.test/chunk" });
+      }
+      return new Response(null, { status: 204 });
+    });
+    queue = new UploadQueue({
+      store, transport: createHttpTransport({ baseUrl: "/api", fetch }), retryMaxMs: 750, random: () => 1,
+    });
+    try {
+      await store.putTrack(track);
+      queue.enqueue(meta!);
+      queue.finishTrack({ ...track, stoppedAt: 4000, lastSeq: 0 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toEqual([0]);
+      expect(queue.progress()).toMatchObject({ pendingChunks: 1, pendingTracks: 1, lastError: { status: 413 } });
+      expect(await store.listChunks("s1", "t1")).toEqual([meta]);
+
+      if (hint) queue.retryNow();
+      for (let i = 1; i < attemptsAt.length; i++) {
+        await vi.advanceTimersByTimeAsync(attemptsAt[i]! - attemptsAt[i - 1]! - 1);
+        expect(attempts).toEqual(attemptsAt.slice(0, i));
+        await vi.advanceTimersByTimeAsync(1);
+        expect(attempts).toEqual(attemptsAt.slice(0, i + 1));
+      }
+      expect(fetch.mock.calls.slice(-3).map(([url]) => url)).toEqual([
+        "https://storage.test/chunk", "/api/sessions/s1/tracks/t1/chunks/0/commit", "/api/sessions/s1/tracks/t1/complete",
+      ]);
+      expect(queue.progress()).toMatchObject({ idle: true, uploadedChunks: 1, refusedSince: null });
+      expect(await store.listTracks()).toEqual([]);
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
   it("never deletes local chunks while the server is unreachable", async () => {
     transport.failAll = true;
     for (const m of await putChunks(store, 5)) queue.enqueue(m);
