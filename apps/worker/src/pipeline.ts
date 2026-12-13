@@ -708,8 +708,9 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
           ["-y", "-hide_banner", "-nostdin", "-i", originalPath, "-af", `${clean},apad`, "-t", duration, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", path],
           { timeoutMs },
         );
+        const cleanedDurationMs = await probeDurationMs(opts.ffprobe, path);
         files.push({ ...output, path: originalPath, fileName: `${base} - audio (original).wav`, original: true });
-        output.durationMs = await probeDurationMs(opts.ffprobe, path);
+        output.durationMs = cleanedDurationMs;
       } catch (err) {
         if (!(err instanceof FfmpegError)) throw err;
         // A filter must never cost someone their file: it stays as recorded, and the host is told.

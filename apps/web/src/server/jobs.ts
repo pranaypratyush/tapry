@@ -61,8 +61,8 @@ export interface JobRunnerOptions {
   pollMs?: number;
   maxAttempts?: number;
   /**
-   * A claimed job goes back to the queue if its worker stops renewing the lock for this
-   * long (crash, kill -9, lost machine). Renewed every minute while the job runs.
+   * A claimed job whose worker stops renewing the lock becomes eligible for recovery after
+   * this long (crash, kill -9, lost machine), up to the attempt limit.
    */
   lockMs?: number;
   /** Delete a recording's original uploads this long after it's processed. Unset: keep them. */
@@ -237,9 +237,20 @@ export class JobRunner {
         this.kicked = false;
         for (let job = await this.claim(); job && !this.stopped; job = await this.claim()) {
           this.current = job;
+          const { id, attempts } = job;
+          const lockSeconds = this.lockSeconds();
+          // Every job holds a renewable lease, including long storage and clip work.
+          const renew = setInterval(() => {
+            this.db.query(
+              `UPDATE jobs SET locked_until = now() + make_interval(secs => $2)
+               WHERE id = $1 AND status = 'running' AND attempts = $3`,
+              [id, lockSeconds, attempts],
+            ).catch((err) => console.error(`[worker] could not renew the lock on ${id}`, err));
+          }, Math.min(60_000, (lockSeconds * 1000) / 3));
           try {
             await this.process(job);
           } finally {
+            clearInterval(renew);
             this.current = null;
           }
         }
@@ -304,15 +315,15 @@ export class JobRunner {
   }
 
   /** Queue the processing asked for while a run was under way. */
-  private async rerunIfRequested(recordingId: string) {
-    const again = await this.db.query("UPDATE recordings SET rerun_requested = false WHERE id = $1 AND rerun_requested RETURNING id", [recordingId]);
+  private async rerunIfRequested(recordingId: string, db: Queryable = this.db) {
+    const again = await db.query("UPDATE recordings SET rerun_requested = false WHERE id = $1 AND rerun_requested RETURNING id", [recordingId]);
     if (again.length === 0) return;
-    await this.db.query(
+    await db.query(
       `INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'process_recording', $2)
        ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING`,
       [newId("job"), recordingId],
     );
-    await this.db.query("UPDATE recordings SET processing = 'queued', processing_error = NULL WHERE id = $1", [recordingId]);
+    await db.query("UPDATE recordings SET processing = 'queued', processing_error = NULL WHERE id = $1", [recordingId]);
     this.kicked = true;
   }
 
@@ -332,20 +343,57 @@ export class JobRunner {
 
   private async claim(): Promise<JobRow | null> {
     const lockSeconds = this.lockSeconds();
-    return this.db.transaction(async (tx) => {
-      const [job] = await tx.query<JobRow>(
-        `SELECT id, type, recording_id, attempts FROM jobs
-         WHERE (status = 'queued' AND run_after <= now()) OR (status = 'running' AND locked_until < now())
-         ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      );
-      if (!job) return null;
+    const maxAttempts = this.opts.maxAttempts ?? 3;
+    while (!this.stopped) {
+      const claimed = await this.db.transaction(async (tx) => {
+        // Lock both rows without waiting so recovery and changes from the host can commit
+        // their recording and job state together.
+        const [row] = await tx.query<JobRow & { status: string; session_id: string; cancel_requested: boolean }>(
+          `SELECT j.id, j.type, j.recording_id, j.attempts, j.status, j.cancel_requested, r.session_id
+           FROM jobs j JOIN recordings r ON r.id = j.recording_id
+           WHERE (j.status = 'queued' AND j.run_after <= now()) OR (j.status = 'running' AND j.locked_until < now())
+           ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED FOR NO KEY UPDATE OF r SKIP LOCKED`,
+        );
+        if (!row) return null;
+        const { status, session_id, cancel_requested, ...job } = row;
+        // Storage failures can outlast the normal attempt budget. Keep unfinished cleanup claimable.
+        if (status === "running" && job.attempts >= maxAttempts && job.type !== "purge_recording" && job.type !== "purge_raw") {
+          await this.failExpiredJob(tx, job, cancel_requested);
+          return { expiredSessionId: session_id };
+        }
+        await tx.query(
+          `UPDATE jobs SET status = 'running', attempts = attempts + 1,
+                  locked_until = now() + make_interval(secs => $2) WHERE id = $1`,
+          [job.id, lockSeconds],
+        );
+        return { job: { ...job, attempts: job.attempts + 1 } };
+      });
+      if (!claimed) return null;
+      if (claimed.job) return claimed.job;
+      this.opts.onChange?.(claimed.expiredSessionId);
+    }
+    return null;
+  }
+
+  private async failExpiredJob(tx: Queryable, job: JobRow, cancelled: boolean) {
+    await tx.query(
+      "UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = $2 WHERE id = $1",
+      [job.id, cancelled ? "cancelled" : "Worker lock expired after reaching the attempt limit."],
+    );
+    if (job.type === "process_recording") {
       await tx.query(
-        `UPDATE jobs SET status = 'running', attempts = attempts + 1,
-                locked_until = now() + make_interval(secs => $2) WHERE id = $1`,
-        [job.id, lockSeconds],
+        `UPDATE recordings SET processing = 'failed', progress = NULL, processing_error = $2,
+                rerun_requested = rerun_requested AND NOT $3 WHERE id = $1`,
+        [job.recording_id, cancelled ? PROCESSING_STOPPED_TEXT : "Processing failed because the worker stopped. Try again, or check the server logs.", cancelled],
       );
-      return { ...job, attempts: job.attempts + 1 };
-    });
+      if (!cancelled) await this.rerunIfRequested(job.recording_id, tx);
+    } else if (job.type === "transcribe_recording") {
+      await tx.query("UPDATE recordings SET transcript = 'failed', progress = NULL WHERE id = $1", [job.recording_id]);
+    } else if (job.type === "notes_recording") {
+      await tx.query("UPDATE recordings SET notes = 'failed', notes_error = $2 WHERE id = $1", [job.recording_id, NOTES_ERROR_TEXT.failed]);
+    } else if (job.type === "clip_recording") {
+      await tx.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [job.recording_id]);
+    }
   }
 
   private async process(job: JobRow) {
@@ -372,16 +420,6 @@ export class JobRunner {
     );
     this.opts.onChange?.(rec.session_id);
 
-    // Keep the claim alive for as long as the work takes (transcribing a long recording on a
-    // small CPU can outlast any fixed lock); a dead worker stops renewing and loses it.
-    const renew = setInterval(() => {
-      this.db
-        .query(
-          "UPDATE jobs SET locked_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'",
-          [job.id, this.lockSeconds()],
-        )
-        .catch((err) => console.error(`[worker] could not renew the lock on ${job.id}`, err));
-    }, Math.min(60_000, (this.lockSeconds() * 1000) / 3));
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
     // once, for a job that was stopped while it waited to be picked up again.
     const stop = new AbortController();
@@ -437,7 +475,6 @@ export class JobRunner {
         await this.db.query("UPDATE recordings SET transcript = $2 WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
       }
     } finally {
-      clearInterval(renew);
       clearInterval(watch);
       await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1", [rec.id]).catch(() => {});
       await rm(work, { recursive: true, force: true });
