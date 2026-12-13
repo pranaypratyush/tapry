@@ -9,15 +9,27 @@ it("cancels a stalled transfer and lets the next queued job run", async () => {
   try {
     let cancel = false;
     const queries: string[] = [];
-    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+    const cancelledAttempts: [string, number][] = [];
+    const query: Db["query"] = async <T,>(sql: string, params?: unknown[]) => {
       queries.push(sql);
-      if (sql.includes("FROM recordings r JOIN sessions")) return [{ id: params?.[0], session_id: "session", started_at: 0, stopped_at: 1, settings: {} }];
-      if (sql.includes("SELECT cancel_requested")) return [{ cancel_requested: params?.[0] === "job_1" && cancel }];
+      if (sql.includes("FROM recordings r JOIN sessions")) return [{ id: params?.[0], session_id: "session", started_at: 0, stopped_at: 1, settings: {} }] as T[];
+      if (sql.includes("SELECT cancel_requested")) return [{ cancel_requested: params?.[0] === "job_1" && cancel }] as T[];
+      if (sql.includes("error = 'cancelled'") && sql.includes("WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id")) {
+        const [jobId, attempt] = params ?? [];
+        if (jobId !== "job_1" || attempt !== 1 || cancelledAttempts.length > 0) return [];
+        cancelledAttempts.push([jobId, attempt]);
+        return [{ id: jobId }] as T[];
+      }
       return [];
-    });
+    };
+    const db: Db = {
+      query,
+      async transaction(fn) { return fn({ query }); },
+      async close() {},
+    };
     let entered = false;
     let nextRan = false;
-    const runner = new JobRunner({ query } as unknown as Db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused" });
+    const runner = new JobRunner(db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused" });
     const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<unknown>; processRecording: (rec: { id: string }) => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
     internal.startProcessing = vi.fn(async () => ({ started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
     internal.claim = vi.fn()
@@ -43,5 +55,6 @@ it("cancels a stalled transfer and lets the next queued job run", async () => {
     expect(queries.some((sql) => sql.includes("error = 'cancelled'"))).toBe(true);
     expect(nextRan).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
+    expect(cancelledAttempts).toEqual([["job_1", 1]]);
   } finally { vi.useRealTimers(); }
 });
