@@ -1294,7 +1294,7 @@ export class JobRunner {
     { tracks, masks, changes, chunks }: Awaited<ReturnType<JobRunner["readRenderInputs"]>>,
   ) {
     if (tracks.length === 0) throw new Error("No uploaded media for this recording");
-    // Working estimate, not a reservation: three copies of compressed inputs cover
+    // Provisional estimate, not a reservation: three copies of compressed inputs cover
     // raw, capped per-person exports and combined output, with headroom for a
     // single group's temporary rejoin parts. PCM audio and a 5 GiB reserve are
     // additional. CRF parts and concurrent writers remain content dependent.
