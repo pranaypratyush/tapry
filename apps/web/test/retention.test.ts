@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { renderRecording } from "@tapry/worker";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRunner } from "../src/server/jobs";
+import * as workerInfo from "../src/server/worker-info";
 import { RoutedStorage, StorageTargets } from "../src/server/own-storage";
 import type { Storage } from "../src/server/storage";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
@@ -229,6 +230,25 @@ describe("raw upload retention", () => {
     expect(await internal.startProcessing(t.recordingId, job)).toBeNull();
     expect((await rec()).processing).toBe("failed");
     expect(await t.db.query("SELECT status, locked_until, error FROM jobs WHERE id = $1", [job.id])).toEqual([{ status: "failed", locked_until: null, error: "originals removed" }]);
+  });
+
+  it("keeps originals when a late rerender is refused for scratch space", async () => {
+    const trackId = await uploadTrack(["first"]);
+    await processed("present", false);
+    const late = "late";
+    const meta = { bytes: late.length, sha256: sha256(late), mimeType: MIME };
+    const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
+    await expectOk(t.call(`${chunkPath}/upload-url`, meta));
+    const key = chunkStorageKey(t.sessionId, trackId, 1);
+    storage.put(key, late);
+    await expectOk(t.call(`${chunkPath}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 }));
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(1);
+    try { await runner().drain(); } finally { space.mockRestore(); }
+    expect((await rec()).processing).toBe("ready");
+    await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw_after_refusal', 'purge_raw', $1)", [t.recordingId]);
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(storage.objects.get(key)?.data.toString()).toBe(late);
   });
 
   it("resumes an interrupted deletion after the originals marker was committed", async () => {
