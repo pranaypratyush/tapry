@@ -195,7 +195,7 @@ export class UploadQueue {
   private scheduleRecovery(opts: { only?: (track: TrackInfo) => boolean; allowUnsafeRecovery?: boolean }) {
     this.recoveryPending = true;
     clearTimeout(this.recoveryTimer);
-    if (!this.closed) this.recoveryTimer = setTimeout(() => { void this.resume(opts).catch(() => {}); }, this.retryBaseMs);
+    if (!this.closed) this.recoveryTimer = setTimeout(() => { void this.resume({ ...opts, allowUnsafeRecovery: false }).catch(() => {}); }, this.retryBaseMs);
     this.pump();
   }
 
