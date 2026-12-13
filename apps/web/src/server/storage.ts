@@ -50,15 +50,20 @@ export const UPLOAD_URL_TTL_S = 15 * 60;
 
 /** No bytes or completed upload parts for this long means the transfer is stalled. */
 export const STORAGE_INACTIVITY_MS = 2 * 60_000;
+const UPLOAD_PART_BYTES = 16 * 1024 * 1024;
+const UPLOAD_QUEUE_SIZE = 4;
+// lib-storage may read the entire queue before reporting a completed part. Allow enough
+// time to send that queued data at 256 kbit/s, plus the normal inactivity margin.
+export const UPLOAD_INACTIVITY_MS = STORAGE_INACTIVITY_MS + Math.ceil(UPLOAD_PART_BYTES * UPLOAD_QUEUE_SIZE * 8 * 1000 / 256_000);
 
-function transferWatch(parent?: AbortSignal) {
+function transferWatch(parent?: AbortSignal, inactivityMs = STORAGE_INACTIVITY_MS) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   const abort = () => controller.abort(parent?.reason);
   const progress = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { timedOut = true; controller.abort(); }, STORAGE_INACTIVITY_MS);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, inactivityMs);
   };
   parent?.addEventListener("abort", abort, { once: true });
   if (parent?.aborted) abort();
@@ -158,7 +163,7 @@ export class S3Storage implements Storage {
   }
 
   async uploadFrom(key: string, path: string, contentType: string, signal?: AbortSignal) {
-    const watch = transferWatch(signal);
+    const watch = transferWatch(signal, UPLOAD_INACTIVITY_MS);
     try {
       watch.signal.throwIfAborted();
       const { size } = await stat(path);
@@ -170,8 +175,8 @@ export class S3Storage implements Storage {
       const upload = new Upload({
         client: this.client,
         params: { Bucket: this.config.bucket, Key: key, Body: meter, ContentType: contentType },
-        partSize: 16 * 1024 * 1024,
-        queueSize: 4,
+        partSize: UPLOAD_PART_BYTES,
+        queueSize: UPLOAD_QUEUE_SIZE,
       });
       upload.on("httpUploadProgress", watch.progress);
       let rejectAbort!: (reason: unknown) => void;

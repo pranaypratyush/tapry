@@ -394,7 +394,7 @@ describe("recording processing", () => {
         expect.soft(await summary()).toMatchObject({ processing: "queued", revision: 1 });
         await runner().drain();
         expect.soft(await summary()).toMatchObject({ processing: "ready", revision: 2 });
-        expect.soft(downloads).toHaveBeenCalledWith(key, expect.any(String));
+        expect.soft(downloads).toHaveBeenCalledWith(key, expect.any(String), expect.any(AbortSignal));
 
         expect(await commit()).toMatchObject({ status: 200, body: { seq: 1 } });
         expect((await complete()).status).toBe(200);

@@ -21,10 +21,11 @@ it("retries after scratch creation fails and clears both polling and lease timer
     const query = vi.fn(async (sql: string) => {
       if (sql.includes("FROM recordings r JOIN sessions")) return [{ id: "rec_1", session_id: "session_1", started_at: 0, stopped_at: 1, settings: {} }];
       if (sql.includes("SELECT cancel_requested")) return [{ cancel_requested: false }];
-      if (sql.includes("UPDATE jobs SET status = 'queued'")) { status = "queued"; due = Date.now() + 30_000; }
+      if (sql.includes("UPDATE jobs SET status = 'queued'")) { status = "queued"; due = Date.now() + 30_000; return [{ id: "job_1" }]; }
       return [];
     });
-    const runner = new JobRunner({ query } as unknown as Db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused", lockMs: 1000 });
+    const db = { query, transaction: async (fn: (tx: { query: typeof query }) => Promise<unknown>) => fn({ query }) } as unknown as Db;
+    const runner = new JobRunner(db, {} as Storage, { ffmpeg: "unused", ffprobe: "unused", lockMs: 1000 });
     const internal = runner as unknown as { claim: () => Promise<unknown>; startProcessing: () => Promise<unknown>; processRecording: () => Promise<void>; recaps: () => Promise<void>; expire: () => Promise<void> };
     internal.startProcessing = vi.fn(async () => ({ started_at: "2026-01-01T00:00:00Z", media_version: 1, tracks: [], masks: [], changes: [], chunks: new Map() }));
     internal.claim = vi.fn(async () => {

@@ -270,6 +270,7 @@ clean up before handing it back; on timeout it keeps the lock and attempts to re
 guarded by the claim number. If that refund cannot be written, the timeout counts as an attempt.
 For an in-process worker under `next start`, set `NEXT_MANUAL_SIG_HANDLE=true` so the worker can
 handle SIGTERM; the supplied web image sets it automatically.
-Worker downloads and multipart uploads are cancelled after two minutes without transfer progress;
-the job follows its normal retry policy. Progress includes bytes read from disk or completed upload
-parts, so very slow storage may need attention if transfers repeatedly time out.
+Worker downloads are cancelled after two minutes without transfer progress. Uploads allow about
+37 minutes without reported progress, sized for a full multipart queue at 256 kbit/s plus a
+two-minute margin. The job follows its normal retry policy if a transfer times out; links below
+that floor may require attention if uploads repeatedly time out.
