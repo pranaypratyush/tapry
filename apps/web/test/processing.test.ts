@@ -97,6 +97,7 @@ describe("recording processing", () => {
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
+  // The 5x estimate deliberately changes this 7.2 GB input from accepted to refused at 40 GB.
   it("refuses two one-hour cameras when 40 GB is below the estimate", async () => {
     await largeVideoInputs();
     const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
