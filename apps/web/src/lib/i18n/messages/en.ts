@@ -256,6 +256,8 @@ export const en = {
   "room.notRecording": "Not recording",
   "room.waitingRecord": "Waiting to record",
   "end.yourUpload": "Your upload",
+  "end.missingLabel": "Missing recorded chunks",
+  "end.missingChunks": "Some recorded chunks are missing. Check the notes included with the downloaded files.",
   "end.sent": "Sent",
   "end.leftToSend": "{left} left to send",
   "files.recordingN": "Recording {n}",

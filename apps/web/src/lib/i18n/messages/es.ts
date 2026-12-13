@@ -248,6 +248,8 @@ export const es: Messages = {
   "room.notRecording": "Sin grabar",
   "room.waitingRecord": "Esperando para grabar",
   "end.yourUpload": "Tu subida",
+  "end.missingLabel": "Faltan fragmentos de la grabación",
+  "end.missingChunks": "Faltan fragmentos de la grabación. Consulta las notas incluidas con los archivos descargados.",
   "end.sent": "Enviado",
   "end.leftToSend": "Quedan {left} por enviar",
   "files.recordingN": "Grabación {n}",

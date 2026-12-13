@@ -1445,7 +1445,7 @@ function EndedView({
           name: selfName,
           done: ownDone && !ownMissing,
           missing: ownMissing,
-          label: ownMissing ? "Missing recorded chunks" : ownDone ? t("end.sent") : t("end.leftToSend", { left: mb(ownLeft) }),
+          label: ownMissing ? t("end.missingLabel") : ownDone ? t("end.sent") : t("end.leftToSend", { left: mb(ownLeft) }),
           pct: ownDone ? 100 : Math.max(5, Math.round((ownSent / Math.max(1, ownSent + ownLeft)) * 100)),
         },
       ];
@@ -1467,11 +1467,11 @@ function EndedView({
       : allDone
         ? "Every recording has arrived. Your files will be ready to download in a few minutes."
         : "Guest recordings are still arriving. Your upload is finished, so you can leave this page."
-    : ownMissing
-      ? "This recording has missing chunks. The downloaded files will note the gaps."
-      : allDone
-        ? t("end.reached")
-        : t("end.sending");
+    : !ownDone
+      ? t("end.sending")
+      : ownMissing
+        ? t("end.missingChunks")
+        : t("end.reached");
 
   return (
     <div className="flex flex-1 justify-center px-[clamp(16px,4vw,44px)] py-7">
@@ -1537,13 +1537,10 @@ function EndedView({
         )}
         {!isHost && (
           <Notice tone={allDone ? "ok" : "warn"}>
-            {ownMissing
-              ? "Some recorded chunks are missing. Check the notes included with the downloaded files."
-              : allDone
-                ? t("end.free")
-                : t("end.reopen")}
+            {ownDone ? (ownMissing ? t("end.missingChunks") : t("end.free")) : t("end.reopen")}
           </Notice>
         )}
+        {!isHost && ownMissing && !ownDone && <Notice tone="warn">{t("end.missingChunks")}</Notice>}
         {/* Only once their upload is done: nothing should compete with "keep this tab open". */}
         {!isHost && allDone && <GuestAfterwards ticket={ticket} />}
       </div>

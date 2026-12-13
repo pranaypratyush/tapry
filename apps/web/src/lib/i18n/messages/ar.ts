@@ -248,6 +248,8 @@ export const ar: Messages = {
   "room.notRecording": "لا يوجد تسجيل",
   "room.waitingRecord": "في انتظار التسجيل",
   "end.yourUpload": "الرفع",
+  "end.missingLabel": "أجزاء مفقودة من التسجيل",
+  "end.missingChunks": "بعض أجزاء التسجيل مفقودة. راجع الملاحظات المرفقة بالملفات التي تم تنزيلها.",
   "end.sent": "أُرسل",
   "end.leftToSend": "بقي {left} للإرسال",
   "files.recordingN": "التسجيل {n}",
