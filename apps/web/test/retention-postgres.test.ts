@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { chunkStorageKey } from "@tapry/shared";
+import { renderRecording } from "@tapry/worker";
 import pg from "pg";
 import { expect, it, vi } from "vitest";
 import { openDb, type Queryable } from "../src/server/db";
@@ -8,6 +12,11 @@ import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 // The supplied server must be disposable; each scenario creates its own database.
 const serverUrl = process.env.TAPRY_DISPOSABLE_PG_URL;
+
+vi.mock("@tapry/worker", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@tapry/worker")>(),
+  renderRecording: vi.fn<typeof renderRecording>(),
+}));
 
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -20,12 +29,13 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-async function fixture() {
+async function fixture(opts: { repeatableRead?: boolean } = {}) {
   const admin = new pg.Client({ connectionString: serverUrl });
   await admin.connect();
   const name = `retention_${randomUUID().replaceAll("-", "")}`;
   try {
     await admin.query(`CREATE DATABASE "${name}"`);
+    if (opts.repeatableRead) await admin.query(`ALTER DATABASE "${name}" SET default_transaction_isolation = 'repeatable read'`);
   } finally {
     await admin.end();
   }
@@ -64,6 +74,149 @@ async function fixture() {
     throw err;
   }
 }
+
+/** Pause the API's real chunk transaction after INSERT, while it still holds FOR SHARE. */
+function holdLateChunk({ t, storage, first }: Awaited<ReturnType<typeof fixture>>) {
+  const key = chunkStorageKey(t.sessionId, first, 1);
+  storage.put(key, "late");
+  let signal!: (pid: number) => void;
+  let release!: () => void;
+  const inserted = new Promise<number>((resolve) => { signal = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const original = t.db.transaction.bind(t.db);
+  t.db.transaction = async <T,>(fn: (tx: Queryable) => Promise<T>): Promise<T> => original(async (tx) => {
+    const result = await fn(tx);
+    const [row] = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    signal(row!.pid);
+    await gate;
+    return result;
+  });
+  const pending = t.call(`/sessions/${t.sessionId}/tracks/${first}/chunks/1/commit`, {
+    bytes: 4, sha256: sha256("late"), startTs: t.now(), endTs: t.now() + 1,
+  });
+  return {
+    pid: () => bounded(Promise.race([inserted, pending.then((res) => { throw new Error(`Commit returned ${res.status} before reaching the gate`); })]), "chunk holds recording lock"),
+    async commit() {
+      release();
+      try {
+        await expectOk(bounded(pending, "chunk transaction cleanup"));
+      } finally {
+        t.db.transaction = original;
+      }
+    },
+  };
+}
+
+async function waitForRecordingLock(db: Queryable, holder: number) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const [row] = await db.query<{ blocked: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                       WHERE datname = current_database() AND query LIKE '%recordings%'
+                         AND $1::int = ANY(pg_blocking_pids(pid))) AS blocked`,
+      [holder],
+    );
+    if (row!.blocked) return;
+    await setImmediate();
+  }
+  throw new Error("Timed out waiting for a worker blocked by the chunk's recording lock");
+}
+
+it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repeatable-read database default", async () => {
+  const f = await fixture({ repeatableRead: true });
+  const { t, other, storage, first, key } = f;
+  try {
+    expect(await other.query("SHOW default_transaction_isolation")).toEqual([{ default_transaction_isolation: "repeatable read" }]);
+    const head = storage.head.bind(storage);
+    let late: ReturnType<typeof holdLateChunk> | undefined;
+    let signal!: (chunk: ReturnType<typeof holdLateChunk>) => void;
+    const verifying = new Promise<ReturnType<typeof holdLateChunk>>((resolve) => { signal = resolve; });
+    vi.spyOn(storage, "head").mockImplementation(async (objectKey) => {
+      if (objectKey === key) {
+        late = holdLateChunk(f);
+        signal(late);
+        await late.pid();
+      }
+      return head(objectKey);
+    });
+    const purge = new JobRunner(other, storage, { ffmpeg: "unused", ffprobe: "unused", rawRetentionMs: 0 }).drain();
+    try {
+      const chunk = await bounded(verifying, "purge reached export verification");
+      await waitForRecordingLock(other, await chunk.pid());
+    } finally {
+      try {
+        await late?.commit();
+      } finally {
+        await bounded(purge, "purge cleanup");
+      }
+    }
+
+    expect.soft(await other.query("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ raw_deleted_at: null }]);
+    expect.soft(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
+    expect.soft(storage.objects.has(chunkStorageKey(t.sessionId, first, 1))).toBe(true);
+    expect(await other.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
+  } finally {
+    await other.close();
+    await t.db.close();
+  }
+}, 30000);
+
+it.skipIf(!serverUrl)("processing waits for an existing chunk lock and collects the newly committed chunk", async () => {
+  const f = await fixture();
+  const { t, other, storage } = f;
+  try {
+    await other.query("DELETE FROM jobs WHERE id = 'job_raw'");
+    await other.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_process', 'process_recording', $1)", [t.recordingId]);
+    let collected: string | undefined;
+    vi.mocked(renderRecording).mockImplementationOnce(async ([track], opts) => {
+      collected = await readFile(track!.rawPath, "utf8");
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "render.wav");
+      await writeFile(path, collected);
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+    // R-M3's claim skips locked recording rows. Let it claim while the row
+    // is free, then hold the chunk lock when processing tries to set its start time.
+    let claimed!: () => void;
+    let resume!: () => void;
+    const ready = new Promise<void>((resolve) => { claimed = resolve; });
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const query = other.query.bind(other);
+    other.query = async <T,>(sql: string, params?: unknown[]): Promise<T[]> => {
+      if (sql.startsWith("SELECT r.id, r.session_id, r.started_at, r.stopped_at, st.settings")) {
+        claimed();
+        await gate;
+      }
+      return query<T>(sql, params);
+    };
+    let late: ReturnType<typeof holdLateChunk> | undefined;
+    const process = new JobRunner(other, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+    try {
+      await bounded(Promise.race([ready, process.then(() => { throw new Error("Processing ended before claiming the job"); })]), "processing claimed");
+      late = holdLateChunk(f);
+      const holder = await late.pid();
+      resume();
+      await waitForRecordingLock(other, holder);
+    } finally {
+      resume();
+      try {
+        await late?.commit();
+      } finally {
+        other.query = query;
+        await bounded(process, "processing cleanup");
+      }
+    }
+
+    expect(collected).toBe("firstlate");
+    expect(await other.query("SELECT status FROM jobs WHERE id = 'job_process'")).toEqual([{ status: "done" }]);
+  } finally {
+    await other.close();
+    await t.db.close();
+  }
+}, 30000);
 
 it.skipIf(!serverUrl)("purges covered originals and keeps both published exports", async () => {
   const { t, other, storage, first, key, combinedKey } = await fixture();
@@ -113,7 +266,10 @@ it.skipIf(!serverUrl)("keeps a late completion when purge runs before its enqueu
   }
 }, 30000);
 
-it.skipIf(!serverUrl)("rejects completion after the recording lock marks originals removed", async () => {
+it.skipIf(!serverUrl).each([
+  ["raw_deleted_at", 409, "originals_removed"],
+  ["deleted_at", 410, "recording_deleted"],
+] as const)("rejects completion after waiting for %s", async (marker, status, error) => {
   const { t, other, create, url } = await fixture();
   try {
     const arriving = await create("another", false);
@@ -147,9 +303,9 @@ it.skipIf(!serverUrl)("rejects completion after the recording lock marks origina
         }
         if (Date.now() >= deadline) throw new Error("Timed out waiting for the intended completion transaction");
       }
-      await holder.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+      await holder.query(`UPDATE recordings SET ${marker} = now() WHERE id = $1`, [t.recordingId]);
       await holder.query("COMMIT");
-      expect((await bounded(pending, "completion response")).status).toBe(410);
+      expect((await bounded(pending, "completion response"))).toMatchObject({ status, body: { error } });
       const [track] = await other.query<{ status: string }>("SELECT status FROM tracks WHERE id = $1", [arriving]);
       expect(track!.status).toBe("recording");
       expect(blocked, "completion waited on the marker holder before changing the track").toBe(true);
@@ -256,7 +412,10 @@ it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late
   }
 }, 30000);
 
-it.skipIf(!serverUrl)("rejects a chunk commit that waits behind the deletion marker", async () => {
+it.skipIf(!serverUrl).each([
+  ["raw_deleted_at", 409, "originals_removed"],
+  ["deleted_at", 410, "recording_deleted"],
+] as const)("rejects a chunk commit after waiting for %s", async (marker, status, error) => {
   const { t, other, storage, first, url } = await fixture();
   const holder = new pg.Client({ connectionString: url });
   let pending: ReturnType<typeof t.call> | undefined;
@@ -292,9 +451,9 @@ it.skipIf(!serverUrl)("rejects a chunk commit that waits behind the deletion mar
         if (Date.now() >= deadline) throw new Error("Timed out waiting for the intended chunk transaction");
       }
     }
-    await holder.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+    await holder.query(`UPDATE recordings SET ${marker} = now() WHERE id = $1`, [t.recordingId]);
     await holder.query("COMMIT");
-    expect((await bounded(pending, "chunk response")).status).toBe(410);
+    expect((await bounded(pending, "chunk response"))).toMatchObject({ status, body: { error } });
     const rows = await other.query("SELECT 1 FROM chunks WHERE track_id = $1 AND seq = 1", [first]);
     expect(rows).toHaveLength(0);
     expect(blocked, "chunk commit waited on the marker holder before inserting").toBe(true);

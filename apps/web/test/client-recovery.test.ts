@@ -1,7 +1,7 @@
 import type { TrackInfo } from "@tapry/recorder";
 import type { SessionTicket } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { uploadToken } from "../src/lib/client/recording";
+import { getPipeline, uploadToken } from "../src/lib/client/recording";
 import { followSession, SSE_SILENCE_MS } from "../src/lib/client/session-events";
 
 const ticket = (participantId: string, token: string) => ({ participantId, token }) as SessionTicket;
@@ -21,6 +21,34 @@ describe("which token a track uploads with", () => {
     expect(uploadToken(ticket("par", "current"), track({ recordingId: "rec" }))).toBe("current");
     expect(() => uploadToken(null, track({ recordingId: "rec" }))).toThrow(/No access/);
   });
+});
+
+it("keeps an offline track's chunk and surfaces a refused registration after originals are removed", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => Response.json({ error: "originals_removed" }, { status: 409 }));
+  vi.stubGlobal("fetch", fetch);
+  const { store, queue, maskQueue } = await getPipeline();
+  try {
+    const info: TrackInfo = {
+      ...track({ recordingId: "rec", participantId: "par_old", token: "old" }),
+      kind: "audio", mimeType: "audio/webm", startedAt: 0,
+    };
+    const chunk = { sessionId: info.sessionId, trackId: info.trackId, seq: 0, startTs: 0, endTs: 1000, bytes: 4 };
+    await store.putTrack(info);
+    await store.putChunk(chunk, new Uint8Array([1, 2, 3, 4]).buffer);
+    queue.enqueue(chunk);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetch.mock.calls).toHaveLength(1);
+    expect(await store.listChunks(info.sessionId, info.trackId)).toEqual([chunk]);
+    expect(await store.getTrack(info.sessionId, info.trackId)).toEqual(info);
+    expect(queue.progress()).toMatchObject({ pendingChunks: 1, idle: false, refusedSince: expect.any(Number), lastError: { status: 409 } });
+  } finally {
+    queue.close();
+    maskQueue.close();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 describe("following a session", () => {

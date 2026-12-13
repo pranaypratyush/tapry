@@ -119,6 +119,8 @@ interface RecordingRow {
   settings: unknown;
 }
 
+class ProcessingClaimLost extends Error {}
+
 /** Which recordings column shows a job type's progress. */
 const STATUS_COLUMN: Record<MediaJobType, "processing" | "transcript"> = {
   process_recording: "processing",
@@ -426,13 +428,11 @@ export class JobRunner {
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE id = $1", [job.id]);
       return;
     }
-    const column = STATUS_COLUMN[job.type as MediaJobType];
-    await this.db.query(
-      job.type === "process_recording"
-        ? `UPDATE recordings SET ${column} = 'processing', processing_started_at = now(), progress = NULL, rerun_requested = false WHERE id = $1`
-        : `UPDATE recordings SET ${column} = 'processing', progress = NULL WHERE id = $1`,
-      [rec.id],
-    );
+    const startedAt = job.type === "process_recording" ? await this.startProcessing(rec.id, job) : null;
+    if (job.type === "process_recording" && startedAt === null) return;
+    if (job.type === "transcribe_recording") {
+      await this.db.query("UPDATE recordings SET transcript = 'processing', progress = NULL WHERE id = $1", [rec.id]);
+    }
     this.opts.onChange?.(rec.session_id);
 
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
@@ -452,11 +452,15 @@ export class JobRunner {
     try {
       await withCancel(stop.signal, async () => {
         if (stop.signal.aborted) throw new CancelledError();
-        if (job.type === "process_recording") await this.processRecording(rec, work, job);
+        if (startedAt !== null) await this.processRecording(rec, work, job, startedAt);
         else await this.transcribeRecording(rec, work, job);
       });
       console.log(`[worker] ${job.type} ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s`);
     } catch (err) {
+      if (err instanceof ProcessingClaimLost) {
+        console.log(`[worker] skipped publication for stale processing attempt ${job.attempts} of ${job.id}`);
+        return;
+      }
       if (stop.signal.aborted) {
         // Stopped on purpose: no retry, and nothing is wrong with the recording.
         console.log(`[worker] ${job.type} ${job.id} for ${rec.id} stopped by the host after ${((Date.now() - started) / 1000).toFixed(1)} s`);
@@ -495,6 +499,35 @@ export class JobRunner {
       await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
     }
+  }
+
+  private async withLease<T>(job: JobRow, fn: () => Promise<T>): Promise<T> {
+    // Finish an in-flight renewal before taking DB locks, and keep the lease
+    // unchanged until the ownership check and its updates have committed.
+    job.checkingLease = true;
+    try {
+      await job.renewing;
+      return await fn();
+    } finally {
+      job.checkingLease = false;
+    }
+  }
+
+  private async startProcessing(recordingId: string, job: JobRow) {
+    return this.withLease(job, () => this.db.transaction(async (tx) => {
+      // This must conflict with the chunk commit's FOR SHARE. A commit that already
+      // holds the lock becomes visible before we collect, even if its timestamp is
+      // earlier than processing_started_at.
+      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
+      const [owned] = await tx.query("SELECT id FROM jobs WHERE id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz FOR UPDATE", [job.id, job.attempts, job.locked_until]);
+      if (!owned) return null;
+      const [row] = await tx.query<{ started_at: string }>(
+        `UPDATE recordings SET processing = 'processing', processing_started_at = now(), progress = NULL, rerun_requested = false
+         WHERE id = $1 RETURNING processing_started_at::text AS started_at`,
+        [recordingId],
+      );
+      return row?.started_at ?? null;
+    }));
   }
 
   /**
@@ -540,18 +573,6 @@ export class JobRunner {
    * processed files. Only after verifying the published exports, with no open tracks or work
    * queued. A later successful processing run schedules retention again.
    */
-  private async withLease<T>(job: JobRow, fn: () => Promise<T>): Promise<T> {
-    // Finish an in-flight renewal before taking DB locks, and keep the lease
-    // unchanged until the ownership check and its updates have committed.
-    job.checkingLease = true;
-    try {
-      await job.renewing;
-      return await fn();
-    } finally {
-      job.checkingLease = false;
-    }
-  }
-
   private async purgeRaw(job: JobRow) {
     const claim = () => [job.id, job.attempts, job.locked_until];
     const ownsJob = "id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz";
@@ -572,7 +593,13 @@ export class JobRunner {
          FROM recordings r WHERE r.id = $1`,
         [job.recording_id],
       );
-      if (!row || row.deleted_at || row.raw_deleted_at) return void (await done(tx));
+      if (!row || row.deleted_at) return void (await done(tx));
+      // The marker already authorizes deletion. A previous claim may have stopped
+      // after setting it, so resume the idempotent cleanup on the next claim.
+      if (row.raw_deleted_at) {
+        if (before) return void (await requeue(tx));
+        return { resumeSessionId: row.session_id };
+      }
       if (row.busy || row.processing === "queued" || row.processing === "processing") return void (await requeue(tx));
       if (row.processing !== "ready" || row.revision === 0 || !row.processed_at) return void (await done(tx, "kept: not fully processed"));
 
@@ -607,25 +634,29 @@ export class JobRunner {
     try {
       const snapshot = await this.withLease(job, () => this.db.transaction(readPublication));
       if (!snapshot) return;
-      // Resolving the storage route can query the database, so the checks run outside both transactions.
-      const verified = await this.verifyPublishedExports(snapshot.files);
-      const sessionId = await this.withLease(job, () => this.db.transaction(async (tx) => {
-        const current = await readPublication(tx, snapshot);
-        if (!current) return;
-        const samePublication = current.row.revision === snapshot.row.revision &&
-          current.row.processed_at === snapshot.row.processed_at && current.row.session_id === snapshot.row.session_id &&
-          current.files.length === snapshot.files.length && current.files.every((file, i) => {
-            const before = snapshot.files[i]!;
-            return file.id === before.id && file.storage_key === before.storage_key && file.bytes === before.bytes &&
-              file.kind === before.kind && file.contentType === before.contentType;
-          });
-        if (!samePublication) return void (await done(tx, "kept: publication changed during verification"));
-        if (!verified) return void (await done(tx, "kept: some published exports are missing or incomplete"));
+      let sessionId = snapshot.resumeSessionId;
+      if (snapshot.row) {
+        const { row, files } = snapshot;
+        // Resolving the storage route can query the database, so the checks run outside both transactions.
+        const verified = await this.verifyPublishedExports(files);
+        sessionId = await this.withLease(job, () => this.db.transaction(async (tx) => {
+          const current = await readPublication(tx, snapshot);
+          if (!current?.row) return;
+          const samePublication = current.row.revision === row.revision &&
+            current.row.processed_at === row.processed_at && current.row.session_id === row.session_id &&
+            current.files.length === files.length && current.files.every((file, i) => {
+              const before = files[i]!;
+              return file.id === before.id && file.storage_key === before.storage_key && file.bytes === before.bytes &&
+                file.kind === before.kind && file.contentType === before.contentType;
+            });
+          if (!samePublication) return void (await done(tx, "kept: publication changed during verification"));
+          if (!verified) return void (await done(tx, "kept: some published exports are missing or incomplete"));
 
-        // Mark first, so uploads and re-processing are refused while the files go.
-        await tx.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
-        return current.row.session_id;
-      }));
+          // Mark first, so uploads and re-processing are refused while the files go.
+          await tx.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
+          return current.row.session_id;
+        }));
+      }
       if (!sessionId) return;
       const tracks = await this.db.query<{ id: string }>("SELECT id FROM tracks WHERE recording_id = $1", [job.recording_id]);
       let removed = 0;
@@ -668,12 +699,23 @@ export class JobRunner {
     return Math.max(1, Math.round((this.opts.lockMs ?? 10 * 60 * 1000) / 1000));
   }
 
-  private async processRecording(rec: RecordingRow, work: string, job: JobRow) {
+  private async processRecording(rec: RecordingRow, work: string, job: JobRow, startedAt: string) {
     const { outputs, skipped, filtersFailed } = await this.render(rec, work);
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
-      const [row] = await tx.query<{ rerun_requested: boolean }>("SELECT rerun_requested FROM recordings WHERE id = $1 FOR UPDATE", [rec.id]);
-      const rerun = row?.rerun_requested ?? false;
+      const [row] = await tx.query<{ rerun_requested: boolean }>(
+        `SELECT rerun_requested FROM recordings WHERE id = $1 AND processing_started_at = $2::timestamptz
+         AND deleted_at IS NULL AND raw_deleted_at IS NULL FOR UPDATE`,
+        [rec.id, startedAt],
+      );
+      if (!row) throw new ProcessingClaimLost();
+      const [finished] = await tx.query(
+        `UPDATE jobs SET status = 'done', finished_at = now(), error = NULL
+         WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id`,
+        [job.id, job.attempts],
+      );
+      if (!finished) throw new ProcessingClaimLost();
+      const rerun = row.rerun_requested;
       // Re-processing (a late upload, "Process now" twice) replaces the previous files,
       // transcripts included: they are redone from the new audio.
       // Clips were cut from the old combined file: they go with it.
@@ -687,7 +729,6 @@ export class JobRunner {
         `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1 WHERE id = $1`,
         [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed)],
       );
-      await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       if (rerun) {
         await tx.query(`INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'process_recording', $2)`, [newId("job"), rec.id]);
       } else if (this.opts.whisper) {
@@ -728,6 +769,12 @@ export class JobRunner {
       // Other software is told once the files are really there (not when they are about to be redone).
       if (!rerun) await emitWebhook(tx, rec.id, "recording.ready");
       return { replaced: old.map((o) => o.storage_key), rerun };
+    }).catch(async (err) => {
+      if (!(err instanceof ProcessingClaimLost)) throw err;
+      // Each attempt wrote fresh keys. The rejected attempt owns only these files.
+      await this.storage.delete(outputs.map((o) => o.key))
+        .catch((err) => console.error("[worker] could not remove unpublished files:", String(err)));
+      throw err;
     });
     await this.removeReplaced(replaced);
     if (rerun) this.kicked = true;

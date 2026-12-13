@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHttpTransport } from "../src/http-transport.js";
 import { MemoryChunkStore } from "../src/store/memory.js";
 import { TrackGoneError, type ChunkMeta, type TrackInfo } from "../src/types.js";
 import { isRefusal, UploadQueue, type UploadProgress } from "../src/upload-queue.js";
@@ -170,6 +171,20 @@ describe("UploadQueue", () => {
     await vi.advanceTimersByTimeAsync(500);
     await queue.drain();
     expect(transport.completed).toHaveLength(1);
+  });
+
+  it("keeps the local track and surfaces a 409 refusal on completion", async () => {
+    queue.close();
+    const fetch = vi.fn(async () => Response.json({ error: "originals_removed" }, { status: 409 }));
+    queue = new UploadQueue({ store, transport: createHttpTransport({ baseUrl: "/api", fetch }), random: () => 1 });
+    const finished = { ...track, stoppedAt: 1000, lastSeq: 0 };
+    await store.putTrack(finished);
+    queue.finishTrack(finished);
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await store.listTracks()).toEqual([finished]);
+    expect(queue.progress()).toMatchObject({ pendingTracks: 1, idle: false, refusedSince: expect.any(Number), lastError: { status: 409 } });
   });
 
   it("uploads chunks that only exist in memory", async () => {

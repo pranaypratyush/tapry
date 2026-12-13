@@ -243,11 +243,13 @@ export class UploadQueue {
   private async completeTrack(key: string, job: TrackJob) {
     try {
       await this.transport.completeTrack(job.info);
+      this.refusedSince = null;
       await this.store.deleteTrack(job.info.sessionId, job.info.trackId).catch((err) => (this.lastError = err));
     } catch (err) {
       if (isTrackGone(err)) await this.dropTrack(job.info.sessionId, job.info.trackId);
       else {
         this.lastError = err;
+        if (isRefusal(err)) this.refusedSince ??= this.now();
         this.tracksWaiting.set(key, this.backoff(job));
       }
     }

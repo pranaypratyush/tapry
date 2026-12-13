@@ -1,5 +1,5 @@
 import { chunkStorageKey } from "@tapry/shared";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { renderRecording } from "@tapry/worker";
@@ -131,6 +131,123 @@ describe("raw upload retention", () => {
     expect(recording).toMatchObject({ rawDeleted: true, bytes: 28, processing: "ready" });
   });
 
+  it.each(["reclaimed", "start changed", "attempt changed"] as const)("does not publish when the processing claim is %s", async (change) => {
+    const trackId = await uploadTrack(["first"], false);
+    await stop();
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+
+    let collected!: (data: string) => void;
+    let resume!: () => void;
+    const firstRender = new Promise<string>((resolve) => { collected = resolve; });
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const renders: string[] = [];
+    vi.mocked(renderRecording).mockImplementation(async ([track], opts) => {
+      const data = await readFile(track!.rawPath, "utf8");
+      renders.push(data);
+      if (renders.length === 1) {
+        collected(data);
+        await gate;
+      }
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "render.wav");
+      await writeFile(path, data);
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+
+    const outputs = () => t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE recording_id = $1 ORDER BY id", [t.recordingId]);
+    const job = () => t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+    const publication = () => t.db.query("SELECT revision, processing, raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]);
+    const stale = new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", rawRetentionMs: 86_400_000 }).drain();
+    let previous: Awaited<ReturnType<typeof outputs>>;
+    let state: Awaited<ReturnType<typeof publication>>;
+    let claim: Awaited<ReturnType<typeof job>>;
+    try {
+      expect(await Promise.race([firstRender, stale.then(() => "runner ended before rendering")])).toBe("first");
+      if (change === "reclaimed") {
+        storage.put(chunkStorageKey(t.sessionId, trackId, 1), "second");
+        await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/1/commit`, { bytes: 6, sha256: sha256("second"), startTs: t.now(), endTs: t.now() + 1 }));
+        await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 1 }));
+        await t.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+        await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+        expect(renders).toEqual(["first", "firstsecond"]);
+        expect(await job()).toEqual([{ status: "done", attempts: 2 }]);
+        expect(await publication()).toEqual([{ revision: 1, processing: "ready", raw_deleted_at: null }]);
+      } else if (change === "start changed") {
+        await t.db.query("UPDATE recordings SET processing_started_at = processing_started_at + interval '1 microsecond' WHERE id = $1", [t.recordingId]);
+      } else {
+        await t.db.query("UPDATE jobs SET attempts = attempts + 1 WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      }
+      previous = await outputs();
+      state = await publication();
+      claim = await job();
+    } finally {
+      resume();
+      await stale;
+    }
+
+    expect.soft(await outputs()).toEqual(previous);
+    expect.soft(previous.map((o) => storage.objects.get(o.storage_key)?.data.toString())).toEqual(previous.map(() => "firstsecond"));
+    expect.soft(await publication()).toEqual(state);
+    expect.soft(await job()).toEqual(claim);
+    expect(await t.db.query("SELECT id FROM jobs WHERE recording_id = $1 AND type = 'purge_raw'", [t.recordingId])).toEqual([]);
+  });
+
+  it("resumes an interrupted deletion after the originals marker was committed", async () => {
+    const trackId = await uploadTrack(["abc", "def"]);
+    const output = await processed();
+    const original = chunkStorageKey(t.sessionId, trackId, 0);
+    const remaining = chunkStorageKey(t.sessionId, trackId, 1);
+    vi.spyOn(storage, "deletePrefix").mockImplementationOnce(async () => {
+      await storage.delete([original]);
+      throw new Error("storage disconnected after deleting the first object");
+    });
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).not.toBeNull();
+    expect(storage.objects.has(original)).toBe(false);
+    expect(storage.objects.has(remaining)).toBe(true);
+    expect(await t.db.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
+
+    await t.db.query("UPDATE jobs SET run_after = now() WHERE id = 'job_raw'");
+    await runner().drain();
+    expect.soft(storage.objects.has(remaining)).toBe(false);
+    expect.soft(await t.db.query("SELECT seq FROM chunks WHERE track_id = $1", [trackId])).toEqual([]);
+    expect(storage.objects.has(output)).toBe(true);
+    expect(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: null }]);
+  });
+
+  it("keeps ownership when the worker renews during export verification", async () => {
+    const trackId = await uploadTrack(["abc"]);
+    await processed();
+    const readLease = async () => (await t.db.query<{ lease: string }>(
+      "SELECT locked_until::text AS lease FROM jobs WHERE id = 'job_raw'",
+    ))[0]!.lease;
+    const head = storage.head.bind(storage);
+    let before: string | undefined;
+    let after: string | undefined;
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
+      before = await readLease();
+      vi.advanceTimersByTime(1000);
+      after = await readLease();
+      return head(key);
+    });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await runner(storage, 3000).drain();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(before).toEqual(expect.any(String));
+    expect(after).toEqual(expect.any(String));
+    expect(after).not.toBe(before);
+    expect(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: null }]);
+    expect((await rec()).raw_deleted_at).not.toBeNull();
+    expect(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 0))).toBe(false);
+  });
+
   it("resolves an uncached storage route through PGlite while verifying exports", async () => {
     const trackId = await uploadTrack(["abc"]);
     await processed();
@@ -176,6 +293,7 @@ describe("raw upload retention", () => {
     ["eligibility", "UPDATE recordings SET processing = 'queued' WHERE id = $1"],
     ["raw deletion marker", "UPDATE recordings SET raw_deleted_at = TIMESTAMPTZ '2000-01-01' WHERE id = $1"],
     ["job claim", "UPDATE jobs SET attempts = attempts + 1, status = 'done', error = 'other owner' WHERE id = 'job_raw' AND recording_id = $1"],
+    ["job lease", "UPDATE jobs SET locked_until = locked_until + interval '1 second' WHERE id = 'job_raw' AND recording_id = $1"],
   ])("keeps originals when %s changes during storage verification", async (change, sql) => {
     const trackId = await uploadTrack(["abc"]);
     await processed();
@@ -217,7 +335,7 @@ describe("raw upload retention", () => {
     },
   );
 
-  it("then refuses to process again, and turns away a late upload (410) instead of half-using it", async () => {
+  it("refuses reprocessing and late uploads after originals are removed, and still reports host deletion", async () => {
     const trackId = await uploadTrack(["abc"]);
     await processed();
     await runner().drain();
@@ -225,10 +343,21 @@ describe("raw upload retention", () => {
     const again = await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`);
     expect(again.status).toBe(409);
     expect(again.body.error).toBe("originals_removed");
-    const late = await t.call(`/sessions/${t.sessionId}/tracks`, { recordingId: t.recordingId, kind: "video", mimeType: MIME, startedAt: t.now() });
-    expect(late.status).toBe(410);
-    const commit = await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/0/commit`, { bytes: 3, sha256: sha256("abc"), startTs: 0, endTs: 1 });
-    expect(commit.status).toBe(410);
+    const path = `/sessions/${t.sessionId}/tracks`;
+    const meta = { bytes: 3, sha256: sha256("abc") };
+    const calls = () => Promise.all([
+      t.call(path, { recordingId: t.recordingId, kind: "video", mimeType: MIME, startedAt: t.now() }),
+      t.call(`${path}/${trackId}/chunks/0/upload-url`, { ...meta, mimeType: MIME }),
+      t.call(`${path}/${trackId}/chunks/0/commit`, { ...meta, startTs: 0, endTs: 1 }),
+      t.call(`${path}/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 0 }),
+    ]);
+    for (const res of await calls()) {
+      expect.soft(res).toMatchObject({ status: 409, body: { error: "originals_removed" } });
+    }
+    await expectOk(t.hostBrowser.del(`/studios/${t.studio.id}/recordings/${t.recordingId}`));
+    for (const res of await calls()) {
+      expect(res).toMatchObject({ status: 410, body: { error: "recording_deleted" } });
+    }
   });
 
   it("keeps everything while a guest's track is still arriving", async () => {

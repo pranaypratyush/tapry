@@ -166,15 +166,19 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   "Download all (.zip)" is put together on the fly by the web container as it streams, so
   it uses no extra disk but does pass through the web container: a 5 GB zip is 5 GB of its
   bandwidth. Zips can't be resumed if the connection drops; single files can.
-- **Keeping originals:** by default the original uploads are kept next to the processed files.
-  Set `RAW_RETENTION_DAYS=7` in `.env` to remove them 7 days after a recording's files are ready
-  (0: right away). Before removing originals, the worker checks that the combined export and
-  the other published audio and video files are present at their recorded sizes. A required
-  combined export failure leaves the originals and the previous files available for retry.
+- **Keeping originals:** raw retention is off by default, so original uploads stay alongside
+  the processed files. To enable retention, set `RAW_RETENTION_DAYS` in `.env` to at least 7 days,
+  the upload grace period (`UPLOAD_GRACE_DAYS`). The retention period starts when the files are
+  ready. Before removing originals, the worker checks that the required combined export and
+  the other published media files are present at their recorded sizes and that processing
+  has finished. A failed export leaves the originals and any previous exports available for retry.
   Removing originals saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
-  the recording can't be processed again, and a guest's upload arriving after that is turned away.
-  Originals are kept when the server cannot verify that every media track has a matching
-  processed file, including some recordings with merged tracks or older output metadata.
+  the recording can't be processed again. The server refuses late uploads and the recorder
+  keeps any unconfirmed chunks still on the device. Deleting the whole recording tells a
+  recorder that reconnects to discard its local track.
+  Originals are kept when any non-mask track is unfinished, has a chunk committed at or
+  after processing started, or lacks its own matching processed file. This includes rejoined
+  or repeated shares merged into one export, empty tracks, and older outputs without track IDs.
   The originals are the best-quality copies: keep them if you edit from the raw video.
 - **Processing recovery:** if a worker loses its lock, another can pick up the job. Processing,
   transcription, notes, and clips are marked failed once the lock expires at the attempt limit
@@ -223,10 +227,12 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 
 - TURN relays the call through your server: budget bandwidth for guests who need it
   (≈ 1 Mbit/s each way per relayed guest at the call's 360p).
-- Processing scales out. `WORKER_REPLICAS=3 docker compose up -d` runs three workers on the
-  same queue. Running jobs renew their lock. A worker that shuts down cleanly can return its
-  job to the queue. If a worker crashes, the job becomes eligible for recovery after
-  `WORKER_LOCK_SECONDS` (default 10 min), subject to the attempt limit above.
+- Run exactly one job runner per deployment. In Docker Compose, keep `WORKER_REPLICAS=1` and
+  use the bundled worker service. For other deployments, use either the web process's
+  in-process worker or one standalone worker with `WORKER=off` on the web process. Running
+  jobs renew their lock and a clean shutdown can return work to the queue. After a crash, work
+  becomes eligible for recovery after `WORKER_LOCK_SECONDS` (default 10 min), subject to the
+  attempt limit above.
 - One web container. Live-session updates and the sign-in lockout are held in memory, so
   scaling to several web containers needs a shared channel first (Redis / Postgres NOTIFY).
 

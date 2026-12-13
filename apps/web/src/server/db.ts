@@ -37,7 +37,9 @@ async function openPg(url: string): Promise<Db> {
     async transaction(fn) {
       const client = await pool.connect();
       try {
-        await client.query("BEGIN");
+        // After waiting for a row lock, later statements must see the preceding
+        // holder's commits. In particular, retention verifies chunks after locking.
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
         const result = await fn({
           query: async <T,>(sql: string, params?: unknown[]) => (await client.query(sql, params)).rows as T[],
         });
