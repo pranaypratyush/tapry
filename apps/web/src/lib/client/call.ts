@@ -387,9 +387,10 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
     if (r.state !== ConnectionState.Connected) return;
     const began = performance.now();
-    const picture = filteredCopy(cam, drawable(filters), true);
+    let picture: FilteredTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
+      picture = filteredCopy(cam, drawable(filters), true);
       local.source = cam;
       local.alwaysPicture = true;
       local.picture = picture;
@@ -409,8 +410,12 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       note("call.video_publish_failed", `try ${attempt}, drawn: ${errorLine(err)}`);
       console.warn("[call] camera", err);
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
-      picture.stop();
-      if (local.picture === picture) local.picture = undefined;
+      picture?.stop();
+      if (picture && local.picture === picture) {
+        local.picture = undefined;
+        local.alwaysPicture = undefined;
+        local.source = undefined;
+      }
       if (local.video === video) local.video = undefined;
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }

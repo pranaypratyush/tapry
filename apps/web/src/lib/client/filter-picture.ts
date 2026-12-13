@@ -407,6 +407,17 @@ export function startFilteredTrack(
   },
 ): FilteredTrack {
   let filters = opts.filters;
+  const canvas = document.createElement("canvas");
+  const settings = source.getSettings();
+  const first = fitSize(settings.width ?? 640, settings.height ?? 360, opts.maxHeight);
+  canvas.width = first.width;
+  canvas.height = first.height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw new Error("Could not create a canvas context for the call camera");
+  ctx.fillRect(0, 0, canvas.width, canvas.height); // black until the first frame, like a camera starting
+  const track = canvas.captureStream?.(opts.frameRate).getVideoTracks()[0];
+  if (!track) throw new Error("The canvas did not provide a camera track");
+
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -418,15 +429,6 @@ export function startFilteredTrack(
   }
   video.srcObject = new MediaStream([source]);
   void video.play().catch(() => {});
-
-  const canvas = document.createElement("canvas");
-  const settings = source.getSettings();
-  const first = fitSize(settings.width ?? 640, settings.height ?? 360, opts.maxHeight);
-  canvas.width = first.width;
-  canvas.height = first.height;
-  const ctx = canvas.getContext("2d", { alpha: false })!;
-  ctx.fillRect(0, 0, canvas.width, canvas.height); // black until the first frame, like a camera starting
-  const track = canvas.captureStream(opts.frameRate).getVideoTracks()[0]!;
 
   const draw = () => {
     // Camera off in the call: the track is disabled, so nothing would be sent anyway.
