@@ -493,10 +493,11 @@ export class JobRunner {
     const done = (error: string | null = null) =>
       this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = $2 WHERE id = $1", [job.id, error]);
     try {
-      const [rec] = await this.db.query<{ session_id: string; processing: string; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; open_tracks: number; busy: boolean }>(
+      const [rec] = await this.db.query<{ session_id: string; processing: string; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; open_tracks: number; busy: boolean; has_combined: boolean }>(
         `SELECT r.session_id, r.processing, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS open_tracks,
-                EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
+                EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy,
+                EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = r.id AND o.kind = 'combined') AS has_combined
          FROM recordings r WHERE r.id = $1`,
         [job.recording_id],
       );
@@ -508,6 +509,8 @@ export class JobRunner {
       if (rec.processing !== "ready" || rec.open_tracks > 0) return void (await done("kept: not fully processed"));
       // A track the files lack exists only in its upload.
       if (rec.skipped_tracks.length > 0) return void (await done("kept: some tracks couldn't be read"));
+
+      if (!rec.has_combined) return void (await done("kept: combined export is missing"));
 
       // Mark first, so uploads and re-processing are refused while the files go.
       await this.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
@@ -537,10 +540,18 @@ export class JobRunner {
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow) {
     const { outputs, skipped, filtersFailed } = await this.render(rec, work);
-    const { replaced, rerun } = await this.db.transaction(async (tx) => {
+    const missingCombined = !outputs.some((output) => output.kind === "combined");
+    const publication = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean }>("SELECT rerun_requested FROM recordings WHERE id = $1 FOR UPDATE", [rec.id]);
       const rerun = row?.rerun_requested ?? false;
+      if (missingCombined) {
+        const [previous] = await tx.query(
+          "SELECT 1 FROM outputs WHERE recording_id = $1 AND kind = 'combined' LIMIT 1",
+          [rec.id],
+        );
+        if (previous) return null;
+      }
       // Re-processing (a late upload, "Process now" twice) replaces the previous files,
       // transcripts included: they are redone from the new audio.
       // Clips were cut from the old combined file: they go with it.
@@ -551,8 +562,11 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       await tx.query(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1 WHERE id = $1`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed)],
+        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = $5, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1 WHERE id = $1`,
+        [
+          rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed),
+          missingCombined ? "The combined file couldn't be made. The individual files are available and the original uploads are kept." : null,
+        ],
       );
       await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       if (rerun) {
@@ -596,8 +610,12 @@ export class JobRunner {
       if (!rerun) await emitWebhook(tx, rec.id, "recording.ready");
       return { replaced: old.map((o) => o.storage_key), rerun };
     });
-    await this.removeReplaced(replaced);
-    if (rerun) this.kicked = true;
+    if (!publication) {
+      await this.removeReplaced(outputs.map((output) => output.key));
+      throw new Error("Combined export failed while replacing an existing revision");
+    }
+    await this.removeReplaced(publication.replaced);
+    if (publication.rerun) this.kicked = true;
     else if (this.opts.whisper) this.kicked = true; // pick the transcript up right after
   }
 

@@ -134,6 +134,8 @@ function RecordingRow({
   const makingFiles = e.processing === "queued" || e.processing === "processing";
   const makingTranscript = !makingFiles && (e.transcript === "queued" || e.transcript === "processing");
 
+  const partial = e.processing === "ready" && (Boolean(e.processingError) || e.skippedTracks.length > 0);
+
   let note: { text: string; tone: "warn" | "danger" } | null = null;
   if (e.status === "recording") note = { text: "You're live. Everyone's recording is being saved and sent as you talk.", tone: "warn" };
   else if (waiting)
@@ -143,11 +145,12 @@ function RecordingRow({
     };
   else if (e.processing === "failed")
     note = { text: e.processingError ?? "We couldn't finish the files for this recording. Your recordings are safe; try again.", tone: "danger" };
-  else if (e.processing === "ready" && e.skippedTracks.length > 0)
-    note = {
-      text: `We couldn't read ${listNames(e.skippedTracks.map((t) => `${t.name}'s ${t.kind}`))}, so it's missing from these files. Everyone else's are fine. The upload is kept, so you can try again.`,
-      tone: "warn",
-    };
+  else if (partial) {
+    const unreadable = e.skippedTracks.length
+      ? `We couldn't read ${listNames(e.skippedTracks.map((t) => `${t.name}'s ${t.kind}`))}. Those uploads are kept, so you can try again.`
+      : null;
+    note = { text: [e.processingError, unreadable].filter(Boolean).join(" "), tone: "warn" };
+  }
 
   return (
     <li className="border-b border-divider last:border-0" data-testid="recording">
@@ -192,7 +195,7 @@ function RecordingRow({
                 <Icon name="alert" size={15} className="mt-0.5" />
                 {note.text}
               </span>
-              {(waiting || e.processing === "failed" || (e.processing === "ready" && e.skippedTracks.length > 0)) && (
+              {(waiting || e.processing === "failed" || partial) && (
                 <Button variant="secondary" size="sm" onClick={onProcessNow}>
                   {waiting ? "Finish without them" : "Try again"}
                 </Button>
