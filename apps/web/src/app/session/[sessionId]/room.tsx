@@ -1425,7 +1425,7 @@ function EndedView({
   const { t } = useT();
   const ownSent = upload?.uploadedBytes ?? 0;
   const ownLeft = upload?.pendingBytes ?? 0;
-  const ownDone = !finishing && (upload?.idle ?? true);
+  const ownDone = !finishing && upload?.idle === true;
   // pct null: the host can't know how much is still to come, so the bar shows "arriving" without a share.
   const rows: Array<{ name: string; done: boolean; label: string; pct: number | null }> = isHost
     ? participants
@@ -1443,7 +1443,7 @@ function EndedView({
           pct: ownDone ? 100 : Math.max(5, Math.round((ownSent / Math.max(1, ownSent + ownLeft)) * 100)),
         },
       ];
-  const allDone = rows.every((r) => r.done);
+  const allDone = ownDone && rows.every((r) => r.done);
   const title = isHost
     ? allDone
       ? "That's a wrap. Everything's here."
@@ -1452,11 +1452,13 @@ function EndedView({
       ? t("end.thanksDone", { name: selfName })
       : t("end.thanks", { name: selfName });
   const sub = isHost
-    ? rows.length === 0
-      ? "The session has ended. Nothing was recorded in it."
-      : allDone
-        ? "Every recording has arrived. Your files will be ready to download in a few minutes."
-        : "Everyone's recordings are still arriving. You can close this page; they'll keep coming in."
+    ? !ownDone
+      ? "Your recording is still being saved or uploaded. Keep this page open."
+      : rows.length === 0
+        ? "The session has ended. Nothing was recorded in it."
+        : allDone
+          ? "Every recording has arrived. Your files will be ready to download in a few minutes."
+          : "Guest recordings are still arriving. Your upload is finished, so you can leave this page."
     : allDone
       ? t("end.reached")
       : t("end.sending");
@@ -1513,7 +1515,7 @@ function EndedView({
             ))}
           </div>
         )}
-        {isHost && studioId && (
+        {isHost && studioId && ownDone && (
           <div className="flex flex-wrap gap-2">
             <a
               href={`/studios/${studioId}`}
