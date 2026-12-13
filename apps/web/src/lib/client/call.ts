@@ -44,6 +44,7 @@ export interface CallState {
 }
 
 const CALL_VIDEO = { width: 640, height: 360, frameRate: 24 };
+const CALL_TOKEN_TIMEOUT_MS = 10_000;
 
 /** What the call holds of this person: the published tracks, and the camera/mic copies behind them. */
 interface LocalTracks {
@@ -92,6 +93,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     if (!enabled) return;
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let tokenRequest: AbortController | undefined;
     let current: Room | null = null;
     // What this device's call does, for the server's log (diag.ts): steps and errors, no media.
     const note = diagFor(ticket);
@@ -149,6 +151,20 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       });
     };
 
+    const fetchToken = async () => {
+      const request = new AbortController();
+      tokenRequest = request;
+      const deadline = setTimeout(() => request.abort(), CALL_TOKEN_TIMEOUT_MS);
+      try {
+        return await apiFetch<CallToken>(`/sessions/${ticket.sessionId}/call-token`, {
+          body: {}, token: ticket.token, signal: request.signal,
+        });
+      } finally {
+        clearTimeout(deadline);
+        if (tokenRequest === request) tokenRequest = undefined;
+      }
+    };
+
     const connect = async (attempt: number) => {
       note("call.connecting", `attempt ${attempt + 1}`);
       setState((s) => ({ ...s, status: attempt === 0 ? "connecting" : "reconnecting" }));
@@ -162,7 +178,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       // This effect's tracks: after cleanup, `local.current` is the next effect's.
       const tracks = local.current;
       try {
-        const t = await apiFetch<CallToken>(`/sessions/${ticket.sessionId}/call-token`, { body: {}, token: ticket.token });
+        const t = await fetchToken();
         if (cancelled) return;
         if (!t.enabled) {
           setState((s) => ({ ...s, status: "off" }));
@@ -229,6 +245,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     return () => {
       cancelled = true;
       clearTimeout(retry);
+      tokenRequest?.abort();
       note("call.left");
       clearInterval(watchPictures);
       local.current.stopStats?.();
