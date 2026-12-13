@@ -8,11 +8,20 @@ runs from `deploy/compose`.
 | | Minimum | Notes |
 |---|---|---|
 | Server | 2 vCPU, 4 GB RAM | Processing a 1 h 1080p recording uses one core for roughly real time. More cores → faster. |
-| Disk | 50 GB+ | 1 h with 4 people at 1080p ≈ 12–16 GB of chunks (docs/costs.md), plus the processed files. |
+| Disk | Size for uploads, outputs and working space | A 1 h, four-person 1080p take has about 12–16 GB of chunks ([costs.md](costs.md)); processing also needs about 65–85 GB free working space, plus an allowance for audio (see below). |
 | OS | any Linux with Docker Engine + Compose v2 | Caddy and LiveKit use host networking (see below). macOS works for trying it out (OrbStack / Docker Desktop). |
 | DNS | `studio.example.com`, `s3.`, `livekit.` and `turn.studio.example.com` | All four → the server's IP. |
 | Ports open | TCP 80, 443, 7881 · UDP 3478, 7882 | 7881/7882: the call's audio and video. 3478/UDP and 443: TURN relay. |
 | Ports closed | everything else, in particular TCP 5349 | 5349 is LiveKit's TURN behind Caddy; it needs TURN credentials but shouldn't face the internet. |
+
+The worker checks free space in its temporary directory before processing. The estimate is
+five times the uploaded chunk bytes plus 5 GiB (about 5.4 GB), plus a PCM audio allowance
+of 96,000 bytes per second × (twice the number of people with audio + 2). For the example
+above, the first two terms need about 65–85 GB free; four audio tracks add about 3.5 GB,
+for roughly 69–89 GB. If the worker temporary directory and storage share a filesystem,
+space for stored chunks and outputs is needed too. This is an estimate, not a reservation:
+other processes can use the free space during processing. If it refuses, the original uploads
+are kept; free space on that filesystem and use **Process again**.
 
 Why four names: browsers upload recordings **directly** to storage using signed URLs, and a
 signed URL is only valid for the exact host it names, so storage needs its own name. LiveKit

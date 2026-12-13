@@ -5,6 +5,10 @@ version is 0.x, a minor release can change behaviour or configuration (the notes
 
 ## Unreleased
 
+- **Processing checks working space before starting.** If space is too low, the host sees how
+  much is needed; the original uploads are kept. Free space on the worker filesystem and use
+  **Process again**.
+
 - **Tapry Cloud and the website can count where people get stuck** (PostHog, EU). Off unless
   set, and never on a self-hosted server. The website, with `NEXT_PUBLIC_POSTHOG_KEY` in its
   build, records page views, clicks and replays with anything typed hidden, and sets no

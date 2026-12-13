@@ -122,15 +122,16 @@ describe("recording processing", () => {
       expect(recording.processing).toBe("failed");
       expect(recording.processingError).toMatch(/(?:need|needed).*GiB.*(?:free|available).*GiB/i);
       expect(recording.processingError).toContain(tmpdir());
+      expect(recording.processingError).toContain("Original recordings are kept. Free space on the server, then use Process again.");
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
-  it("reserves at least 25 percent above the sampled four-camera scratch peak", async () => {
+  it("reserves at least 25 percent above the sampled peak for the four-camera take total input size", async () => {
     const trackId = await uploadTrack([Buffer.from("media")], { kind: "video" });
     await t.db.query("UPDATE chunks SET bytes = 1326777468 WHERE track_id = $1", [trackId]);
     t.tick(1_800_000);
     await stop();
-    // A quarter above the sampled peak still leaves no extra margin.
+    // Free space of reserve plus 1.25x the sampled peak must still be refused.
     const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(5 * 1024 ** 3 + Math.ceil(4_845_746_327 * 1.25));
     const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("unexpected download"));
     try {

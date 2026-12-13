@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { ffmpegFrameRate, filterTimeline, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
@@ -1304,7 +1304,7 @@ export class JobRunner {
     const required = 5 * 1024 ** 3 + 5 * sourceBytes + seconds * 96_000 * (audios ? 2 * audios + 2 : 0);
     const available = await freeBytes(work);
     if (available === null) throw new Error("Cannot determine free scratch space before processing");
-    if (available < required) throw new InsufficientScratchSpace(`Insufficient scratch space on ${work}: need about ${Math.ceil(required / 1024 ** 3)} GiB, available ${Math.floor(available / 1024 ** 3)} GiB free.`);
+    if (available < required) throw new InsufficientScratchSpace(`Insufficient scratch space on ${dirname(work)}: need about ${Math.ceil(required / 1024 ** 3)} GiB, available ${Math.floor(available / 1024 ** 3)} GiB free. Original recordings are kept. Free space on the server, then use Process again.`);
 
     const timelines = new Map<string, ReturnType<typeof filterTimeline>>();
     for (const id of new Set(changes.map((c) => c.participant_id))) {
