@@ -14,16 +14,16 @@ for (const mode of ["no-start", "error-first", "stop-first"] as const) {
   it(`settles when the recorder reports ${mode}`, async () => {
     const store = new MemoryChunkStore(); const transport = new FakeTransport();
     const queue = new UploadQueue({ store, transport });
+    let now = 1000;
     class NoStart extends FakeMediaRecorder {
-      start() { this.state = "recording"; if (mode === "error-first") queueMicrotask(() => this.dispatchEvent(new Event("error")));
+      start() { this.state = "recording"; now += 4000; if (mode === "error-first") queueMicrotask(() => this.dispatchEvent(new Event("error")));
         if (mode === "stop-first") queueMicrotask(() => { this.state = "inactive"; this.dispatchEvent(new Event("stop")); }); }
     }
-    let now = 1000;
     const rec = new TrackRecorder({ sessionId: "s", trackId: mode, kind: "video", stream: fakeStream, store, queue,
       now: () => now, MediaRecorder: NoStart as unknown as typeof MediaRecorder, stallMs: 0, startTimeoutMs: 10 });
     if (mode === "no-start") {
       await bounded(rec.start()); expect(rec.state).toBe("recording");
-      expect((await store.getTrack("s", mode))!.startedAt).toBe(1000);
+      expect((await store.getTrack("s", mode))!.startedAt).toBe(5000);
       await rec.stop(); await queue.drain();
     } else {
       await expect(bounded(rec.start())).rejects.not.toThrow("start did not settle");
