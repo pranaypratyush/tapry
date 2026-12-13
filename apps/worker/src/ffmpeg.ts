@@ -19,6 +19,14 @@ export class CancelledError extends Error {
 
 const cancelScope = new AsyncLocalStorage<AbortSignal>();
 
+export function currentCancelSignal(): AbortSignal | undefined {
+  return cancelScope.getStore();
+}
+
+export function throwIfCancelled(): void {
+  if (cancelScope.getStore()?.aborted) throw new CancelledError();
+}
+
 /**
  * Runs `work` so that every binary it starts (through `run`, however deep) is killed when
  * `signal` aborts, and none is started after that: each rejects with CancelledError. Lets a

@@ -26,6 +26,7 @@ async function main() {
   // Sessions of accounts with their own bucket are read and written there.
   const runner = new JobRunner(db, new RoutedStorage(storage, new StorageTargets(db, config.ownStorage.serverKey)), {
     ...config.worker,
+    databaseUrl: config.databaseUrl,
     kind: "worker",
     mail: config.mail && { mailer: new SmtpMailer(config.mail.smtp), appUrl: config.mail.appUrl, promoUrl: config.guestPromoUrl, cloud: !!config.cloud },
     // Proof of life for the container health check: written after every poll.
@@ -45,6 +46,8 @@ async function main() {
   const stop = async (signal: string) => {
     if (stopping) return;
     stopping = true;
+    const deadline = setTimeout(() => process.exit(1), 9000);
+    deadline.unref();
     // Hand a running job back so another worker starts it now, rather than after the lock expires.
     const released = await runner.shutdown().catch((err) => {
       console.error("[worker] could not release the running job", err);

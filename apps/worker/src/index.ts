@@ -14,7 +14,7 @@ export {
   type SkippedTrack,
   type TrackInput,
 } from "./pipeline.js";
-export { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, run, withCancel } from "./ffmpeg.js";
+export { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, run, withCancel, throwIfCancelled, currentCancelSignal } from "./ffmpeg.js";
 export {
   findFont,
   FONT_CANDIDATES,
@@ -39,3 +39,5 @@ export {
   type SpeakerTranscript,
   type WhisperOptions,
 } from "./transcribe.js";
+
+export { cleanupTemporaryDirectories, makeTemporaryDirectory, withTemporaryJob } from "./temporary.js";

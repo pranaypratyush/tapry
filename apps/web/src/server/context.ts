@@ -20,9 +20,22 @@ interface Shared {
   resources?: Promise<{ db: Db; config: Config }>;
   hub?: LiveHub;
   runner?: JobRunner;
+  runners?: Set<JobRunner>;
+  shutdownInstalled?: boolean;
 }
 
 const shared = ((globalThis as typeof globalThis & { __tapry?: Shared }).__tapry ??= {});
+
+if (!shared.shutdownInstalled) {
+  shared.shutdownInstalled = true;
+  const shutdown = () => {
+    const deadline = setTimeout(() => process.exit(1), 9000);
+    deadline.unref();
+    void Promise.allSettled([...(shared.runners ?? [])].map((r) => r.shutdown())).then(() => process.exit(0));
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+}
 
 let services: Promise<Services> | undefined;
 
@@ -74,12 +87,14 @@ export function getServices(): Promise<Services> {
       // The routed storage: jobs of own-storage sessions read and write the account's bucket.
       const runner = new JobRunner(db, svc.storage, {
         ...config.worker,
+        databaseUrl: config.databaseUrl,
         kind: "inprocess",
         mail: mailer && { mailer, appUrl: config.mail!.appUrl, promoUrl: config.guestPromoUrl, cloud: !!config.cloud },
         onChange: (sessionId) => svc.live.publishSoon(sessionId),
       });
       svc.processing.onEnqueue = () => runner.kick();
       shared.runner = runner;
+      (shared.runners ??= new Set()).add(runner);
       // Be on record before the first page asks (the health page would say no worker runs).
       await runner.heartbeat();
       runner.start();

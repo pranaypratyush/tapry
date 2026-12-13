@@ -189,11 +189,11 @@ export class RoutedStorage implements Storage {
   async openRead(key: string, signal?: AbortSignal) {
     return (await this.of(key)).openRead(key, signal);
   }
-  async downloadTo(key: string, path: string) {
-    return (await this.of(key)).downloadTo(key, path);
+  async downloadTo(key: string, path: string, signal?: AbortSignal) {
+    return (await this.of(key)).downloadTo(key, path, signal);
   }
-  async uploadFrom(key: string, path: string, contentType: string) {
-    return (await this.of(key)).uploadFrom(key, path, contentType);
+  async uploadFrom(key: string, path: string, contentType: string, signal?: AbortSignal) {
+    return (await this.of(key)).uploadFrom(key, path, contentType, signal);
   }
   async presignGet(key: string, opts: { fileName: string; contentType: string; ttlSeconds?: number }) {
     return (await this.of(key)).presignGet(key, opts);

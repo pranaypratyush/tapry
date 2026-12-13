@@ -1,8 +1,12 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { ffmpegFrameRate, filterTimeline, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
 import {
+  cleanupTemporaryDirectories,
+  makeTemporaryDirectory,
+  withTemporaryJob,
   CancelledError,
   concatChunks,
   FfmpegError,
@@ -22,6 +26,8 @@ import {
   type TrackInput,
   type WhisperOptions,
   withCancel,
+  throwIfCancelled,
+  currentCancelSignal,
 } from "@tapry/worker";
 
 /** How often a running job looks for its host's "stop". */
@@ -58,6 +64,8 @@ import { UPLOAD_URL_TTL_S, type Storage } from "./storage";
 export interface JobRunnerOptions {
   ffmpeg: string;
   ffprobe: string;
+  /** Connection URL used only to scope temporary-file ownership. */
+  databaseUrl?: string;
   /** How often to look for work when nothing kicked us. */
   pollMs?: number;
   maxAttempts?: number;
@@ -109,6 +117,32 @@ interface JobRow {
   locked_until: string;
   renewing?: Promise<void>;
   checkingLease?: boolean;
+  claimedAt?: string;
+}
+
+/** Hash connection endpoint and database, never credentials; unknown URLs disable owned cleanup. */
+export function scratchInstance(databaseUrl?: string): string | null {
+  try {
+    const value = databaseUrl ?? "pglite://.data/pglite";
+    const url = new URL(value);
+    if (url.protocol === "pglite:") {
+      const path = value.slice("pglite://".length);
+      return !path || path === "memory" ? null : createHash("sha256").update(`pglite:${resolve(path)}`).digest("hex");
+    }
+    if ((url.protocol !== "postgres:" && url.protocol !== "postgresql:") ||
+        !url.hostname || !url.pathname || url.pathname === "/" ||
+        ["host", "hostaddr", "port", "dbname", "database"].some((key) => url.searchParams.has(key))) return null;
+    return createHash("sha256").update(`postgres://${url.hostname}:${url.port || "5432"}${url.pathname}`).digest("hex");
+  } catch { return null; }
+}
+
+export async function temporaryClaimRemovable(db: Queryable, owner: { jobId: string; claimedAt: string }): Promise<boolean> {
+  const rows = await db.query<{ removable: boolean }>(
+    `SELECT ((status = 'running' AND run_after <> $2::timestamptz AND run_after < now() - interval '10 minutes')
+             OR coalesce(locked_until, finished_at, '-infinity'::timestamptz) < now() - interval '10 minutes') AS removable
+     FROM jobs WHERE id = $1`, [owner.jobId, owner.claimedAt],
+  );
+  return rows.length === 0 || rows[0]?.removable === true;
 }
 
 interface RecordingRow {
@@ -138,10 +172,17 @@ export class JobRunner {
   private stopped = false;
   private kicked = false;
   private current: JobRow | null = null;
+  private active: Promise<void> | null = null;
+  private abort: AbortController | null = null;
+  private shuttingDown = false;
+  private pendingClaim: Promise<JobRow | null> | null = null;
+  private abandoned: JobRow | null = null;
   private beat: ReturnType<typeof setInterval> | undefined;
   private info: Promise<WorkerInfo> | undefined;
   private nextRecapSweep = 0;
   private nextExpirySweep = 0;
+  private nextTemporarySweep = 0;
+  private temporarySweep: Promise<void> | null = null;
   /** This runner in the `workers` table. */
   readonly id = newId("wrk");
 
@@ -153,10 +194,21 @@ export class JobRunner {
 
   start() {
     this.stopped = false;
+    this.sweepTemporary();
     this.schedule(0);
     void this.heartbeat();
     clearInterval(this.beat);
     this.beat = setInterval(() => void this.heartbeat(), HEARTBEAT_MS);
+  }
+
+  private sweepTemporary() {
+    if (this.temporarySweep || Date.now() < this.nextTemporarySweep) return;
+    const instance = scratchInstance(this.opts.databaseUrl);
+    if (!instance) return;
+    this.nextTemporarySweep = Date.now() + EXPIRY_SWEEP_MS;
+    this.temporarySweep = cleanupTemporaryDirectories(tmpdir(), (this.opts.lockMs ?? 10 * 60_000) + 10 * 60_000, instance,
+      (owner) => temporaryClaimRemovable(this.db, owner),
+    ).catch((err) => console.error("[worker] temporary cleanup failed:", err)).finally(() => { this.temporarySweep = null; });
   }
 
   /** Stop taking new jobs. A job already running finishes. */
@@ -169,6 +221,7 @@ export class JobRunner {
 
   /** "Alive, and this is what I can do": read by the admin health page. Best effort. */
   async heartbeat() {
+    this.sweepTemporary();
     try {
       const info = await (this.info ??= gatherWorkerInfo({ ffmpeg: this.opts.ffmpeg, ffprobe: this.opts.ffprobe, whisper: this.opts.whisper }));
       const current = { ...info, tmpFreeBytes: await freeBytes(), storage: await this.checkStorage() };
@@ -211,21 +264,49 @@ export class JobRunner {
    */
   async shutdown() {
     this.stop();
-    const job = this.current;
-    if (!job) return null;
-    await this.db.query(
-      `UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now(), attempts = GREATEST(attempts - 1, 0)
-       WHERE id = $1 AND status = 'running'`,
-      [job.id],
-    );
-    if (job.type === "clip_recording") {
-      // Its clips are still waiting: nothing to mark.
-    } else if (job.type === "notes_recording") {
-      await this.db.query("UPDATE recordings SET notes = 'queued' WHERE id = $1", [job.recording_id]);
-    } else if (job.type !== "purge_recording" && job.type !== "purge_raw") {
-      await this.db.query(`UPDATE recordings SET ${STATUS_COLUMN[job.type]} = 'queued' WHERE id = $1`, [job.recording_id]);
+    this.shuttingDown = true;
+    this.abort?.abort();
+    const deadline = Date.now() + 8000;
+    if (this.pendingClaim) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const claimed = await Promise.race([
+        this.pendingClaim.then(() => true, () => true),
+        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+      ]);
+      clearTimeout(timer);
+      if (!claimed) return null;
     }
-    return job.id;
+    const job = this.current ?? this.abandoned;
+    if (!job) return null;
+    const active = this.active;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finished = await Promise.race([
+      (active ?? Promise.resolve()).then(() => true, () => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+    ]);
+    clearTimeout(timer);
+    if (!finished) {
+      // Keep the lock, but don't charge a graceful stop against the crash ceiling.
+      await this.db.query(
+        "UPDATE jobs SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1 AND status = 'running' AND attempts = $2",
+        [job.id, job.attempts],
+      );
+      return null;
+    }
+    return this.db.transaction(async (tx) => {
+      const released = await tx.query<{ id: string }>(
+        `UPDATE jobs SET status = 'queued', locked_until = NULL, finished_at = now(), run_after = now(), attempts = GREATEST(attempts - 1, 0)
+         WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id`,
+        [job.id, job.attempts],
+      );
+      if (!released.length) return null;
+      if (job.type === "notes_recording") {
+        await tx.query("UPDATE recordings SET notes = 'queued' WHERE id = $1", [job.recording_id]);
+      } else if (job.type !== "clip_recording" && job.type !== "purge_recording" && job.type !== "purge_raw") {
+        await tx.query(`UPDATE recordings SET ${STATUS_COLUMN[job.type]} = 'queued' WHERE id = $1`, [job.recording_id]);
+      }
+      return job.id;
+    });
   }
 
   /** Look for work now (a job was just queued). */
@@ -241,7 +322,15 @@ export class JobRunner {
     try {
       do {
         this.kicked = false;
-        for (let job = await this.claim(); job && !this.stopped; job = await this.claim()) {
+        while (!this.stopped) {
+          this.pendingClaim = this.claim();
+          const job = await this.pendingClaim;
+          this.pendingClaim = null;
+          if (!job) break;
+          if (this.stopped) {
+            this.abandoned = job;
+            break;
+          }
           this.current = job;
           const { id, attempts } = job;
           const lockSeconds = this.lockSeconds();
@@ -264,9 +353,16 @@ export class JobRunner {
             }).finally(() => { current.renewing = undefined; });
           }, Math.min(60_000, (lockSeconds * 1000) / 3));
           try {
-            await this.process(job);
+            this.abort = new AbortController();
+            this.active = withTemporaryJob(
+              { jobId: job.id, attempts: job.attempts, claimedAt: job.claimedAt ?? "", instance: scratchInstance(this.opts.databaseUrl) ?? "" },
+              () => withCancel(this.abort!.signal, () => this.process(job)),
+            );
+            await this.active;
           } finally {
             clearInterval(renew);
+            this.active = null;
+            this.abort = null;
             this.current = null;
           }
         }
@@ -377,13 +473,13 @@ export class JobRunner {
           await this.failExpiredJob(tx, job, cancel_requested);
           return { expiredSessionId: session_id };
         }
-        const [lease] = await tx.query<{ locked_until: string }>(
+        const [claim] = await tx.query<{ claimed_at: string; locked_until: string }>(
           `UPDATE jobs SET status = 'running', attempts = attempts + 1,
-                  locked_until = now() + make_interval(secs => $2) WHERE id = $1
-           RETURNING locked_until::text AS locked_until`,
+                  run_after = now(), locked_until = now() + make_interval(secs => $2) WHERE id = $1
+           RETURNING run_after::text AS claimed_at, locked_until::text AS locked_until`,
           [job.id, lockSeconds],
         );
-        return { job: { ...job, attempts: job.attempts + 1, locked_until: lease!.locked_until } };
+        return { job: { ...job, attempts: job.attempts + 1, claimedAt: claim!.claimed_at, locked_until: claim!.locked_until } };
       });
       if (!claimed) return null;
       if (claimed.job) return claimed.job;
@@ -438,6 +534,8 @@ export class JobRunner {
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
     // once, for a job that was stopped while it waited to be picked up again.
     const stop = new AbortController();
+    if (this.abort?.signal.aborted) stop.abort();
+    else this.abort?.signal.addEventListener("abort", () => stop.abort(), { once: true });
     const lookForStop = () =>
       this.db
         .query<{ cancel_requested: boolean }>("SELECT cancel_requested FROM jobs WHERE id = $1", [job.id])
@@ -447,13 +545,15 @@ export class JobRunner {
         .catch((err) => console.error(`[worker] could not check ${job.id} for a stop`, err));
     await lookForStop();
     const watch = setInterval(() => void lookForStop(), CANCEL_CHECK_MS);
-    const work = await mkdtemp(join(tmpdir(), "tapry-job-"));
+    let work: string | undefined;
     const started = Date.now();
     try {
+      const dir = await makeTemporaryDirectory("job");
+      work = dir;
       await withCancel(stop.signal, async () => {
         if (stop.signal.aborted) throw new CancelledError();
-        if (startedAt !== null) await this.processRecording(rec, work, job, startedAt);
-        else await this.transcribeRecording(rec, work, job);
+        if (startedAt !== null) await this.processRecording(rec, dir, job, startedAt);
+        else await this.transcribeRecording(rec, dir, job);
       });
       console.log(`[worker] ${job.type} ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s`);
     } catch (err) {
@@ -461,6 +561,7 @@ export class JobRunner {
         console.log(`[worker] skipped publication for stale processing attempt ${job.attempts} of ${job.id}`);
         return;
       }
+      if (this.shuttingDown) return;
       if (stop.signal.aborted) {
         // Stopped on purpose: no retry, and nothing is wrong with the recording.
         console.log(`[worker] ${job.type} ${job.id} for ${rec.id} stopped by the host after ${((Date.now() - started) / 1000).toFixed(1)} s`);
@@ -496,7 +597,7 @@ export class JobRunner {
     } finally {
       clearInterval(watch);
       await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1", [rec.id]).catch(() => {});
-      await rm(work, { recursive: true, force: true });
+      if (work) await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
     }
   }
@@ -701,6 +802,12 @@ export class JobRunner {
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow, startedAt: string) {
     const { outputs, skipped, filtersFailed } = await this.render(rec, work);
+    const discardUnpublished = async () => {
+      if (!outputs.length) return;
+      await this.storage.delete(outputs.map((o) => o.key))
+        .catch((err) => console.error("[worker] could not remove unpublished files:", String(err)));
+    };
+    try { throwIfCancelled(); } catch (err) { await discardUnpublished(); throw err; }
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean }>(
@@ -708,6 +815,7 @@ export class JobRunner {
          AND deleted_at IS NULL AND raw_deleted_at IS NULL FOR UPDATE`,
         [rec.id, startedAt],
       );
+      throwIfCancelled();
       if (!row) throw new ProcessingClaimLost();
       const [finished] = await tx.query(
         `UPDATE jobs SET status = 'done', finished_at = now(), error = NULL
@@ -768,12 +876,12 @@ export class JobRunner {
       }
       // Other software is told once the files are really there (not when they are about to be redone).
       if (!rerun) await emitWebhook(tx, rec.id, "recording.ready");
+      throwIfCancelled();
       return { replaced: old.map((o) => o.storage_key), rerun };
     }).catch(async (err) => {
-      if (!(err instanceof ProcessingClaimLost)) throw err;
+      if (!(err instanceof ProcessingClaimLost) && !(err instanceof CancelledError)) throw err;
       // Each attempt wrote fresh keys. The rejected attempt owns only these files.
-      await this.storage.delete(outputs.map((o) => o.key))
-        .catch((err) => console.error("[worker] could not remove unpublished files:", String(err)));
+      await discardUnpublished();
       throw err;
     });
     await this.removeReplaced(replaced);
@@ -799,7 +907,7 @@ export class JobRunner {
       const speaker = a.file_name.replace(AUDIO_SUFFIX, "");
       await this.progress(rec, { stage: "transcribing", done: i, total: audio.length, current: speaker });
       const path = join(work, `speaker-${i}.${a.file_name.split(".").pop()}`);
-      await this.storage.downloadTo(a.storage_key, path);
+      await this.storage.downloadTo(a.storage_key, path, currentCancelSignal());
       const { language, segments } = await transcribeAudio(path, { ...this.opts.whisper, ffmpeg: this.opts.ffmpeg });
       // The file name already holds the unique display name ("Sam (2) - audio.wav").
       speakers.push({ speaker, language, segments });
@@ -829,12 +937,15 @@ export class JobRunner {
       await writeFile(path, f.body);
       const id = newId("out");
       const key = `outputs/${rec.session_id}/${rec.id}/${id}.${f.name.split(".").pop()}`;
-      const bytes = await this.storage.uploadFrom(key, path, f.type);
+      throwIfCancelled();
+      const bytes = await this.storage.uploadFrom(key, path, f.type, currentCancelSignal());
       uploaded.push({ id, key, bytes, kind: "transcript" as const, fileName: f.name, contentType: f.type, durationMs: null });
     }
+    throwIfCancelled();
     const replaced = await this.db.transaction(async (tx) => {
       // The files were redone while this ran: this transcript is of the old audio, so go again.
       const stale = (await processedAt(tx, "FOR UPDATE")) !== audioFrom;
+      throwIfCancelled();
       const old = await tx.query<{ storage_key: string }>(
         "DELETE FROM outputs WHERE recording_id = $1 AND kind = 'transcript' RETURNING storage_key",
         [rec.id],
@@ -855,6 +966,7 @@ export class JobRunner {
         await queueNotes(tx, rec.id);
         this.kicked = true;
       }
+      throwIfCancelled();
       return old.map((o) => o.storage_key);
     });
     await this.removeReplaced(replaced);
@@ -872,21 +984,22 @@ export class JobRunner {
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       return;
     }
-    const work = await mkdtemp(join(tmpdir(), "tapry-clips-"));
+    let work = "";
     const srcExt = source.file_name.split(".").pop()!.toLowerCase();
     const kind = srcExt === "mp4" ? ("video" as const) : srcExt === "flac" ? ("flac" as const) : ("wav" as const);
     const ext = kind === "video" ? "mp4" : kind;
     const type = kind === "video" ? "video/mp4" : kind === "flac" ? "audio/flac" : "audio/wav";
     try {
+      work = await makeTemporaryDirectory("clips");
       const src = join(work, `source.${srcExt}`);
-      await this.storage.downloadTo(source.storage_key, src);
+      await this.storage.downloadTo(source.storage_key, src, currentCancelSignal());
       // Square and vertical clips are built from each person's own camera file; captions from the transcript.
       const people: string[] = [];
       if (kind === "video" && clips.some((c) => c.shape !== "wide")) {
         const videos = await this.db.query<{ id: string; storage_key: string }>("SELECT id, storage_key FROM outputs WHERE recording_id = $1 AND kind = 'video' ORDER BY file_name, id", [rec.id]);
         for (const v of videos) {
           const path = join(work, `person-${v.id}.mp4`);
-          await this.storage.downloadTo(v.storage_key, path);
+          await this.storage.downloadTo(v.storage_key, path, currentCancelSignal());
           people.push(path);
         }
       }
@@ -895,7 +1008,7 @@ export class JobRunner {
         const [vtt] = await this.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE recording_id = $1 AND kind = 'transcript' AND file_name = 'Transcript.vtt'", [rec.id]);
         if (vtt) {
           const path = join(work, "transcript.vtt");
-          await this.storage.downloadTo(vtt.storage_key, path);
+          await this.storage.downloadTo(vtt.storage_key, path, currentCancelSignal());
           cues = parseVtt(await readFile(path, "utf8"));
         }
       }
@@ -916,13 +1029,17 @@ export class JobRunner {
           await runFfmpeg(this.opts.ffmpeg, args, { timeoutMs: 10 * 60 * 1000 });
           const id = newId("out");
           const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
-          const bytes = await this.storage.uploadFrom(key, out, type);
+          throwIfCancelled();
+          const bytes = await this.storage.uploadFrom(key, out, type, currentCancelSignal());
+          throwIfCancelled();
           const kept = await this.db.transaction(async (tx) => {
             // Deleted while it was being cut: the file isn't wanted.
             const [still] = await tx.query("SELECT 1 FROM clips WHERE id = $1 FOR UPDATE", [clip.id]);
+            throwIfCancelled();
             if (!still) return false;
             await insertOutput(tx, rec.id, { id, key, bytes, kind: "clip", fileName: clipFileName({ startMs: Number(clip.start_ms), endMs: Number(clip.end_ms), title: clip.title, shape }, ext), contentType: type, durationMs: Number(clip.end_ms) - Number(clip.start_ms) });
             await tx.query("UPDATE clips SET status = 'ready', output_id = $2 WHERE id = $1", [clip.id, id]);
+            throwIfCancelled();
             return true;
           });
           if (!kept) await this.removeReplaced([key]);
@@ -934,6 +1051,7 @@ export class JobRunner {
       }
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
     } catch (err) {
+      if (this.shuttingDown) return;
       const again = job.attempts < (this.opts.maxAttempts ?? 3);
       console.error(`[worker] clip_recording ${job.id} attempt ${job.attempts} failed:`, String(err).slice(0, 300));
       await this.db.query(
@@ -942,7 +1060,7 @@ export class JobRunner {
       );
       if (!again) await this.db.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [rec.id]);
     } finally {
-      await rm(work, { recursive: true, force: true });
+      if (work) await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
     }
   }
@@ -1005,13 +1123,15 @@ export class JobRunner {
     }
     await this.db.query("UPDATE recordings SET notes = 'processing', notes_error = NULL WHERE id = $1", [rec.id]);
     this.opts.onChange?.(rec.session_id);
-    const work = await mkdtemp(join(tmpdir(), "tapry-notes-"));
+    let work = "";
     const started = Date.now();
     try {
+      work = await makeTemporaryDirectory("notes");
       // Checked by size before reading: a transcript too long for the model is never loaded.
       if (Number(source.bytes) > NOTES_MAX_CHARS * 4) throw new NotesError("too_long", false);
       const transcriptPath = join(work, "transcript.txt");
-      await this.storage.downloadTo(source.storage_key, transcriptPath);
+      await this.storage.downloadTo(source.storage_key, transcriptPath, currentCancelSignal());
+      throwIfCancelled();
       const written = await model.generate({
         title: `${rec.studio}${rec.number ? `, Recording ${rec.number}` : ""}`,
         transcript: await readFile(transcriptPath, "utf8"),
@@ -1022,12 +1142,15 @@ export class JobRunner {
       const id = newId("out");
       const key = `outputs/${rec.session_id}/${rec.id}/${id}.md`;
       const type = "text/markdown; charset=utf-8";
-      const bytes = await this.storage.uploadFrom(key, path, type);
+      throwIfCancelled();
+      const bytes = await this.storage.uploadFrom(key, path, type, currentCancelSignal());
+      throwIfCancelled();
       const replaced = await this.db.transaction(async (tx) => {
         const [now] = await tx.query<{ transcript: string; transcribed_at: string | null; deleted: boolean }>(
           "SELECT transcript, transcribed_at::text AS transcribed_at, deleted_at IS NOT NULL AS deleted FROM recordings WHERE id = $1 FOR UPDATE",
           [rec.id],
         );
+        throwIfCancelled();
         // Deleted, or its transcript was redone meanwhile: these notes are of something that is gone.
         if (!now || now.deleted || now.transcript !== "ready" || now.transcribed_at !== rec.transcribed_at) {
           await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
@@ -1037,11 +1160,13 @@ export class JobRunner {
         await insertOutput(tx, rec.id, { id, key, bytes, kind: "notes", fileName: NOTES_FILE, contentType: type, durationMs: null });
         await tx.query("UPDATE recordings SET notes = 'ready', notes_error = NULL WHERE id = $1", [rec.id]);
         await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
+        throwIfCancelled();
         return old.map((o) => o.storage_key);
       });
       await this.removeReplaced(replaced);
       console.log(`[worker] notes_recording ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s (${model.where} model)`);
     } catch (err) {
+      if (this.shuttingDown) return;
       // The reason by code only: an error's message could quote the transcript.
       const problem = err instanceof NotesError ? err : new NotesError("failed", true, err instanceof Error ? err.name : "unknown");
       const again = problem.retry && job.attempts < (this.opts.maxAttempts ?? 3);
@@ -1054,7 +1179,7 @@ export class JobRunner {
         await this.db.query("UPDATE recordings SET notes = 'failed', notes_error = $2 WHERE id = $1", [rec.id, NOTES_ERROR_TEXT[problem.code]]);
       }
     } finally {
-      await rm(work, { recursive: true, force: true });
+      if (work) await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
     }
   }
@@ -1118,11 +1243,13 @@ export class JobRunner {
       await mkdir(dir);
       const paths: string[] = [];
       for (const c of chunks) {
+        throwIfCancelled();
         const path = join(dir, `${String(c.seq).padStart(8, "0")}.chunk`);
-        await this.storage.downloadTo(c.storage_key, path);
+        await this.storage.downloadTo(c.storage_key, path, currentCancelSignal());
         paths.push(path);
       }
       const rawPath = join(work, `${trackId}.raw`);
+      throwIfCancelled();
       await concatChunks(paths, rawPath);
       await rm(dir, { recursive: true, force: true });
       return {
@@ -1146,6 +1273,7 @@ export class JobRunner {
           const { rawPath, hasGaps } = await collect(mask.id);
           collectedMasks.set(mask.id, hasGaps ? null : { rawPath, offsetMs: mask.started_at - rec.started_at });
         } catch (err) {
+          throwIfCancelled();
           console.error(`[worker] could not fetch a mask of ${rec.id}:`, String(err).slice(0, 300));
           collectedMasks.set(mask.id, null);
         }
@@ -1235,7 +1363,8 @@ export class JobRunner {
       const id = newId("out");
       const ext = f.path.split(".").pop();
       const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
-      const bytes = await this.storage.uploadFrom(key, f.path, f.contentType);
+      throwIfCancelled();
+      const bytes = await this.storage.uploadFrom(key, f.path, f.contentType, currentCancelSignal());
       if (bytes <= 0) throw new Error("Rendered export is empty");
       uploaded.push({ ...f, id, key, bytes });
     }
