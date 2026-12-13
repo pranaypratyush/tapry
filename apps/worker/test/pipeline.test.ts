@@ -303,6 +303,50 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     }
   });
 
+  it("exports combined AAC across a quiet lead-in and tone onset", async () => {
+    const rawPath = join(dir, "aac-onset.m4a");
+    const camera = join(dir, "aac-onset-camera.mp4");
+    const durationMs = 40_000;
+    const timeoutMs = 15_000;
+    await run(ffmpeg, [
+      "-y", "-nostdin", "-f", "lavfi", "-i", "sine=frequency=550:sample_rate=48000:samples_per_frame=480",
+      "-af", "volume='0.5*gte(t,10)*lt(t,20)':eval=frame", "-t", "40", "-c:a", "aac", rawPath,
+    ], { timeoutMs });
+    await run(ffmpeg, [
+      "-y", "-nostdin", "-f", "lavfi", "-i", "color=black:size=320x180:rate=30:duration=1",
+      "-an", "-c:v", "libx264", "-preset", "veryfast", camera,
+    ], { timeoutMs });
+
+    const skipped: SkippedTrack[] = [];
+    const outputs = await renderRecording([
+      { trackId: "trk_onset", participantId: "par_onset", participantName: "Ana", kind: "audio", rawPath, offsetMs: 0 },
+      { trackId: "trk_onset_camera", participantId: "par_onset", participantName: "Ana", kind: "video", rawPath: camera, offsetMs: 0 },
+    ], {
+      ffmpeg, ffprobe, workDir: join(dir, "aac-onset-render"), durationMs, timeoutMs,
+      videoQuality: "720p", font: null, loudness: PODCAST_LOUDNESS, onSkipped: (skip) => skipped.push(skip),
+    });
+
+    expect(skipped).toEqual([]);
+    expect(outputs.map((output) => output.fileName)).toEqual(["Ana - audio.wav", "Ana - video.mp4", "Combined.mp4"]);
+    const combined = outputs.find((output) => output.kind === "combined")!;
+    const stream = await run(ffprobe, [
+      "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate", "-of", "csv=p=0", combined.path,
+    ], { timeoutMs });
+    expect(stream.trim()).toBe("aac,48000");
+    expect(combined.durationMs).not.toBeNull();
+    expect(Math.abs(combined.durationMs! - durationMs)).toBeLessThanOrEqual(1000 / 30);
+    const decoded = join(dir, "aac-onset-decoded.wav");
+    await run(ffmpeg, [
+      "-y", "-nostdin", "-xerror", "-err_detect", "explode", "-i", combined.path,
+      "-map", "0:a:0", "-c:a", "pcm_s16le", decoded,
+    ], { timeoutMs });
+    const signal = samples(decoded);
+    expect(Math.abs(signal.length - 1_920_000)).toBeLessThanOrEqual(1024);
+    expect(peak(signal, 0, 9.8)).toBeLessThan(100);
+    expect(peak(signal, 10.25, 19.75)).toBeGreaterThan(2000);
+    expect(peak(signal, 20.2, 39.7)).toBeLessThan(100);
+  });
+
   it("levels everyone to podcast loudness, the video's sound and the combined mix too", async () => {
     // A quiet guest (about -32 LUFS), a louder host, and a guest whose mic was muted throughout.
     const quiet = join(dir, "quiet.webm");

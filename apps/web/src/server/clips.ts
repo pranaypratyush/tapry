@@ -127,11 +127,14 @@ export function clipFileName(clip: { startMs: number; endMs: number; title: stri
   return `Clip ${at(clip.startMs)}-${at(clip.endMs)}${title ? ` - ${title}` : ""}${shape}.${ext}`;
 }
 
+// Match the recording encoder to avoid the FFmpeg 9.1 stall after silence.
+const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "twoloop", "-b:a", "192k"];
+
 /** ffmpeg arguments that cut [startMs, endMs) out of a finished file, exact to the frame (it is re-encoded). */
 export function clipArgs(source: string, out: string, startMs: number, endMs: number, kind: "video" | "wav" | "flac"): string[] {
   const seconds = (ms: number) => (ms / 1000).toFixed(3);
   const base = ["-y", "-hide_banner", "-nostdin", "-ss", seconds(startMs), "-i", source, "-t", seconds(endMs - startMs)];
-  if (kind === "video") return [...base, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out];
+  if (kind === "video") return [...base, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...AAC_ARGS, "-movflags", "+faststart", out];
   return [...base, "-vn", "-c:a", kind === "flac" ? "flac" : "pcm_s16le", out];
 }
 
@@ -244,7 +247,7 @@ const filterPath = (path: string) => path.replace(/\\/g, "/").replace(/'/g, "'\\
 export function shapedClipArgs(o: { combined: string; people: string[]; out: string; startMs: number; endMs: number; shape: ClipShape; ass?: string | null; fps?: string }): string[] {
   const seconds = (ms: number) => (ms / 1000).toFixed(3);
   const cut = ["-ss", seconds(o.startMs), "-t", seconds(o.endMs - o.startMs)];
-  const encode = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", o.out];
+  const encode = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...AAC_ARGS, "-movflags", "+faststart", o.out];
   const captions = o.ass ? `ass='${filterPath(o.ass)}'` : "";
   if (o.shape === "wide") {
     return ["-y", "-hide_banner", "-nostdin", ...cut, "-i", o.combined, "-t", seconds(o.endMs - o.startMs), ...(captions ? ["-vf", captions] : []), ...encode];
