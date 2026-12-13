@@ -1,13 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { useCall, type CallState } from "../src/lib/client/call";
-import type { SessionTicket } from "@tapry/shared";
+import { NO_FILTERS, type SessionTicket } from "@tapry/shared";
 
 const fake = vi.hoisted(() => ({
   effects: [] as Array<() => void | (() => void)>,
   publish: vi.fn(),
   connect: vi.fn(),
   disconnect: vi.fn(),
-  statuses: [] as string[],
+  states: [] as CallState[],
+  note: vi.fn(),
 }));
 
 vi.mock("react", () => ({
@@ -18,7 +19,7 @@ vi.mock("react", () => ({
     let state = initial;
     return [state, (next: CallState | ((previous: CallState) => CallState)) => {
       state = typeof next === "function" ? next(state) : next;
-      fake.statuses.push(state.status);
+      fake.states.push(state);
     }];
   },
 }));
@@ -49,7 +50,7 @@ vi.mock("livekit-client", () => ({
 vi.mock("../src/lib/client/api", () => ({ apiFetch: async () => ({ enabled: true, url: "wss://test.local", token: "test" }) }));
 vi.mock("../src/lib/client/diag", () => ({
   deviceLine: () => "",
-  diagFor: () => () => {},
+  diagFor: () => fake.note,
   errorLine: String,
   isAppleWebKit: () => true,
   receivedVideoLine: vi.fn(),
@@ -63,13 +64,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   fake.effects = [];
-  fake.statuses = [];
+  fake.states = [];
+  fake.note.mockClear();
   fake.publish.mockClear();
   fake.connect.mockClear();
   fake.disconnect.mockClear();
 });
 
-it("keeps the microphone published when the Apple camera canvas cannot initialize", async () => {
+it.each([
+  { name: "without filters", filters: NO_FILTERS },
+  { name: "with background blur", filters: { ...NO_FILTERS, background: "blur" as const } },
+])("keeps the microphone published without cloning the Apple camera $name after canvas setup fails", async ({ filters }) => {
   vi.useFakeTimers();
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -94,6 +99,7 @@ it("keeps the microphone published when the Apple camera canvas cannot initializ
   vi.stubGlobal("window", { location: { search: "" } });
   vi.stubGlobal("navigator", { userAgent: "Safari", maxTouchPoints: 1 });
   vi.stubGlobal("MediaStream", class {});
+  vi.stubGlobal("CanvasRenderingContext2D", class {});
   const clone = { enabled: true, stop: vi.fn() };
   const mic = { enabled: true, readyState: "live", clone: () => clone };
   const cameraCopy = Object.assign(new EventTarget(), {
@@ -102,21 +108,23 @@ it("keeps the microphone published when the Apple camera canvas cannot initializ
     stop: vi.fn(),
   });
   const camera = Object.assign(new EventTarget(), {
-    ...cameraCopy, stop: vi.fn(), clone: () => cameraCopy,
+    ...cameraCopy, stop: vi.fn(), clone: vi.fn(() => cameraCopy),
   });
   const stream = { getAudioTracks: () => [mic], getVideoTracks: () => [camera] } as unknown as MediaStream;
-  useCall({ sessionId: "s", token: "test" } as SessionTicket, stream, true);
+  useCall({ sessionId: "s", token: "test" } as SessionTicket, stream, true, filters);
   const cleanup = fake.effects.map((effect) => effect());
   try {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(fake.connect).toHaveBeenCalledTimes(1);
-    expect(getContext).toHaveBeenCalledTimes(1);
-    expect(micAlreadyPublished).toEqual([true]);
-    expect(fake.publish.mock.calls.map(([source]) => source)).toEqual(["microphone", "camera"]);
-    expect(fake.publish.mock.calls[1]?.[1].mediaStreamTrack).toBe(cameraCopy);
+    expect(fake.publish.mock.calls.map(([source]) => source)).toEqual(["microphone"]);
+    expect(camera.clone).not.toHaveBeenCalled();
+    expect(getContext).toHaveBeenCalledTimes(3);
+    expect(micAlreadyPublished).toEqual([true, true, true]);
     expect(fake.disconnect).not.toHaveBeenCalled();
-    expect(fake.statuses).not.toContain("failed");
-    expect(fake.statuses.at(-1)).toBe("connected");
+    expect(clone.stop).not.toHaveBeenCalled();
+    expect(fake.states.map(({ status }) => status)).not.toContain("failed");
+    expect(fake.states.at(-1)).toMatchObject({ status: "connected", cameraUnavailable: true });
+    expect(fake.note).toHaveBeenCalledWith("call.video_given_up");
     expect(mounted.size).toBe(0);
     expect(camera.stop).not.toHaveBeenCalled();
   } finally {
