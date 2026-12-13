@@ -1,6 +1,6 @@
 import { splitStoredChunk } from "./chunk-slicing.js";
 import { isLockHeld, legacyTrackLockName, trackLockName } from "./locks.js";
-import { isTrackGone, type ChunkMeta, type ChunkStore, type ChunkTransport, type CompletedTrack, type StoredChunk, type TrackInfo } from "./types.js";
+import { isTrackGone, type ChunkMeta, type ChunkStore, type ChunkTransport, type CompletedTrack, type StoredChunk, type TrackInfo, type TrackKind } from "./types.js";
 
 export interface UploadProgress {
   /** Chunks waiting or uploading. */
