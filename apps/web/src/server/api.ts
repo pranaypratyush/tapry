@@ -811,7 +811,14 @@ function withSessionCookie(res: Response, req: Request, token: string, maxAge = 
 }
 
 async function parseBody<S extends z.ZodType>(req: Request, schema: S): Promise<z.infer<S>> {
-  return schema.parse(parseJson(await readJsonText(req)));
+  let text: string;
+  try {
+    text = await readJsonText(req);
+  } catch (err) {
+    if (isApiError(err)) throw err;
+    throw new ApiError(400, "invalid_json", "Request body must be JSON");
+  }
+  return schema.parse(parseJson(text));
 }
 
 const JSON_BODY_MAX_BYTES = 256 * 1024;

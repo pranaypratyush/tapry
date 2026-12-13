@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createServer, setup } from "./harness";
 
 const CAP = 256 * 1024;
@@ -22,6 +22,7 @@ describe("JSON request body limits", () => {
     } as RequestInit);
     const res = await t.api.createTrack(req, { sessionId: t.sessionId });
     expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ error: "too_large" });
     expect(cancelled).toBe(true);
     expect(pulls).toBeLessThan(10);
   });
@@ -39,7 +40,9 @@ describe("JSON request body limits", () => {
     const cookie = [...t.hostBrowser.jar].map(([key, value]) => `${key}=${value}`).join("; ");
     const request = (body: string) => new Request("https://app.test/api/process", { method: "POST", headers: { cookie }, body });
     const params = { studioId: t.studio.id, recordingId: t.recordingId };
-    expect((await t.api.processRecording(request(" ".repeat(CAP + 1)), params)).status).toBe(413);
+    const oversized = await t.api.processRecording(request(" ".repeat(CAP + 1)), params);
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toMatchObject({ error: "too_large" });
     expect((await t.api.processRecording(request("{"), params)).status).toBe(400);
   });
 
@@ -52,8 +55,33 @@ describe("JSON request body limits", () => {
       cancel() { cancelled = true; },
     });
     const req = new Request("https://app.test/api/billing/webhook", { method: "POST", body, duplex: "half" } as RequestInit);
-    expect((await t.api.billingWebhook(req, {})).status).toBe(413);
+    const res = await t.api.billingWebhook(req, {});
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ error: "too_large" });
     expect(cancelled).toBe(true);
+  });
+
+  it("returns invalid_json without logging when a JSON body stream fails", async () => {
+    const t = await setup();
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) controller.enqueue(new TextEncoder().encode('{"kind":'));
+        else controller.error(new Error("client disconnected"));
+      },
+    });
+    const req = new Request("https://app.test/api/sessions/x/tracks", {
+      method: "POST", headers: { authorization: `Bearer ${t.guest.token}` }, body, duplex: "half",
+    } as RequestInit);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await t.api.createTrack(req, { sessionId: t.sessionId });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_json" });
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
   });
 
 });
