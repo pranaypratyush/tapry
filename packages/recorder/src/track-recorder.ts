@@ -92,8 +92,22 @@ export class TrackRecorder {
       recorder.addEventListener("stop", () => resolve(this.finalize()), { once: true }),
     );
 
-    this.lastTs = startedAt;
+    // A provisional row protects crash recovery; update it before any chunk can upload.
+    const started = new Promise<void>((resolve, reject) => {
+      recorder.addEventListener("start", () => {
+        const actualStart = this.now();
+        this.info = { ...this.info!, startedAt: actualStart };
+        this.lastTs = actualStart;
+        const persisted = this.writes.then(async () => {
+          try { await store.putTrack(this.info!); }
+          catch (err) { this.opts.onError?.(err); }
+        });
+        this.writes = persisted;
+        void persisted.then(resolve, reject);
+      }, { once: true });
+    });
     recorder.start(this.opts.timesliceMs ?? 4000);
+    await started;
     } catch (err) {
       await this.writes;
       if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
