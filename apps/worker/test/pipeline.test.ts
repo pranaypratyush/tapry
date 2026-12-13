@@ -1,6 +1,6 @@
 // Runs against a real ffmpeg: set FFMPEG_PATH / FFPROBE_PATH, or have them on PATH.
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
@@ -505,6 +505,7 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     ];
     const outputs = await renderRecording(pieces, { ffmpeg, ffprobe, workDir: join(dir, "rejoin"), durationMs: 6000, videoQuality: "720p" });
     expect(outputs.map((o) => o.fileName)).toEqual(["Sam - audio.wav", "Sam - video.mp4", "Combined.mp4"]);
+    for (const piece of pieces) expect(existsSync(join(dir, "rejoin", `${piece.trackId}.part.${piece.kind === "audio" ? "wav" : "mp4"}`))).toBe(false);
     for (const o of outputs) expect(Math.abs(o.durationMs! - 6000), o.fileName).toBeLessThan(80);
 
     const audio = samples(outputs[0]!.path);

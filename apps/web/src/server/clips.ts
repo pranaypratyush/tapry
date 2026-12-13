@@ -64,6 +64,8 @@ export class ClipsService {
     if (captions && rec.transcript !== "ready") throw new ApiError(409, "no_transcript", "Captions come from the transcript, and this recording doesn't have one yet.");
     const clip: Clip = { id: newId("clp"), startMs, endMs, title: body.title ?? "", shape, captions, status: "queued", output: null };
     await this.db.transaction(async (tx) => {
+      // Serialize with the worker finishing its current snapshot.
+      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
       await tx.query("INSERT INTO clips (id, recording_id, start_ms, end_ms, title, shape, captions) VALUES ($1, $2, $3, $4, $5, $6, $7)", [clip.id, recordingId, startMs, endMs, clip.title, shape, captions]);
       await queueClips(tx, recordingId);
     });

@@ -195,6 +195,42 @@ describe("raw upload retention", () => {
     expect(await t.db.query("SELECT id FROM jobs WHERE recording_id = $1 AND type = 'purge_raw'", [t.recordingId])).toEqual([]);
   });
 
+  it("does not let a stale cancelled attempt change the new claim or its progress", { timeout: 15000 }, async () => {
+    await uploadTrack(["original"]);
+    await stop();
+    let arrived!: () => void;
+    const downloading = new Promise<void>((resolve) => { arrived = resolve; });
+    let resume!: () => void;
+    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    vi.spyOn(storage, "downloadTo").mockImplementationOnce(async () => {
+      arrived();
+      await blocked;
+      throw new Error("download failed after cancellation");
+    });
+    const run = new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+    await Promise.race([downloading, run.then(() => { throw new Error("worker stopped before download"); })]);
+    await t.db.query("UPDATE jobs SET attempts = attempts + 1, cancel_requested = true WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET progress = $2, processing = 'processing' WHERE id = $1", [t.recordingId, JSON.stringify({ stage: "new attempt" })]);
+    await delay(4000);
+    resume();
+    await run;
+    expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "running", attempts: 2 }]);
+    expect(await t.db.query("SELECT processing, progress FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ processing: "processing", progress: { stage: "new attempt" } }]);
+  });
+
+  it("does not start processing after originals are removed", async () => {
+    await uploadTrack(["original"]);
+    await stop();
+    const worker = new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" });
+    const internal = worker as unknown as { claim(): Promise<any>; startProcessing(id: string, job: any): Promise<unknown> };
+    const job = await internal.claim();
+    expect(job).toBeTruthy();
+    await t.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+    expect(await internal.startProcessing(t.recordingId, job)).toBeNull();
+    expect((await rec()).processing).toBe("queued");
+    expect(await t.db.query("SELECT status, locked_until, error FROM jobs WHERE id = $1", [job.id])).toEqual([{ status: "failed", locked_until: null, error: "originals removed" }]);
+  });
+
   it("resumes an interrupted deletion after the originals marker was committed", async () => {
     const trackId = await uploadTrack(["abc", "def"]);
     const output = await processed();

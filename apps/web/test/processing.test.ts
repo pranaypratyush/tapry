@@ -6,6 +6,7 @@ import { chunkStorageKey } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
+import * as workerInfo from "../src/server/worker-info";
 import { MIGRATIONS } from "../src/server/migrations";
 import { FakeStorage, setup, sha256 } from "./harness";
 
@@ -60,6 +61,57 @@ describe("recording processing", () => {
     }
     return trackId as string;
   }
+
+  it("fails before downloading media when scratch space is insufficient", async () => {
+    await uploadTrack([Buffer.from("media")]);
+    await stop();
+    const download = vi.spyOn(storage, "downloadTo");
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(1);
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+      expect(download).not.toHaveBeenCalled();
+      const [job] = await t.db.query<{ status: string; error: string }>("SELECT status, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      expect(job?.status).toBe("failed");
+      expect(job?.error).toMatch(/insufficient scratch space/i);
+    } finally {
+      space.mockRestore();
+      download.mockRestore();
+    }
+  });
+
+  async function largeVideoInputs() {
+    const first = await uploadTrack([Buffer.from("a")], { kind: "video" });
+    const second = await uploadTrack([Buffer.from("b")], { kind: "video" });
+    await t.db.query("UPDATE chunks SET bytes = 3600000000 WHERE track_id = ANY($1::text[])", [[first, second]]);
+    t.tick(3_600_000);
+    await stop();
+  }
+
+  it("accepts two one-hour cameras when 40 GB scratch is available", async () => {
+    await largeVideoInputs();
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(40_000_000_000);
+    const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("download reached"));
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+      expect(download).toHaveBeenCalled();
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
+
+  it("fails insufficient scratch on the first attempt with a host-visible size and path", async () => {
+    await largeVideoInputs();
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(10_000_000_000);
+    const download = vi.spyOn(storage, "downloadTo");
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+      expect(download).not.toHaveBeenCalled();
+      const [job] = await t.db.query<{ status: string; attempts: number }>("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      expect(job).toEqual({ status: "failed", attempts: 1 });
+      const [recording] = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body.recordings;
+      expect(recording.processing).toBe("failed");
+      expect(recording.processingError).toMatch(/(?:need|needed).*GiB.*(?:free|available).*GiB/i);
+      expect(recording.processingError).toContain(tmpdir());
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
 
   describe("when processing is queued", () => {
     it("waits for the last upload after Stop", async () => {
