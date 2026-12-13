@@ -44,6 +44,7 @@ export interface CallState {
 }
 
 const CALL_VIDEO = { width: 640, height: 360, frameRate: 24 };
+const CALL_TOKEN_TIMEOUT_MS = 10_000;
 
 /** What the call holds of this person: the published tracks, and the camera/mic copies behind them. */
 interface LocalTracks {
@@ -92,7 +93,9 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     if (!enabled) return;
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let current: Room | null = null;
+    let tokenRequest: AbortController | undefined;
+    type Attempt = { room?: Room; tracks: LocalTracks };
+    let current: Attempt | null = null;
     // What this device's call does, for the server's log (diag.ts): steps and errors, no media.
     const note = diagFor(ticket);
     noteRef.current = note;
@@ -111,7 +114,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     // moving (the tile then says "Picture interrupted"), so the log shows why.
     const heard = new Map<string, { times: number; decoded: number }>();
     const watchPictures = setInterval(() => {
-      const r = current;
+      const r = current?.room;
       if (!r || r.state !== ConnectionState.Connected) return;
       for (const p of r.remoteParticipants.values()) {
         const track = p.getTrackPublication(Track.Source.Camera)?.videoTrack as RemoteVideoTrack | undefined;
@@ -139,7 +142,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     };
 
     const snapshot = (r: Room) => {
-      if (cancelled) return;
+      if (cancelled || r !== current?.room) return;
       const peers = [...r.remoteParticipants.values()].map(toPeer);
       setState({
         status: statusOf(r.state),
@@ -149,23 +152,48 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       });
     };
 
+    const fetchToken = async () => {
+      const request = new AbortController();
+      tokenRequest = request;
+      const deadline = setTimeout(() => request.abort(), CALL_TOKEN_TIMEOUT_MS);
+      try {
+        return await apiFetch<CallToken>(`/sessions/${ticket.sessionId}/call-token`, {
+          body: {}, token: ticket.token, signal: request.signal,
+        });
+      } finally {
+        clearTimeout(deadline);
+        if (tokenRequest === request) tokenRequest = undefined;
+      }
+    };
+
+    const releaseTracks = (tracks: LocalTracks) => {
+      tracks.stopStats?.();
+      tracks.stopStats = undefined;
+      releasePicture(tracks);
+      tracks.mic?.stop();
+      tracks.cam?.stop();
+    };
+    const disconnect = (owner: Attempt) => {
+      owner.room?.removeAllListeners();
+      void owner.room?.disconnect().catch((err) => console.warn("[call] disconnect", err));
+      releaseTracks(owner.tracks);
+    };
+
     const connect = async (attempt: number) => {
       note("call.connecting", `attempt ${attempt + 1}`);
       setState((s) => ({ ...s, status: attempt === 0 ? "connecting" : "reconnecting" }));
       // Drop the previous room completely before joining again.
       const previous = current;
-      current = null;
-      room.current = null;
-      if (previous) {
-        previous.removeAllListeners();
-        stopLocalInputs(local.current);
-        void previous.disconnect();
-      }
       const tracks: LocalTracks = {};
+      const owner: Attempt = { tracks };
+      current = owner;
       local.current = tracks;
+      room.current = null;
+      const isCurrent = () => !cancelled && current === owner;
+      if (previous) disconnect(previous);
       try {
-        const t = await apiFetch<CallToken>(`/sessions/${ticket.sessionId}/call-token`, { body: {}, token: ticket.token });
-        if (cancelled) return;
+        const t = await fetchToken();
+        if (!isCurrent()) return;
         if (!t.enabled) {
           setState((s) => ({ ...s, status: "off" }));
           return;
@@ -174,7 +202,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         // visible (a hidden tab, a tile being moved), and a paused tile looks like a broken guest.
         // The call's pictures are one small 360p stream each, so there is little to save.
         const r = new Room({ adaptiveStream: false, dynacast: true, stopLocalTrackOnUnpublish: true });
-        current = r;
+        owner.room = r;
         room.current = r;
         const update = () => snapshot(r);
         for (const e of [
@@ -196,7 +224,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         }
         r.on(RoomEvent.ConnectionStateChanged, (s) => note("call.state", String(s)));
         r.on(RoomEvent.Disconnected, (reason) => {
-          if (cancelled || r !== current) return;
+          if (!isCurrent()) return;
           note("call.disconnected", `reason ${reason ?? "unknown"}`);
           snapshot(r);
           // LiveKit gave up reconnecting by itself: start over with a fresh token.
@@ -207,24 +235,33 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         // firewalls can still join (and for tests); normal visits never set it.
         const relayOnly = new URLSearchParams(window.location.search).get("relay") === "1";
         await r.connect(t.url, t.token, relayOnly ? { rtcConfig: { iceTransportPolicy: "relay" } } : undefined);
-        if (cancelled) return void r.disconnect();
+        if (!isCurrent()) {
+          await r.disconnect();
+          return;
+        }
         note("call.connected");
         await syncInputs(r, tracks, stream, () => wanted.current, note);
+        if (!isCurrent()) return;
         // Device recovery can happen while LiveKit is reconnecting on its own.
         r.on(RoomEvent.Reconnected, () => {
-          void syncInputs(r, tracks, stream, () => wanted.current, note).catch(reportInputError);
+          if (!isCurrent()) return;
+          void syncInputs(r, tracks, stream, () => wanted.current, note)
+            .catch(reportInputError)
+            .finally(() => { if (!isCurrent()) releaseTracks(tracks); });
         });
         // Sharing a screen when the call (re)connected: the others get it again.
         await publishScreen(r, tracks, sharing.current).catch((err) => console.warn("[call] screen", err));
-        if (cancelled) return stopLocalInputs(tracks);
+        if (!isCurrent()) return;
         snapshot(r);
       } catch (err) {
-        stopLocalInputs(tracks);
-        if (cancelled) return;
+        if (!isCurrent()) return;
+        releaseTracks(tracks);
         note("call.failed", errorLine(err));
         console.error("[call]", err);
         setState((s) => ({ ...s, status: "failed" }));
         retryLater(attempt + 1);
+      } finally {
+        if (!isCurrent()) releaseTracks(tracks);
       }
     };
     void connect(0);
@@ -232,14 +269,14 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     return () => {
       cancelled = true;
       clearTimeout(retry);
+      tokenRequest?.abort();
       note("call.left");
       clearInterval(watchPictures);
       camera?.removeEventListener("mute", onMute);
       camera?.removeEventListener("unmute", onUnmute);
       camera?.removeEventListener("ended", onEnded);
       document.removeEventListener("visibilitychange", onVisibility);
-      void current?.disconnect(); // stops the call clones only; the recording's tracks are untouched
-      stopLocalInputs(local.current);
+      if (current) disconnect(current);
       room.current = null;
       local.current = {};
     };
@@ -540,13 +577,6 @@ function releasePicture(local: LocalTracks) {
   // which is the recorder's and is never stopped here.
   local.cam?.stop();
   local.alwaysPicture = undefined;
-}
-
-function stopLocalInputs(local: LocalTracks) {
-  local.stopStats?.();
-  releasePicture(local);
-  local.mic?.stop();
-  local.cam?.stop();
 }
 
 const reportInputError = (err: unknown) => console.warn("[call] could not publish the replacement input", err);

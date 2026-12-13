@@ -404,6 +404,8 @@ export const diagBody = z.object({
 // ── Live session state (pushed over SSE, also returned by GET .../state) ─────
 
 export interface SessionState {
+  /** Snapshot order within a live server epoch. Optional for older servers. */
+  snapshot?: { epoch: string; version: number };
   /** `solo`: one person recording alone on a studio's solo link; they start and stop it themselves. */
   session: { id: string; studioId: string; status: "open" | "solo" | "ended" };
   /** The running recording, else the most recent one, else null. */

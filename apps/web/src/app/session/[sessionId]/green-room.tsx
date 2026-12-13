@@ -1,7 +1,7 @@
 "use client";
 
 import { useT } from "@/lib/i18n/client";
-import { checkStorage, requestPersistentStorage } from "@tapry/recorder";
+import { checkStorage, requestPersistentStorage, withDeadline } from "@tapry/recorder";
 import { NO_FILTERS, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, cn, Field, Notice, RecDot, Select } from "@/components/ui";
@@ -51,6 +51,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const [clock, setClock] = useState<ClockEstimate | null>(null);
   const [joining, setJoining] = useState(false);
   const [measuring, setMeasuring] = useState(true);
+  const [checkAttempt, setCheckAttempt] = useState(0);
   // How this person looks and sounds to the others and in the files; the stream opened here stays untouched.
   const [prefs, setPrefs] = useFilterPrefs();
   const filtersPanel = useFiltersPanel(false);
@@ -69,23 +70,23 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   }, [devices.audioOutputs, choice, setChoice]);
 
   useEffect(() => {
-    let cancelled = false;
+    const check = new AbortController();
     const base = browserChecks(currentBrowserEnv());
     setChecks(base);
+    setMeasuring(true);
     (async () => {
       const disk = await checkStorage().catch(() => null);
-      const est = await estimateClock(async () => (await apiFetch<{ serverTime: number }>("/time")).serverTime).catch(
-        () => null,
-      );
-      if (cancelled) return;
+      const est = await estimateClock(
+        () => withDeadline(3_000, async (signal) => (await apiFetch<{ serverTime: number }>("/time", { signal })).serverTime),
+        { signal: check.signal },
+      ).catch(() => null);
+      if (check.signal.aborted) return;
       setClock(est);
       setChecks([...base, storageCheck(disk?.freeBytes ?? null, disk?.ok ?? true), networkCheck(est?.rttMs ?? null)]);
       setMeasuring(false);
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    return () => check.abort();
+  }, [checkAttempt]);
 
   const [producer, setProducer] = useState(false);
   const [producerProblem, setProducerProblem] = useState(false);
@@ -195,8 +196,14 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
           <RecDot />
           {ticket.role === "host" ? t("gr.enter") : t("gr.join")}
         </Button>
-        {status === "live" && !clock ? (
-          <p className="-mt-1.5 text-center text-xs text-muted">{t("gr.checkingConnection")}</p>
+        {!clock ? (
+          measuring ? (
+            <p className="-mt-1.5 text-center text-xs text-muted">{t("gr.checkingConnection")}</p>
+          ) : (
+            <Button variant="secondary" className="w-full" onClick={() => setCheckAttempt((attempt) => attempt + 1)}>
+              {t("common.tryAgain")}
+            </Button>
+          )
         ) : (
           status === "live" &&
           level.state !== "good" && <p className="-mt-1.5 text-center text-xs text-muted">{t("gr.joinAnyway")}</p>

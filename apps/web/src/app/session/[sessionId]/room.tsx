@@ -27,7 +27,7 @@ import { eqAnimation, Icon, ICON } from "./icons";
 import { RecapEmail } from "./recap-email";
 import { buildConstraints } from "@/lib/media/media";
 import { watchInputRecovery } from "@/lib/media/recover-inputs";
-import { followSession, type ConnectionStatus } from "@/lib/client/session-events";
+import { followSession, latestSessionState, type ConnectionStatus } from "@/lib/client/session-events";
 import { FilterDot, type ReadyToJoin } from "./green-room";
 
 /**
@@ -88,7 +88,9 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs.filters, prefs.mirrorForOthers, ended]);
 
-  useEffect(() => followSession(ticket.sessionId, ticket.token, setState, setConnection), [ticket]);
+  useEffect(() => followSession(ticket.sessionId, ticket.token, (next) => {
+    setState((previous) => latestSessionState(previous, next, "events"));
+  }, setConnection), [ticket]);
   // Text messages: not for someone recording alone, who has nobody to write to.
   const chat = useChat(ticket, ticket.solo ? 0 : (state?.chatSeq ?? 0), chatPanel.open);
 
@@ -201,7 +203,8 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
     setBusy(true);
     setError(null);
     try {
-      setState(await apiFetch<SessionState>(`/sessions/${ticket.sessionId}${path}`, { body: {}, token: ticket.token }));
+      const next = await apiFetch<SessionState>(`/sessions/${ticket.sessionId}${path}`, { body: {}, token: ticket.token });
+      setState((previous) => latestSessionState(previous, next, "control"));
     } catch (err) {
       setError(err instanceof ApiRequestError ? err.message : "Something went wrong. Try again.");
     } finally {

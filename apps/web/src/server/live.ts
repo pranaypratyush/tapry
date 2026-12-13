@@ -1,4 +1,5 @@
 import { STALE_REPORT_MS, type ChatMessage, type diagBody, type QualityAlert, type SessionState, type TalkTime, type telemetryBody } from "@tapry/shared";
+import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
@@ -29,6 +30,13 @@ type Listener = (state: SessionState) => void;
  * LiveService so one hub can be shared by every LiveService in the process (see context.ts).
  */
 export class LiveHub {
+  private readonly epoch = randomUUID();
+  private version = 0;
+
+  nextSnapshot() {
+    return { epoch: this.epoch, version: ++this.version };
+  }
+
   readonly listeners = new Map<string, Set<Listener>>();
   readonly pending = new Map<string, ReturnType<typeof setTimeout>>();
   /** Latest quality report per session and participant. In memory: it only matters live. */
@@ -112,6 +120,8 @@ export class LiveService {
   }
 
   async state(sessionId: string): Promise<SessionState> {
+    // Take the version before reading: a slow read must not be newer because it finished last.
+    const snapshot = this.hub.nextSnapshot();
     const [session] = await this.db.query<{ id: string; studio_id: string; status: "open" | "solo" | "ended" }>(
       "SELECT id, studio_id, status FROM sessions WHERE id = $1",
       [sessionId],
@@ -145,6 +155,7 @@ export class LiveService {
         )
       : [];
     return {
+      snapshot,
       session: { id: session.id, studioId: session.studio_id, status: session.status },
       uploads: uploads.map((u) => ({
         participantId: u.participant_id,
