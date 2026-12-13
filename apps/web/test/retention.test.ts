@@ -227,7 +227,7 @@ describe("raw upload retention", () => {
     expect(job).toBeTruthy();
     await t.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
     expect(await internal.startProcessing(t.recordingId, job)).toBeNull();
-    expect((await rec()).processing).toBe("queued");
+    expect((await rec()).processing).toBe("failed");
     expect(await t.db.query("SELECT status, locked_until, error FROM jobs WHERE id = $1", [job.id])).toEqual([{ status: "failed", locked_until: null, error: "originals removed" }]);
   });
 

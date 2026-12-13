@@ -142,6 +142,35 @@ describe("recording processing", () => {
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
+  it("keeps a published revision downloadable when a late upload is refused for scratch space", async () => {
+    const trackId = await uploadTrack([Buffer.from("first")]);
+    t.tick(2000);
+    await stop();
+    await t.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE recording_id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processed_at = now(), published_media_version = media_version WHERE id = $1", [t.recordingId]);
+    const key = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
+    storage.put(key, "published audio", "audio/wav");
+    await t.db.query("INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('out_old', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 15)", [t.recordingId, key]);
+    const late = Buffer.from("late");
+    const meta = { bytes: late.length, sha256: sha256(late) };
+    const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
+    expect((await t.call(`${chunkPath}/upload-url`, { ...meta, mimeType: MIME })).status).toBe(200);
+    storage.put(chunkStorageKey(t.sessionId, trackId, 1), late);
+    expect((await t.call(`${chunkPath}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 })).status).toBe(200);
+    expect(await processing()).toBe("queued");
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(1);
+    try { await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain(); }
+    finally { space.mockRestore(); }
+    const [recording] = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body.recordings;
+    expect(recording).toMatchObject({ processing: "ready", revision: 1, processingError: expect.stringContaining("Insufficient scratch space") });
+    expect(recording.outputs).toEqual(expect.arrayContaining([expect.objectContaining({ id: "out_old" })]));
+    const cookie = [...t.hostBrowser.jar].map(([k, v]) => `${k}=${v}`).join("; ");
+    const zip = await t.fetchFor()(`https://app.test/api/studios/${t.studio.id}/recordings/${t.recordingId}/zip`, { headers: { host: "app.test", cookie } });
+    expect(zip.status).toBe(200);
+    await zip.body?.cancel();
+    expect(storage.objects.get(key)?.data.toString()).toBe("published audio");
+  });
+
   describe("when processing is queued", () => {
     it("waits for the last upload after Stop", async () => {
       const trackId = await uploadTrack([Buffer.from("a")], { complete: false });

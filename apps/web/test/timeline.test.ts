@@ -83,6 +83,13 @@ describe("processing timeline", () => {
     expect(states(noTranscript).at(-1)).toBe("transcript:failed");
   });
 
+  it("shows a reprocessing refusal while the previous files remain ready", () => {
+    const e = recording({ processing: "ready", processingError: "Insufficient scratch space", processedAt: T });
+    const files = timelineSteps(e, T, true).find((step) => step.key === "files")!;
+    expect(files.state).toBe("done");
+    expect(files.detail).toContain("Insufficient scratch space");
+  });
+
   it("spreads one job's stages over a single bar", () => {
     expect(describeProgress({ stage: "collecting", done: 0, total: 4, current: "Sam" })).toEqual({ text: "Collecting the uploads (Sam)", fraction: 0 });
     expect(describeProgress({ stage: "saving", done: 3, total: 6, current: null }).fraction).toBeCloseTo(0.95);
