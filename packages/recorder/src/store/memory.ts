@@ -2,6 +2,7 @@ import type { ChunkMeta, ChunkStore, StoredChunk, TrackInfo } from "../types.js"
 
 /** Non-durable store. For tests, and as a last resort when IndexedDB is unavailable. */
 export class MemoryChunkStore implements ChunkStore {
+  readonly volatile = true;
   private tracks = new Map<string, TrackInfo>();
   private chunks = new Map<string, StoredChunk>();
 

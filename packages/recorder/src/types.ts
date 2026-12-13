@@ -47,6 +47,8 @@ export type CompletedTrack = TrackInfo & { stoppedAt: number; lastSeq: number | 
 
 /** Durable local storage for chunks that are not yet confirmed by the server. */
 export interface ChunkStore {
+  /** True when stored chunks remain in this page's memory. */
+  readonly volatile?: boolean;
   putTrack(info: TrackInfo): Promise<void>;
   getTrack(sessionId: string, trackId: string): Promise<TrackInfo | undefined>;
   listTracks(): Promise<TrackInfo[]>;
