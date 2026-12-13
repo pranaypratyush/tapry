@@ -100,6 +100,17 @@ export class IndexedDBChunkStore implements ChunkStore {
     return promisify<ChunkMeta[]>(tx.objectStore(CHUNK_META).getAll(trackRange(sessionId, trackId)));
   }
 
+  async replaceFinalChunk(track: TrackInfo, original: StoredChunk, slices: StoredChunk[]) {
+    const tx = this.tx([TRACKS, CHUNK_META, CHUNK_DATA], "readwrite");
+    for (const { data, ...meta } of slices) {
+      const key = [meta.sessionId, meta.trackId, meta.seq];
+      tx.objectStore(CHUNK_DATA).put(data, key);
+      tx.objectStore(CHUNK_META).put(meta);
+    }
+    tx.objectStore(TRACKS).put({ ...track, lastSeq: original.seq + slices.length - 1 });
+    await done(tx);
+  }
+
   async deleteChunk(sessionId: string, trackId: string, seq: number) {
     const tx = this.tx([CHUNK_META, CHUNK_DATA], "readwrite");
     const key = [sessionId, trackId, seq];

@@ -1077,8 +1077,8 @@ export class JobRunner {
   }
 
   private async render(rec: RecordingRow, work: string) {
-    const tracks = await this.db.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown }>(
-      `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at,
+    const tracks = await this.db.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown; missing_count: number }>(
+      `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count,
               CASE WHEN r.apply_filters THEN t.filters END AS filters
        FROM tracks t JOIN recordings r ON r.id = t.recording_id JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask' AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)
@@ -1130,7 +1130,7 @@ export class JobRunner {
       await rm(dir, { recursive: true, force: true });
       return {
         rawPath,
-        hasGaps: chunks.some((c, n) => n > 0 && c.seq !== chunks[n - 1]!.seq + 1),
+        hasGaps: chunks.some((c, n) => n === 0 ? c.seq !== 0 : c.seq !== chunks[n - 1]!.seq + 1),
         endTs: chunks.reduce((end, c) => Math.max(end, c.end_ts), 0),
       };
     };
@@ -1181,7 +1181,7 @@ export class JobRunner {
         kind: t.kind,
         rawPath,
         offsetMs: t.started_at - rec.started_at,
-        hasGaps,
+        hasGaps: hasGaps || t.missing_count > 0,
         endOffsetMs: endTs - rec.started_at,
         ...(filters && { filters }),
         ...(mask && { mask }),

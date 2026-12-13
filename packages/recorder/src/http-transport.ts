@@ -1,3 +1,4 @@
+import { withDeadline } from "./deadline.js";
 import { TrackGoneError, type ChunkTransport, type CompletedTrack, type StoredChunk } from "./types.js";
 
 export interface HttpTransportOptions {
@@ -6,6 +7,10 @@ export interface HttpTransportOptions {
   /** Extra headers (auth) for API calls. Not sent to the presigned storage URL. */
   headers?: () => Record<string, string> | Promise<Record<string, string>>;
   fetch?: typeof fetch;
+  /** Test or deployment override; default 30 seconds. */
+  apiTimeoutMs?: number;
+  /** Override the size-based PUT timeout. */
+  putTimeoutMs?: number;
 }
 
 export class HttpError extends Error {
@@ -33,15 +38,17 @@ export function createHttpTransport(opts: HttpTransportOptions): ChunkTransport 
 
   const api = async <T>(path: string, body: unknown): Promise<T> => {
     const url = base + path;
-    const res = await doFetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...(await opts.headers?.()) },
-      body: JSON.stringify(body),
+    return withDeadline(opts.apiTimeoutMs ?? 30_000, async (signal) => {
+      const res = await doFetch(url, {
+        method: "POST", signal,
+        headers: { "content-type": "application/json", ...(await opts.headers?.()) },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 410) throw new TrackGoneError(`Track deleted on the server (${url})`);
+      if (!res.ok) throw new HttpError(res.status, url);
+      const text = await res.text();
+      return (text ? JSON.parse(text) : undefined) as T;
     });
-    if (res.status === 410) throw new TrackGoneError(`Track deleted on the server (${url})`);
-    if (!res.ok) throw new HttpError(res.status, url);
-    const text = await res.text();
-    return (text ? JSON.parse(text) : undefined) as T;
   };
 
   const trackPath = (s: string, t: string) => `/sessions/${encodeURIComponent(s)}/tracks/${encodeURIComponent(t)}`;
@@ -56,11 +63,11 @@ export function createHttpTransport(opts: HttpTransportOptions): ChunkTransport 
       );
       // A previous attempt got through but its response was lost.
       if ("committed" in target) return;
-      const put = await doFetch(target.url, {
-        method: "PUT",
+      const put = await withDeadline(opts.putTimeoutMs ?? Math.min(7_200_000, 30_000 + Math.ceil(chunk.bytes * 8 / 128_000 * 1000)), signal => doFetch(target.url, {
+        method: "PUT", signal,
         headers: { "content-type": mimeType, ...target.headers },
         body: chunk.data,
-      });
+      }));
       if (!put.ok) throw new HttpError(put.status, redact(target.url));
       await api(`${chunkPath}/commit`, {
         bytes: chunk.bytes,

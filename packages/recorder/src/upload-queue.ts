@@ -1,3 +1,4 @@
+import { splitStoredChunk } from "./chunk-slicing.js";
 import { isLockHeld, legacyTrackLockName, trackLockName } from "./locks.js";
 import { isTrackGone, type ChunkMeta, type ChunkStore, type ChunkTransport, type CompletedTrack, type StoredChunk, type TrackInfo } from "./types.js";
 
@@ -32,6 +33,8 @@ export interface UploadQueueOptions {
   /** Wall clock for retry scheduling (not the server clock). */
   now?: () => number;
   random?: () => number;
+  /** Maximum bytes held in capture writes or non-durable upload jobs. */
+  volatileBudgetBytes?: number;
 }
 
 interface ChunkJob {
@@ -40,6 +43,7 @@ interface ChunkJob {
   notBefore: number;
   /** Only set when the local store failed to persist this chunk. */
   memoryData?: ArrayBuffer;
+  volatileBytes?: number;
 }
 
 interface TrackJob {
@@ -78,6 +82,11 @@ export class UploadQueue {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private idleWaiters: Array<() => void> = [];
   private closed = false;
+  private volatileBytes = 0;
+  private volatileBudgetBytes: number;
+  private volatileWaiters = new Map<string, Array<() => void>>();
+  private recoveryPending = false;
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
   private onOnline = () => this.retryNow();
 
   constructor(opts: UploadQueueOptions) {
@@ -88,16 +97,28 @@ export class UploadQueue {
     this.retryMaxMs = opts.retryMaxMs ?? 30_000;
     this.now = opts.now ?? Date.now;
     this.random = opts.random ?? Math.random;
+    this.volatileBudgetBytes = opts.volatileBudgetBytes ?? 128 * 1024 * 1024;
     this.onProgress = opts.onProgress;
     globalThis.addEventListener?.("online", this.onOnline);
   }
 
+  /** Reserve emitted data before asynchronous persistence begins. */
+  reserveCapture(bytes: number): "ok" | "warning" | "full" {
+    this.volatileBytes += bytes;
+    return this.volatileBytes >= this.volatileBudgetBytes ? "full" :
+      this.volatileBytes >= this.volatileBudgetBytes * 0.75 ? "warning" : "ok";
+  }
+
+  releaseCapture(bytes: number) {
+    this.volatileBytes = Math.max(0, this.volatileBytes - bytes);
+  }
+
   /** Queue a chunk already in the store, or pass `memoryData` if storing it failed. */
-  enqueue(meta: ChunkMeta, memoryData?: ArrayBuffer) {
+  enqueue(meta: ChunkMeta, memoryData?: ArrayBuffer, volatileBytes = 0) {
     const key = chunkKey(meta);
     if (this.waiting.has(key) || this.uploading.has(key)) return;
     if (this.gone.has(trackKey(meta.sessionId, meta.trackId))) return;
-    this.waiting.set(key, { meta, attempts: 0, notBefore: 0, memoryData });
+    this.waiting.set(key, { meta, attempts: 0, notBefore: 0, memoryData, volatileBytes });
     this.pump();
   }
 
@@ -117,14 +138,37 @@ export class UploadQueue {
    * `only` picks the tracks this queue takes, when several queues share one store (for example
    * one for the recording and one for its helper tracks, so each reports its own progress).
    */
-  async resume(opts: { only?: (track: TrackInfo) => boolean } = {}) {
-    for (const track of await this.store.listTracks()) {
+  async resume(opts: { only?: (track: TrackInfo) => boolean; allowUnsafeRecovery?: boolean } = {}) {
+    if (typeof window !== "undefined" && !globalThis.navigator?.locks && !opts.allowUnsafeRecovery) {
+      throw new Error("Automatic recovery requires browser locks; pending recordings remain on this device.");
+    }
+    let failed = false;
+    let tracks: TrackInfo[];
+    try { tracks = await this.store.listTracks(); }
+    catch (err) { this.lastError = err; this.scheduleRecovery(opts); throw err; }
+    this.recoveryPending = true;
+    for (let track of tracks) {
+      try {
       if (opts.only && !opts.only(track)) continue;
       if (await isLockHeld(trackLockName(track.sessionId, track.trackId))) continue;
       if (await isLockHeld(legacyTrackLockName(track.sessionId, track.trackId))) continue;
       const key = trackKey(track.sessionId, track.trackId);
       this.mimeTypes.set(key, track.mimeType);
-      const chunks = await this.store.listChunks(track.sessionId, track.trackId);
+      let chunks = await this.store.listChunks(track.sessionId, track.trackId);
+      // Only the final sequence is safe to expand: later sequences may already be on the server.
+      const tail = chunks.at(-1);
+      if (tail && tail.bytes > 64 * 1024 * 1024 && track.stoppedAt !== undefined &&
+          track.lastSeq === tail.seq && this.store.replaceFinalChunk) {
+        try {
+          const original = await this.store.getChunk(track.sessionId, track.trackId, tail.seq);
+          if (original && original.data.byteLength === tail.bytes) {
+            const slices = splitStoredChunk(original);
+            await this.store.replaceFinalChunk(track, original, slices);
+            track = { ...track, lastSeq: tail.seq + slices.length - 1 };
+            chunks = await this.store.listChunks(track.sessionId, track.trackId);
+          }
+        } catch (err) { this.lastError = err; }
+      }
       for (const meta of chunks) this.enqueue(meta);
 
       if (track.stoppedAt !== undefined) {
@@ -140,13 +184,41 @@ export class UploadQueue {
         await this.store.putTrack(info);
         this.finishTrack(info);
       }
+      } catch (err) { failed = true; this.lastError = err; }
     }
+    if (failed) this.scheduleRecovery(opts);
+    else { this.recoveryPending = false; clearTimeout(this.recoveryTimer); this.pump(); }
+  }
+
+  private scheduleRecovery(opts: { only?: (track: TrackInfo) => boolean; allowUnsafeRecovery?: boolean }) {
+    this.recoveryPending = true;
+    clearTimeout(this.recoveryTimer);
+    if (!this.closed) this.recoveryTimer = setTimeout(() => { void this.resume(opts).catch(() => {}); }, this.retryBaseMs);
+    this.pump();
+  }
+
+  /** Keep the recorder's ownership until all non-durable chunks have left memory. */
+  whenVolatileDrained(sessionId: string, trackId: string): Promise<void> {
+    const key = trackKey(sessionId, trackId);
+    if (!this.hasVolatileFor(key)) return Promise.resolve();
+    return new Promise(resolve => this.volatileWaiters.set(key, [...(this.volatileWaiters.get(key) ?? []), resolve]));
+  }
+
+  private hasVolatileFor(key: string) {
+    const prefix = key + "\u0000";
+    return [...this.waiting, ...this.uploading].some(([k, j]) => k.startsWith(prefix) && (j.volatileBytes ?? 0) > 0);
+  }
+
+  private notifyVolatile(key: string) {
+    if (this.hasVolatileFor(key)) return;
+    for (const resolve of this.volatileWaiters.get(key) ?? []) resolve();
+    this.volatileWaiters.delete(key);
   }
 
   /** Skip backoff and retry everything now (called automatically on the `online` event). */
   retryNow() {
-    for (const job of this.waiting.values()) job.notBefore = 0;
-    for (const job of this.tracksWaiting.values()) job.notBefore = 0;
+    for (const job of this.waiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
+    for (const job of this.tracksWaiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
     this.pump();
   }
 
@@ -169,7 +241,7 @@ export class UploadQueue {
       uploadedChunks: this.uploadedChunks,
       uploadedBytes: this.uploadedBytes,
       oldestPendingTs,
-      pendingTracks: this.tracksWaiting.size + this.tracksCompleting.size,
+      pendingTracks: this.tracksWaiting.size + this.tracksCompleting.size + (this.recoveryPending ? 1 : 0),
       lastError: this.lastError,
       refusedSince: this.refusedSince,
       idle: this.isIdle(),
@@ -179,6 +251,7 @@ export class UploadQueue {
   close() {
     this.closed = true;
     clearTimeout(this.timer);
+    clearTimeout(this.recoveryTimer);
     globalThis.removeEventListener?.("online", this.onOnline);
   }
 
@@ -224,7 +297,9 @@ export class UploadQueue {
         this.uploadedBytes += chunk.bytes;
         this.refusedSince = null;
         if (!job.memoryData) await this.deleteQuietly(sessionId, trackId, seq);
+        this.releaseCapture(job.volatileBytes ?? 0);
       }
+      else this.releaseCapture(job.volatileBytes ?? 0);
       // No chunk: another tab's recovery already uploaded and deleted it.
       this.uploading.delete(key);
     } catch (err) {
@@ -234,9 +309,12 @@ export class UploadQueue {
         this.lastError = err;
         // An answer that says no (a status code), as opposed to no answer at all (offline).
         if (isRefusal(err)) this.refusedSince ??= this.now();
-        this.waiting.set(key, this.backoff(job));
+        // 413 cannot succeed by retrying identical bytes. Retain the local chunk and block completion.
+        this.waiting.set(key, (err as { status?: unknown } | null)?.status === 413
+          ? { ...job, notBefore: Infinity } : this.backoff(job));
       }
     }
+    this.notifyVolatile(trackKey(sessionId, trackId));
     this.pump();
   }
 
@@ -261,8 +339,9 @@ export class UploadQueue {
   private async dropTrack(sessionId: string, trackId: string) {
     const key = trackKey(sessionId, trackId);
     this.gone.add(key);
-    for (const k of [...this.waiting.keys()]) if (k.startsWith(key + "\u0000")) this.waiting.delete(k);
+    for (const [k, job] of this.waiting) if (k.startsWith(key + "\u0000")) { this.releaseCapture(job.volatileBytes ?? 0); this.waiting.delete(k); }
     this.tracksWaiting.delete(key);
+    this.notifyVolatile(key);
     // If this fails, the next page load finds the track again and the server says 410 again.
     await this.store.deleteTrack(sessionId, trackId).catch((err) => (this.lastError = err));
   }
@@ -308,6 +387,7 @@ export class UploadQueue {
 
   private isIdle() {
     return (
+      !this.recoveryPending &&
       this.waiting.size === 0 &&
       this.uploading.size === 0 &&
       this.tracksWaiting.size === 0 &&

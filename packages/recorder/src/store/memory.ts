@@ -2,6 +2,7 @@ import type { ChunkMeta, ChunkStore, StoredChunk, TrackInfo } from "../types.js"
 
 /** Non-durable store. For tests, and as a last resort when IndexedDB is unavailable. */
 export class MemoryChunkStore implements ChunkStore {
+  readonly volatile = true;
   private tracks = new Map<string, TrackInfo>();
   private chunks = new Map<string, StoredChunk>();
 
@@ -38,6 +39,11 @@ export class MemoryChunkStore implements ChunkStore {
     const out: ChunkMeta[] = [];
     for (const [k, { data: _data, ...meta }] of this.chunks) if (k.startsWith(prefix)) out.push(meta);
     return out.sort((a, b) => a.seq - b.seq);
+  }
+
+  async replaceFinalChunk(track: TrackInfo, original: StoredChunk, slices: StoredChunk[]) {
+    for (const slice of slices) this.chunks.set(chunkKey(slice.sessionId, slice.trackId, slice.seq), { ...slice });
+    this.tracks.set(trackKey(track.sessionId, track.trackId), { ...track, lastSeq: original.seq + slices.length - 1 });
   }
 
   async deleteChunk(sessionId: string, trackId: string, seq: number) {

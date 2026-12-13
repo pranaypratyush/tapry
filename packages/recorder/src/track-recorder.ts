@@ -1,3 +1,4 @@
+import { CHUNK_SLICE_BYTES } from "./chunk-slicing.js";
 import { pickMimeType } from "./codecs.js";
 import { holdLock, trackLockName } from "./locks.js";
 import type { ChunkMeta, ChunkStore, CompletedTrack, TrackInfo, TrackKind } from "./types.js";
@@ -55,6 +56,7 @@ export class TrackRecorder {
   private watchdog?: ReturnType<typeof setInterval>;
   private lastDataAt = 0;
   private stalled = false;
+  private capacityWarned = false;
 
   constructor(opts: TrackRecorderOptions) {
     this.opts = opts;
@@ -77,6 +79,7 @@ export class TrackRecorder {
       throw err;
     }
 
+    try {
     const recorder = new MR(stream, {
       mimeType: this.mimeType,
       videoBitsPerSecond: this.opts.videoBitsPerSecond,
@@ -91,6 +94,13 @@ export class TrackRecorder {
 
     this.lastTs = startedAt;
     recorder.start(this.opts.timesliceMs ?? 4000);
+    } catch (err) {
+      await this.writes;
+      if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
+      this.releaseLock();
+      this.finished = undefined;
+      throw err;
+    }
     this.state = "recording";
     this.lastDataAt = this.now();
     const stallMs = this.opts.stallMs ?? 15_000;
@@ -123,16 +133,29 @@ export class TrackRecorder {
       this.stalled = false;
       this.opts.onRecovered?.();
     }
-    const meta: ChunkMeta = {
-      sessionId: this.opts.sessionId,
-      trackId: this.opts.trackId,
-      seq: this.seq++,
-      startTs: this.lastTs,
-      endTs,
-      bytes: blob.size,
-    };
+    const capacity = this.opts.queue.reserveCapture(blob.size);
+    const startTs = this.lastTs;
+    for (let offset = 0; offset < blob.size; offset += CHUNK_SLICE_BYTES) {
+      const end = Math.min(offset + CHUNK_SLICE_BYTES, blob.size);
+      const part = blob.slice(offset, end);
+      const meta: ChunkMeta = {
+        sessionId: this.opts.sessionId, trackId: this.opts.trackId, seq: this.seq++,
+        startTs: startTs + Math.round((endTs - startTs) * offset / blob.size),
+        endTs: startTs + Math.round((endTs - startTs) * end / blob.size),
+        bytes: part.size,
+      };
+      this.writes = this.writes.then(() => this.persist(meta, part));
+    }
     this.lastTs = endTs;
-    this.writes = this.writes.then(() => this.persist(meta, blob));
+    if (capacity === "warning" && !this.capacityWarned) {
+      this.capacityWarned = true;
+      this.opts.onError?.(new Error("This device is running low on recording space. Recording may stop if data cannot be saved or uploaded."));
+    }
+    if (capacity === "full" && this.state === "recording") {
+      this.opts.onError?.(new CaptureCapacityError());
+      this.state = "stopping";
+      this.recorder!.stop();
+    }
   }
 
   private async persist(meta: ChunkMeta, blob: Blob) {
@@ -141,17 +164,19 @@ export class TrackRecorder {
     try {
       data = await blob.arrayBuffer();
     } catch (err) {
+      queue.releaseCapture(meta.bytes);
       onError?.(new ChunkLostError(meta, err));
       return;
     }
     try {
       await store.putChunk(meta, data);
-      queue.enqueue(meta);
+      if (store.volatile) queue.enqueue(meta, undefined, meta.bytes);
+      else { queue.releaseCapture(meta.bytes); queue.enqueue(meta); }
     } catch (err) {
       // Disk full or storage evicted. Keep the chunk in memory and upload it
       // from there; it is lost only if the tab also dies before the upload.
       onError?.(new ChunkNotPersistedError(meta, err));
-      queue.enqueue(meta, data);
+      queue.enqueue(meta, data, meta.bytes);
     }
   }
 
@@ -171,7 +196,7 @@ export class TrackRecorder {
       this.opts.onError?.(err);
     }
     this.opts.queue.finishTrack(info);
-    this.releaseLock();
+    void this.opts.queue.whenVolatileDrained(info.sessionId, info.trackId).then(this.releaseLock);
     this.state = "stopped";
     if (unexpected) this.opts.onUnexpectedStop?.();
     return info;
@@ -200,4 +225,9 @@ export class ChunkLostError extends Error {
   ) {
     super(`Chunk ${chunk.seq} of track ${chunk.trackId} could not be read from MediaRecorder`);
   }
+}
+
+/** Capture stopped before its unsaved backlog could grow without bound. */
+export class CaptureCapacityError extends Error {
+  constructor() { super("Recording stopped because this device could not save or upload data fast enough. Existing data will keep uploading."); }
 }

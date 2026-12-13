@@ -267,7 +267,7 @@ function PeopleProgress({ recording: e }: { recording: Recording }) {
         const done = x.tracks > 0 && x.completeTracks === x.tracks;
         const recording = e.status === "recording";
         // The size goes under the name, not in the label: on a phone the label would push the name out.
-        const label = recording ? "Recording" : done ? "Received ✓" : "Still arriving";
+        const label = (x.missingTracks ?? 0) > 0 ? "Missing recorded chunks" : recording ? "Recording" : done ? "Received ✓" : "Still arriving";
         const size = `${formatBytes(x.bytes)}${recording ? " sent" : done ? "" : " so far"}`;
         return (
           <div key={x.participantId} className="-mt-px flex flex-col gap-2.5 border-t border-divider px-3.5 py-[13px]">

@@ -131,10 +131,11 @@ export class LiveService {
       [sessionId],
     );
     const uploads = recording
-      ? await this.db.query<{ participant_id: string; tracks: number; complete_tracks: number; bytes: number }>(
+      ? await this.db.query<{ participant_id: string; tracks: number; complete_tracks: number; missing_tracks: number; bytes: number }>(
           `SELECT t.participant_id,
                   count(DISTINCT t.id)::int AS tracks,
-                  count(DISTINCT t.id) FILTER (WHERE t.status <> 'recording')::int AS complete_tracks,
+                  count(DISTINCT t.id) FILTER (WHERE t.status <> 'recording' AND coalesce(cardinality(t.missing_seqs), 0) = 0)::int AS complete_tracks,
+                  count(DISTINCT t.id) FILTER (WHERE coalesce(cardinality(t.missing_seqs), 0) > 0)::int AS missing_tracks,
                   coalesce(sum(c.bytes), 0)::bigint AS bytes
            FROM tracks t LEFT JOIN chunks c ON c.track_id = t.id
            WHERE t.recording_id = $1 AND t.kind <> 'mask'
@@ -148,6 +149,7 @@ export class LiveService {
         participantId: u.participant_id,
         tracks: u.tracks,
         completeTracks: u.complete_tracks,
+        ...(u.missing_tracks > 0 ? { missingTracks: u.missing_tracks } : {}),
         bytes: u.bytes,
       })),
       recording: recording
