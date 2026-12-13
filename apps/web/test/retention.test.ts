@@ -251,6 +251,23 @@ describe("raw upload retention", () => {
     expect(storage.objects.get(key)?.data.toString()).toBe(late);
   });
 
+  it("retires a queued raw purge when a rerender is refused", async () => {
+    const trackId = await uploadTrack(["first"]);
+    await processed("present", false);
+    await t.db.query("INSERT INTO jobs (id, type, recording_id, run_after) VALUES ('job_raw_pending', 'purge_raw', $1, now() + interval '1 day')", [t.recordingId]);
+    const late = "late";
+    const meta = { bytes: late.length, sha256: sha256(late), mimeType: MIME };
+    const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
+    await expectOk(t.call(`${chunkPath}/upload-url`, meta));
+    storage.put(chunkStorageKey(t.sessionId, trackId, 1), late);
+    await expectOk(t.call(`${chunkPath}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 }));
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(1);
+    try { await runner().drain(); } finally { space.mockRestore(); }
+    expect((await rec()).processing).toBe("ready");
+    expect(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw_pending'")).toEqual([{ status: "done", error: "kept: re-render refused" }]);
+    expect(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 1))).toBe(true);
+  });
+
   it("keeps originals when newer media is not in a ready revision", async () => {
     const trackId = await uploadTrack(["first"]);
     await processed();
