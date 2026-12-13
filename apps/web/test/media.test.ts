@@ -200,4 +200,26 @@ describe("estimateClock", () => {
     );
     expect(result).toEqual({ offsetMs: 5000, rttMs: 20, samples: 3 });
   });
+
+  it("retains good clock samples after a failed request and can retry an offline batch", async () => {
+    let now = 1000;
+    const runs = [80, 20, 50, null, 40];
+    const result = await estimateClock(async () => {
+      const rtt = runs.shift();
+      if (rtt == null) throw new Error("offline");
+      now += rtt;
+      return now - rtt / 2 + 5000;
+    }, { now: () => now });
+    expect(result).toEqual({ offsetMs: 5000, rttMs: 20, samples: 4 });
+    expect(runs).toEqual([]);
+
+    let online = false;
+    const fetchTime = async () => {
+      if (!online) throw new Error("offline");
+      return now + 5000;
+    };
+    await expect(estimateClock(fetchTime, { now: () => now })).rejects.toThrow("Could not get a clock sample");
+    online = true;
+    await expect(estimateClock(fetchTime, { now: () => now })).resolves.toMatchObject({ offsetMs: 5000, samples: 5 });
+  });
 });

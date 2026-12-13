@@ -22,19 +22,24 @@ export interface ClockEstimate {
  */
 export async function estimateClock(
   fetchServerTime: () => Promise<number>,
-  opts: { samples?: number; now?: () => number } = {},
+  opts: { samples?: number; now?: () => number; signal?: AbortSignal } = {},
 ): Promise<ClockEstimate> {
   const now = opts.now ?? localNow;
   const n = opts.samples ?? 5;
   let best: { rtt: number; offset: number } | null = null;
+  let samples = 0;
   for (let i = 0; i < n; i++) {
+    if (opts.signal?.aborted) throw opts.signal.reason;
     const t0 = now();
-    const server = await fetchServerTime();
+    const server = await fetchServerTime().catch(() => NaN);
+    if (!Number.isFinite(server)) continue;
     const t1 = now();
     const rtt = t1 - t0;
     const offset = server - (t0 + rtt / 2);
+    samples++;
     if (!best || rtt < best.rtt) best = { rtt, offset };
   }
-  if (!best) throw new Error("estimateClock needs at least one sample");
-  return { offsetMs: Math.round(best.offset), rttMs: Math.round(best.rtt), samples: n };
+  if (opts.signal?.aborted) throw opts.signal.reason;
+  if (!best) throw new Error("Could not get a clock sample");
+  return { offsetMs: Math.round(best.offset), rttMs: Math.round(best.rtt), samples };
 }
