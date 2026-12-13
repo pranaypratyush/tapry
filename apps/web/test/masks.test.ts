@@ -176,13 +176,6 @@ describe("mask tracks", () => {
       await stop();
       // The wait ran out and the files were made without it.
       await t.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE recording_id = $1", [t.recordingId]);
-      const combined = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
-      storage.put(combined, "processed mix");
-      await t.db.query(
-        `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes)
-         VALUES ('out_mix', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 13)`,
-        [t.recordingId, combined],
-      );
       await t.db.query("UPDATE recordings SET processing = 'ready' WHERE id = $1", [t.recordingId]);
       await complete(mask);
       expect((await summary()).processing).toBe("queued");
@@ -218,6 +211,13 @@ describe("mask tracks", () => {
       const mask = await upload("mask", bytes(1000), { complete: false });
       await stop();
       await t.db.query("DELETE FROM jobs");
+      const combined = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
+      storage.put(combined, "processed mix");
+      await t.db.query(
+        `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes)
+         VALUES ('out_mix', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 13)`,
+        [t.recordingId, combined],
+      );
       await t.db.query("UPDATE recordings SET processing = 'ready' WHERE id = $1", [t.recordingId]);
       await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
       await new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 1 }).drain();
