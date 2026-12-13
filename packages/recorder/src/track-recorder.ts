@@ -79,6 +79,7 @@ export class TrackRecorder {
       throw err;
     }
 
+    try {
     const recorder = new MR(stream, {
       mimeType: this.mimeType,
       videoBitsPerSecond: this.opts.videoBitsPerSecond,
@@ -93,6 +94,13 @@ export class TrackRecorder {
 
     this.lastTs = startedAt;
     recorder.start(this.opts.timesliceMs ?? 4000);
+    } catch (err) {
+      await this.writes;
+      if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
+      this.releaseLock();
+      this.finished = undefined;
+      throw err;
+    }
     this.state = "recording";
     this.lastDataAt = this.now();
     const stallMs = this.opts.stallMs ?? 15_000;
