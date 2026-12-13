@@ -3,6 +3,7 @@
 import { videoTier, type VideoQuality } from "@tapry/shared";
 import {
   createHttpTransport,
+  withDeadline,
   IndexedDBChunkStore,
   MemoryChunkStore,
   pickMimeType,
@@ -80,13 +81,16 @@ class AppTransport implements ChunkTransport {
   private async post(info: TrackInfo, path: string, body: unknown) {
     const { sessionId } = info;
     const token = uploadToken(loadTicket(sessionId), info);
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
+    await withDeadline(30_000, async (signal) => {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}${path}`, {
+        method: "POST", signal,
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 410) throw new TrackGoneError("The host deleted this recording");
+      if (!res.ok) throw new Error(`register track → ${res.status}`);
+      await res.text();
     });
-    if (res.status === 410) throw new TrackGoneError("The host deleted this recording");
-    if (!res.ok) throw new Error(`register track → ${res.status}`);
   }
 }
 
