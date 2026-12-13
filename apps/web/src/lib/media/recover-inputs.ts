@@ -1,6 +1,8 @@
 import { withoutDeviceIds } from "./media";
 
 const RETRY_MS = 3_000;
+const MAX_RETRY_MS = 30_000;
+const MAX_REACQUIRES_PER_TAKE = 3;
 const TEMPORARY_ERRORS = new Set(["NotReadableError", "AbortError", "NotFoundError", "OverconstrainedError"]);
 
 /** Reacquire only a track that ended. The room keeps ownership of the capture stream. */
@@ -10,11 +12,16 @@ export function watchInputRecovery(
   constraints: MediaStreamConstraints,
   onReplacement: () => void,
   onError: (error: unknown) => void,
+  recordingId: string | null = null,
 ) {
   const watched = new Map<MediaStreamTrack, () => void>();
   const pending = new Set<MediaStreamTrack>();
   const retryAfterPending = new Set<MediaStreamTrack>();
   const timers = new Map<MediaStreamTrack, ReturnType<typeof setTimeout>>();
+  const attempts = {
+    audio: { count: 0, nextAt: 0, limitReported: false },
+    video: { count: 0, nextAt: 0, limitReported: false },
+  };
   let disposed = false;
 
   const replace = async (old: MediaStreamTrack) => {
@@ -22,18 +29,38 @@ export function watchInputRecovery(
     const kind = old.kind === "audio" ? "audio" : "video";
     const requested = constraints[kind];
     if (!requested) return;
+    const budget = attempts[kind];
+    if (recordingId && budget.count >= MAX_REACQUIRES_PER_TAKE) {
+      if (!budget.limitReported) {
+        budget.limitReported = true;
+        onError(new Error(`The ${kind === "audio" ? "microphone" : "camera"} could not stay connected. Check the device before the next take.`));
+      }
+      return;
+    }
+    const wait = budget.nextAt - Date.now();
+    if (wait > 0) {
+      if (!timers.has(old)) {
+        timers.set(old, setTimeout(() => {
+          timers.delete(old);
+          void replace(old);
+        }, wait));
+      }
+      return;
+    }
     const request = { audio: false, video: false, [kind]: requested };
     clearTimeout(timers.get(old));
     timers.delete(old);
     pending.add(old);
+    const retryMs = Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** budget.count);
+    budget.count++;
+    let retry = false;
     try {
-      let captured: MediaStream;
-      try {
-        captured = await devices.getUserMedia(request);
-      } catch (error) {
-        if (disposed || !["NotFoundError", "OverconstrainedError"].includes((error as Error)?.name)) throw error;
-        captured = await devices.getUserMedia(withoutDeviceIds(request));
-      }
+      const captured = await devices.getUserMedia(request)
+        .catch((error: unknown) => {
+          if (disposed || !["NotFoundError", "OverconstrainedError"].includes((error as Error)?.name)) throw error;
+          return devices.getUserMedia(withoutDeviceIds(request));
+        })
+        .finally(() => { budget.nextAt = Date.now() + retryMs; });
       const replacement = captured.getTracks().find((track) => track.kind === kind && track.readyState === "live");
       for (const track of captured.getTracks()) {
         if (track !== replacement) track.stop();
@@ -55,13 +82,12 @@ export function watchInputRecovery(
       if (!disposed && watched.has(old)) {
         onError(error);
         // A phone interruption can end without a devicechange or visibilitychange event.
-        if (TEMPORARY_ERRORS.has((error as Error)?.name)) {
-          timers.set(old, setTimeout(() => void replace(old), RETRY_MS));
-        }
+        retry = TEMPORARY_ERRORS.has((error as Error)?.name);
       }
     } finally {
       pending.delete(old);
-      if (retryAfterPending.delete(old) && watched.has(old)) void replace(old);
+      const changed = retryAfterPending.delete(old);
+      if ((retry || changed) && watched.has(old)) void replace(old);
     }
   };
 

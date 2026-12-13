@@ -151,8 +151,9 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
         console.warn("[recording] input recovery", err);
         setRecorderError(err instanceof Error ? err.message : String(err));
       },
+      recording?.id ?? null,
     );
-  }, [ticket, ready, ended, producer]);
+  }, [ticket, ready, ended, producer, recording?.id]);
   // Before following the recording, so a recording that starts now has the mask from its first moment.
   useEffect(() => {
     void controller.current?.setMask(blur.maskStream);
