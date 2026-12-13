@@ -20,6 +20,8 @@ It reads everything a member can read. It can change only what is listed below; 
 touch the plan, the members, own storage, other keys or webhooks, and it cannot host a session.
 Each key may make 300 requests a minute (then `429`). Revoking a key stops it at once.
 
+JSON request bodies are limited to 256 KiB; larger requests receive `413`. Billing webhooks retain their separate one-million-character limit and are capped at 4,000,000 bytes while reading.
+
 Errors are JSON: `{ "error": "<code>", "message": "<words>" }`.
 
 ## Reading

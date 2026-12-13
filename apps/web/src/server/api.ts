@@ -228,7 +228,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     /** Process now, without tracks that never finished uploading. */
     processRecording: asUser(async (svc, user, req, params) => {
       // The body is optional: `{ "filters": false }` gives the files as recorded, true puts people's filters back.
-      const text = await req.text();
+      const text = await readJsonText(req);
       const { filters } = text.trim() ? processBody.parse(parseJson(text)) : {};
       await svc.processing.processNow(user, params.studioId!, params.recordingId!, { filters });
       return json(202, { queued: true });
@@ -383,7 +383,9 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     billingWebhook: handler(async (svc, req) => {
       if (!svc.billing.cloud || !svc.billingWebhook) throw new ApiError(404, "not_found", "Not found");
       // The raw text, exactly as signed: parsing it first would break the signature check.
-      const raw = await req.text();
+      const webhookBytes = await readCapped(req.body, 4_000_000);
+      if (webhookBytes.byteLength > 4_000_000) throw new ApiError(413, "too_large", "Webhook body too large");
+      const raw = new TextDecoder().decode(webhookBytes);
       if (raw.length > 1_000_000) throw new ApiError(413, "too_large", "Webhook body too large");
       if (svc.billingWebhook.provider === "paddle") {
         if (!svc.paddle) throw new ApiError(404, "not_found", "Not found");
@@ -809,13 +811,22 @@ function withSessionCookie(res: Response, req: Request, token: string, maxAge = 
 }
 
 async function parseBody<S extends z.ZodType>(req: Request, schema: S): Promise<z.infer<S>> {
-  let raw: unknown;
+  let text: string;
   try {
-    raw = await req.json();
-  } catch {
+    text = await readJsonText(req);
+  } catch (err) {
+    if (isApiError(err)) throw err;
     throw new ApiError(400, "invalid_json", "Request body must be JSON");
   }
-  return schema.parse(raw);
+  return schema.parse(parseJson(text));
+}
+
+const JSON_BODY_MAX_BYTES = 256 * 1024;
+
+async function readJsonText(req: Request): Promise<string> {
+  const bytes = await readCapped(req.body, JSON_BODY_MAX_BYTES);
+  if (bytes.byteLength > JSON_BODY_MAX_BYTES) throw new ApiError(413, "too_large", "Request body too large");
+  return new TextDecoder().decode(bytes);
 }
 
 function parseJson(text: string): unknown {
@@ -844,8 +855,9 @@ async function readCapped(body: ReadableStream<Uint8Array> | null, max: number):
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    const remaining = max + 1 - size;
+    chunks.push(value.subarray(0, remaining));
     size += value.byteLength;
-    chunks.push(value);
     if (size > max) {
       await reader.cancel().catch(() => {});
       break;
