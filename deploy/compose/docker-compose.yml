@@ -119,8 +119,8 @@ services:
       seaweedfs:
         condition: service_healthy
 
-  # Processes and transcribes recordings (same image, other entry point). Scale with
-  # WORKER_REPLICAS=n; workers share the queue safely, a stopped one hands its job back.
+  # Processes and transcribes recordings (same image, other entry point). Run exactly one:
+  # keep WORKER_REPLICAS=1 (see Known limits in docs/self-hosting.md).
   worker:
     image: ${TAPRY_IMAGES:-tapry}/tapry-web:${TAPRY_VERSION:-local}
     restart: unless-stopped

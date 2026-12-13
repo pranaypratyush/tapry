@@ -208,7 +208,7 @@ export class HealthService {
         id: "queue",
         label: "Job queue",
         tone: "warn",
-        summary: `The oldest job has waited ${ago(waitMs).replace(" ago", "")}${alive > 0 ? ": workers are busy (add one with WORKER_REPLICAS)" : ""}`,
+        summary: `The oldest job has waited ${ago(waitMs).replace(" ago", "")}${alive > 0 ? ": the worker is busy" : ""}`,
         details,
       };
     }
