@@ -133,7 +133,7 @@ export class TrackRecorder {
       this.stalled = false;
       this.opts.onRecovered?.();
     }
-    const capacity = this.opts.queue.reserveCapture(blob.size);
+    const capacity = this.opts.queue.reserveCapture(blob.size, this.opts.kind);
     const startTs = this.lastTs;
     for (let offset = 0; offset < blob.size; offset += CHUNK_SLICE_BYTES) {
       const end = Math.min(offset + CHUNK_SLICE_BYTES, blob.size);
@@ -164,19 +164,19 @@ export class TrackRecorder {
     try {
       data = await blob.arrayBuffer();
     } catch (err) {
-      queue.releaseCapture(meta.bytes);
+      queue.releaseCapture(meta.bytes, this.opts.kind);
       onError?.(new ChunkLostError(meta, err));
       return;
     }
     try {
       await store.putChunk(meta, data);
-      if (store.volatile) queue.enqueue(meta, undefined, meta.bytes);
-      else { queue.releaseCapture(meta.bytes); queue.enqueue(meta); }
+      if (store.volatile) queue.enqueue(meta, undefined, meta.bytes, this.opts.kind);
+      else { queue.releaseCapture(meta.bytes, this.opts.kind); queue.enqueue(meta); }
     } catch (err) {
       // Disk full or storage evicted. Keep the chunk in memory and upload it
       // from there; it is lost only if the tab also dies before the upload.
       onError?.(new ChunkNotPersistedError(meta, err));
-      queue.enqueue(meta, data, meta.bytes);
+      queue.enqueue(meta, data, meta.bytes, this.opts.kind);
     }
   }
 

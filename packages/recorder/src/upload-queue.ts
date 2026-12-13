@@ -44,6 +44,7 @@ interface ChunkJob {
   /** Only set when the local store failed to persist this chunk. */
   memoryData?: ArrayBuffer;
   volatileBytes?: number;
+  volatileKind?: TrackKind;
 }
 
 interface TrackJob {
@@ -82,7 +83,7 @@ export class UploadQueue {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private idleWaiters: Array<() => void> = [];
   private closed = false;
-  private volatileBytes = 0;
+  private volatileBytes = { audio: 0, other: 0 };
   private volatileBudgetBytes: number;
   private volatileWaiters = new Map<string, Array<() => void>>();
   private recoveryPending = false;
@@ -103,22 +104,24 @@ export class UploadQueue {
   }
 
   /** Reserve emitted data before asynchronous persistence begins. */
-  reserveCapture(bytes: number): "ok" | "warning" | "full" {
-    this.volatileBytes += bytes;
-    return this.volatileBytes >= this.volatileBudgetBytes ? "full" :
-      this.volatileBytes >= this.volatileBudgetBytes * 0.75 ? "warning" : "ok";
+  reserveCapture(bytes: number, kind: TrackKind = "video"): "ok" | "warning" | "full" {
+    const category = kind === "audio" ? "audio" : "other";
+    this.volatileBytes[category] += bytes;
+    return this.volatileBytes[category] >= this.volatileBudgetBytes ? "full" :
+      this.volatileBytes[category] >= this.volatileBudgetBytes * 0.75 ? "warning" : "ok";
   }
 
-  releaseCapture(bytes: number) {
-    this.volatileBytes = Math.max(0, this.volatileBytes - bytes);
+  releaseCapture(bytes: number, kind: TrackKind = "video") {
+    const category = kind === "audio" ? "audio" : "other";
+    this.volatileBytes[category] = Math.max(0, this.volatileBytes[category] - bytes);
   }
 
   /** Queue a chunk already in the store, or pass `memoryData` if storing it failed. */
-  enqueue(meta: ChunkMeta, memoryData?: ArrayBuffer, volatileBytes = 0) {
+  enqueue(meta: ChunkMeta, memoryData?: ArrayBuffer, volatileBytes = 0, volatileKind: TrackKind = "video") {
     const key = chunkKey(meta);
     if (this.waiting.has(key) || this.uploading.has(key)) return;
     if (this.gone.has(trackKey(meta.sessionId, meta.trackId))) return;
-    this.waiting.set(key, { meta, attempts: 0, notBefore: 0, memoryData, volatileBytes });
+    this.waiting.set(key, { meta, attempts: 0, notBefore: 0, memoryData, volatileBytes, volatileKind });
     this.pump();
   }
 
@@ -297,9 +300,9 @@ export class UploadQueue {
         this.uploadedBytes += chunk.bytes;
         this.refusedSince = null;
         if (!job.memoryData) await this.deleteQuietly(sessionId, trackId, seq);
-        this.releaseCapture(job.volatileBytes ?? 0);
+        this.releaseCapture(job.volatileBytes ?? 0, job.volatileKind);
       }
-      else this.releaseCapture(job.volatileBytes ?? 0);
+      else this.releaseCapture(job.volatileBytes ?? 0, job.volatileKind);
       // No chunk: another tab's recovery already uploaded and deleted it.
       this.uploading.delete(key);
     } catch (err) {
@@ -339,7 +342,7 @@ export class UploadQueue {
   private async dropTrack(sessionId: string, trackId: string) {
     const key = trackKey(sessionId, trackId);
     this.gone.add(key);
-    for (const [k, job] of this.waiting) if (k.startsWith(key + "\u0000")) { this.releaseCapture(job.volatileBytes ?? 0); this.waiting.delete(k); }
+    for (const [k, job] of this.waiting) if (k.startsWith(key + "\u0000")) { this.releaseCapture(job.volatileBytes ?? 0, job.volatileKind); this.waiting.delete(k); }
     this.tracksWaiting.delete(key);
     this.notifyVolatile(key);
     // If this fails, the next page load finds the track again and the server says 410 again.
