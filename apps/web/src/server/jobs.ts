@@ -989,6 +989,19 @@ export class JobRunner {
     await this.removeReplaced(replaced);
   }
 
+  private async finishClipBatch(job: JobRow) {
+    await this.db.transaction(async (tx) => {
+      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [job.recording_id]);
+      await tx.query(
+        `UPDATE jobs SET status = CASE WHEN EXISTS (SELECT 1 FROM clips WHERE recording_id = $2 AND status = 'queued') THEN 'queued' ELSE 'done' END,
+         attempts = 0, run_after = now(), locked_until = NULL, finished_at = CASE WHEN EXISTS
+         (SELECT 1 FROM clips WHERE recording_id = $2 AND status = 'queued') THEN NULL ELSE now() END, error = NULL
+         WHERE id = $1 AND status = 'running' AND attempts = $3`,
+        [job.id, job.recording_id, job.attempts],
+      );
+    });
+  }
+
   /** Cut every waiting clip of a recording out of its combined file (or its mix, without video). */
   private async cutClips(job: JobRow) {
     const [rec] = await this.db.query<{ id: string; session_id: string }>("SELECT id, session_id FROM recordings WHERE id = $1 AND deleted_at IS NULL", [job.recording_id]);
@@ -998,7 +1011,7 @@ export class JobRunner {
     const [source] = rec ? await this.db.query<{ storage_key: string; file_name: string }>("SELECT storage_key, file_name FROM outputs WHERE recording_id = $1 AND kind = 'combined' LIMIT 1", [rec.id]) : [];
     if (!rec || clips.length === 0 || !source) {
       if (rec && !source) await this.db.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [rec.id]);
-      await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
+      await this.finishClipBatch(job);
       return;
     }
     let work = "";
@@ -1066,7 +1079,7 @@ export class JobRunner {
           await this.db.query("UPDATE clips SET status = 'failed' WHERE id = $1", [clip.id]);
         }
       }
-      await this.db.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
+      await this.finishClipBatch(job);
     } catch (err) {
       if (this.shuttingDown) return;
       const again = job.attempts < (this.opts.maxAttempts ?? 3);
