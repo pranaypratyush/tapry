@@ -119,6 +119,9 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
             )}
           </div>
         )}
+        {ready && r.processingError && (
+          <p className="rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">{r.processingError}</p>
+        )}
         {ready && r.skippedTracks.length > 0 && (
           <p className="rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">
             We couldn&apos;t read {r.skippedTracks.map((t) => `${t.name}'s ${t.kind}`).join(", ")}, so it&apos;s missing from these files. The upload is kept:{" "}

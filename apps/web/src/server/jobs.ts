@@ -606,11 +606,14 @@ export class JobRunner {
         );
         if (!updated) return;
         if (job.type === "process_recording") {
-          await tx.query("UPDATE recordings SET processing = $2, progress = NULL, processing_error = $3 WHERE id = $1", [
-            rec.id,
-            finalAttempt ? "failed" : "queued",
-            finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null,
-          ]);
+          await tx.query(
+            `UPDATE recordings SET
+               processing = CASE WHEN $4 AND revision > 0 THEN 'ready' ELSE $2 END,
+               progress = NULL,
+               processing_error = CASE WHEN $4 AND revision > 0 THEN 'Previous files remain available but may not include the latest changes. ' || $3 ELSE $3 END
+             WHERE id = $1`,
+            [rec.id, finalAttempt ? "failed" : "queued", finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null, err instanceof InsufficientScratchSpace],
+          );
           // A track that finished during this run may be what it needed.
           if (finalAttempt && !(err instanceof InsufficientScratchSpace)) await this.rerunIfRequested(rec.id, tx);
         } else {
@@ -652,6 +655,7 @@ export class JobRunner {
       );
       if (!row) {
         await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'originals removed' WHERE id = $1 AND status = 'running' AND attempts = $2", [job.id, job.attempts]);
+        await tx.query("UPDATE recordings SET processing = 'failed', progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
         return null;
       }
       return { ...row, ...await this.readRenderInputs(tx, recordingId) };
