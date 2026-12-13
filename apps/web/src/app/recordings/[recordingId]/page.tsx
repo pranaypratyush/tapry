@@ -120,7 +120,9 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
           </div>
         )}
         {ready && r.processingError && (
-          <p className="rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">{r.processingError}</p>
+          <p className="rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">
+            {r.processingError}{!r.rawDeleted && <> <Link href={`/studios/${r.studioId}`} className="font-medium underline underline-offset-[3px]">Open the studio</Link> to try again.</>}
+          </p>
         )}
         {ready && r.skippedTracks.length > 0 && (
           <p className="rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">

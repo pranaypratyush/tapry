@@ -665,7 +665,7 @@ export class JobRunner {
       );
       if (!row) {
         await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'originals removed' WHERE id = $1 AND status = 'running' AND attempts = $2", [job.id, job.attempts]);
-        await tx.query("UPDATE recordings SET processing = 'failed', progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
+        await tx.query("UPDATE recordings SET processing = CASE WHEN revision > 0 THEN 'ready' ELSE 'failed' END, progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
         return null;
       }
       return { ...row, ...await this.readRenderInputs(tx, recordingId) };
