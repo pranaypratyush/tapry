@@ -47,6 +47,8 @@ export type CompletedTrack = TrackInfo & { stoppedAt: number; lastSeq: number | 
 
 /** Durable local storage for chunks that are not yet confirmed by the server. */
 export interface ChunkStore {
+  /** True when stored chunks remain in this page's memory. */
+  readonly volatile?: boolean;
   putTrack(info: TrackInfo): Promise<void>;
   getTrack(sessionId: string, trackId: string): Promise<TrackInfo | undefined>;
   listTracks(): Promise<TrackInfo[]>;
@@ -58,6 +60,8 @@ export interface ChunkStore {
   /** Sorted by seq. Does not load chunk data. */
   listChunks(sessionId: string, trackId: string): Promise<ChunkMeta[]>;
   deleteChunk(sessionId: string, trackId: string, seq: number): Promise<void>;
+  /** Atomically replace a stopped track's final oversized chunk and advance lastSeq. */
+  replaceFinalChunk?(track: TrackInfo, original: StoredChunk, slices: StoredChunk[]): Promise<void>;
 }
 
 /**

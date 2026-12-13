@@ -14,3 +14,5 @@ export {
 export { createHttpTransport, HttpError, type HttpTransportOptions } from "./http-transport.js";
 export { checkStorage, requestPersistentStorage, MIN_FREE_BYTES, type StorageCheck } from "./storage.js";
 export { trackLockName } from "./locks.js";
+
+export { withDeadline } from "./deadline.js";

@@ -248,6 +248,8 @@ export const de: Messages = {
   "room.notRecording": "Keine Aufnahme",
   "room.waitingRecord": "Warten auf die Aufnahme",
   "end.yourUpload": "Ihr Upload",
+  "end.missingLabel": "Aufnahmeabschnitte fehlen",
+  "end.missingChunks": "Einige Aufnahmeabschnitte fehlen. Beachten Sie die Hinweise in den heruntergeladenen Dateien.",
   "end.sent": "Gesendet",
   "end.leftToSend": "Noch {left} zu senden",
   "files.recordingN": "Aufnahme {n}",

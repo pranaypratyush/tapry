@@ -293,6 +293,15 @@ describe("upload API", () => {
     });
   });
 
+  it("reports a missing trailing sequence instead of full receipt", async () => {
+    const trackId = await createTrack();
+    await upload(trackId, 0); await upload(trackId, 1);
+    const done = await complete(trackId, { lastSeq: 2 });
+    expect(done.body.missingSeqs).toEqual([2]);
+    const state = (await t.client({ token: t.host.token }).get(`/sessions/${t.sessionId}/state`)).body;
+    expect(state.uploads[0]).toMatchObject({ tracks: 1, completeTracks: 0, missingTracks: 1 });
+  });
+
   it("reports each participant's upload progress in the session state", async () => {
     const audio = await createTrack();
     const video = (
