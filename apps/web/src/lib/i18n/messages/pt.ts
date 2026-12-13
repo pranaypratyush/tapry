@@ -248,6 +248,8 @@ export const pt: Messages = {
   "room.notRecording": "Sem gravação",
   "room.waitingRecord": "À espera de gravar",
   "end.yourUpload": "O seu envio",
+  "end.missingLabel": "Faltam partes da gravação",
+  "end.missingChunks": "Faltam partes da gravação. Consulte as notas incluídas nos ficheiros transferidos.",
   "end.sent": "Enviado",
   "end.leftToSend": "Faltam {left} por enviar",
   "files.recordingN": "Gravação {n}",

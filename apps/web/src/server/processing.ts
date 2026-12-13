@@ -78,6 +78,7 @@ export interface RecordingSummary {
     tracks: number;
     /** Tracks whose upload the server has confirmed complete. */
     completeTracks: number;
+    missingTracks?: number;
     bytes: number;
   }>;
   outputs: Array<{ id: string; kind: "audio" | "video" | "screen" | "combined" | "transcript" | "notes" | "clip"; fileName: string; bytes: number; durationMs: number | null }>;
@@ -336,11 +337,13 @@ export class ProcessingService {
       role: "host" | "guest";
       tracks: number;
       complete: number;
+      missing: number;
       bytes: number;
     }>(
       `SELECT t.recording_id, p.id AS participant_id, p.display_name, p.role,
               count(DISTINCT t.id)::int AS tracks,
-              count(DISTINCT t.id) FILTER (WHERE t.status <> 'recording')::int AS complete,
+              count(DISTINCT t.id) FILTER (WHERE t.status <> 'recording' AND coalesce(cardinality(t.missing_seqs), 0) = 0)::int AS complete,
+              count(DISTINCT t.id) FILTER (WHERE coalesce(cardinality(t.missing_seqs), 0) > 0)::int AS missing,
               coalesce(sum(c.bytes), 0)::bigint AS bytes
        FROM tracks t JOIN participants p ON p.id = t.participant_id LEFT JOIN chunks c ON c.track_id = t.id
        WHERE t.recording_id = ANY($1::text[]) AND t.kind <> 'mask'
@@ -366,6 +369,7 @@ export class ProcessingService {
           role: p.role,
           tracks: p.tracks,
           completeTracks: p.complete,
+          ...(p.missing > 0 ? { missingTracks: p.missing } : {}),
           bytes: p.bytes,
         })),
       sessionId: r.session_id,
@@ -475,8 +479,14 @@ export class ProcessingService {
        ORDER BY p.display_name, t.kind`,
       [recordingId],
     );
+    const gaps = await this.db.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+      `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
+       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND coalesce(cardinality(t.missing_seqs), 0) > 0
+       ORDER BY p.display_name, t.kind`, [recordingId],
+    );
     const missing = [
       ...waiting.map((w) => ({ name: w.display_name, kind: w.kind, why: "its upload hasn't finished" })),
+      ...gaps.map((g) => ({ name: g.display_name, kind: g.kind, why: "one or more recorded chunks are missing" })),
       ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
     ];
     const revision = Math.max(1, rec.revision);
@@ -491,7 +501,7 @@ export class ProcessingService {
       `In these files: ${included.length ? included.map((p) => p.display_name).join(", ") : "nobody's own files"}`,
       missing.length ? "Missing from these files:" : "Missing from these files: nothing. Every recording that was made is in them.",
       ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`),
-      ...(missing.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
+      ...(waiting.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
       "",
       "A revision is one set of finished files. They are made again, with the next number, when a late upload arrives or the recording is processed again: a higher number is newer.",
       "",

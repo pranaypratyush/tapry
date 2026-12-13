@@ -4,6 +4,7 @@ import { videoTier, type VideoQuality } from "@tapry/shared";
 import {
   createHttpTransport,
   HttpError,
+  withDeadline,
   IndexedDBChunkStore,
   MemoryChunkStore,
   pickMimeType,
@@ -82,13 +83,16 @@ class AppTransport implements ChunkTransport {
     const { sessionId } = info;
     const token = uploadToken(loadTicket(sessionId), info);
     const url = `/api/sessions/${encodeURIComponent(sessionId)}${path}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
+    await withDeadline(30_000, async (signal) => {
+      const res = await fetch(url, {
+        method: "POST", signal,
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 410) throw new TrackGoneError("The host deleted this recording");
+      if (!res.ok) throw new HttpError(res.status, url);
+      await res.text();
     });
-    if (res.status === 410) throw new TrackGoneError("The host deleted this recording");
-    if (!res.ok) throw new HttpError(res.status, url);
   }
 }
 
@@ -163,7 +167,7 @@ export function getPipeline(): Promise<Pipeline> {
     const maskQueue = new UploadQueue({ store, transport, concurrency: 1 });
     await queue.resume({ only: (t) => t.kind !== "mask" }).catch((err) => console.error("[recording] resume failed", err));
     // After the recording's own leftovers, and never in their way.
-    void maskQueue.resume({ only: (t) => t.kind === "mask" }).catch((err) => console.warn("[recording] mask resume failed", err));
+    await maskQueue.resume({ only: (t) => t.kind === "mask" }).catch((err) => console.warn("[recording] mask resume failed", err));
     return {
       store,
       queue,
@@ -178,6 +182,18 @@ export function getPipeline(): Promise<Pipeline> {
     };
   })();
   return pipeline;
+}
+
+/** Rescan after taking the session lock; serialize scans with initial recovery and each other. */
+let recoveryScan: Promise<void> = Promise.resolve();
+export async function rescanPipeline(opts: { allowUnsafeRecovery?: boolean } = {}): Promise<void> {
+  const current = recoveryScan.catch(() => {}).then(async () => {
+    const p = await getPipeline();
+    await p.queue.resume({ only: t => t.kind !== "mask", ...opts });
+    await p.maskQueue.resume({ only: t => t.kind === "mask", ...opts });
+  });
+  recoveryScan = current;
+  await current;
 }
 
 // ── Recording controller ─────────────────────────────────────────────────────
@@ -229,7 +245,7 @@ interface PlannedTrack {
 
 /** Starts and stops this participant's local recorders as the host presses Record and Stop. */
 export class RecordingController {
-  private active: { recordingId: string; recorders: TrackRecorder[]; restarts: number; hasVideo: boolean; mask?: TrackRecorder; maskOf?: MediaStream; screen?: TrackRecorder; screenOf?: MediaStream } | null = null;
+  private active: { recordingId: string; recorders: TrackRecorder[]; restarts: number; hasVideo: boolean; plans: PlannedTrack[]; startedKinds: Set<TrackKind>; startAttempts: Map<TrackKind, number>; startTimers: Map<TrackKind, ReturnType<typeof setTimeout>>; mask?: TrackRecorder; maskOf?: MediaStream; screen?: TrackRecorder; screenOf?: MediaStream } | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   /** Where the person is, as a video to record beside the camera; null when blur is off or not ready. */
   private maskStream: MediaStream | null = null;
@@ -246,7 +262,10 @@ export class RecordingController {
   sync(recordingId: string | null) {
     this.chain = this.chain
       .then(async () => {
-        if (this.active?.recordingId === recordingId) return;
+        if (this.active?.recordingId === recordingId) {
+          if (this.active) await this.startMissing(this.active);
+          return;
+        }
         await this.stopActive();
         if (recordingId) await this.start(recordingId);
       })
@@ -403,16 +422,37 @@ export class RecordingController {
     // Camera with sound, so the video file is usable on its own too.
     if (video) plan.push({ kind: "video", stream, videoBitsPerSecond: videoBitrate(ticket.studio.settings.videoQuality, video.getSettings().height) });
 
-    const active: NonNullable<RecordingController["active"]> = { recordingId, recorders: [], restarts: 0, hasVideo: !!video };
+    const active: NonNullable<RecordingController["active"]> = { recordingId, recorders: [], restarts: 0, hasVideo: !!video, plans: plan, startedKinds: new Set(), startAttempts: new Map(), startTimers: new Map() };
     this.active = active;
     this.opts.onLocalActive?.(true);
-    const trackIds: string[] = [];
-    for (const p of plan) trackIds.push(await this.startTrack(active, p));
+    await this.startMissing(active);
     // With background blur on: the mask, from the same moment as the camera (it can't throw).
     await this.startMask(active);
-    await this.register(trackIds);
     // Already sharing a screen when Record was pressed: it is recorded from here (it can't throw).
     await this.startScreen(active);
+  }
+
+  private async startMissing(active: NonNullable<RecordingController["active"]>) {
+    for (const p of active.plans) {
+      if (this.active !== active || active.startedKinds.has(p.kind) || active.startTimers.has(p.kind)) continue;
+      try {
+        const id = await this.startTrack(active, p);
+        active.startedKinds.add(p.kind);
+        active.startAttempts.delete(p.kind);
+        await this.register([id]);
+      } catch (err) {
+        this.opts.onError(err);
+        const attempts = (active.startAttempts.get(p.kind) ?? 0) + 1;
+        active.startAttempts.set(p.kind, attempts);
+        if (attempts < MAX_RESTARTS && this.active === active) {
+          const timer = setTimeout(() => {
+            active.startTimers.delete(p.kind);
+            this.chain = this.chain.then(() => this.startMissing(active)).catch(this.opts.onError);
+          }, Math.min(30_000, RESTART_DELAY_MS * 2 ** (attempts - 1)));
+          active.startTimers.set(p.kind, timer);
+        }
+      }
+    }
   }
 
   /** What each recorder starts with, for the call diagnostics (diag.ts): format and camera, no media. */
@@ -481,6 +521,7 @@ export class RecordingController {
     const active = this.active;
     if (!active) return;
     this.active = null;
+    for (const timer of active.startTimers.values()) clearTimeout(timer);
     this.stopMask(active); // not waited for: the mask never holds up the real tracks
     try {
       // The screen is a real track of the recording: its end is waited for like the others'.
