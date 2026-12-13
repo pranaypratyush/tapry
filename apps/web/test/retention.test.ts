@@ -232,6 +232,20 @@ describe("raw upload retention", () => {
     expect(await t.db.query("SELECT status, locked_until, error FROM jobs WHERE id = $1", [job.id])).toEqual([{ status: "failed", locked_until: null, error: "originals removed" }]);
   });
 
+  it("keeps an existing revision ready when processing finds removed originals", async () => {
+    await uploadTrack(["original"]);
+    await stop();
+    await t.db.query("UPDATE recordings SET revision = 1 WHERE id = $1", [t.recordingId]);
+    const worker = new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" });
+    const internal = worker as unknown as { claim(): Promise<any>; startProcessing(id: string, job: any): Promise<unknown> };
+    const job = await internal.claim();
+    expect(job).toBeTruthy();
+    await t.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+    expect(await internal.startProcessing(t.recordingId, job)).toBeNull();
+    expect((await rec()).processing).toBe("ready");
+    expect(await t.db.query("SELECT status, error FROM jobs WHERE id = $1", [job.id])).toEqual([{ status: "failed", error: "originals removed" }]);
+  });
+
   it("keeps originals when a late rerender is refused for scratch space", async () => {
     const trackId = await uploadTrack(["first"]);
     await processed("present", false);
