@@ -76,9 +76,11 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
     setMeasuring(true);
     (async () => {
       const disk = await checkStorage().catch(() => null);
+      const readServerTime = (deadlineMs: number) =>
+        withDeadline(deadlineMs, async (signal) => (await apiFetch<{ serverTime: number }>("/time", { signal })).serverTime);
       const est = await estimateClock(
-        () => withDeadline(3_000, async (signal) => (await apiFetch<{ serverTime: number }>("/time", { signal })).serverTime),
-        { signal: check.signal },
+        () => readServerTime(3_000),
+        { signal: check.signal, fallback: () => readServerTime(15_000) },
       ).catch(() => null);
       if (check.signal.aborted) return;
       setClock(est);

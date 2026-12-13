@@ -19,25 +19,33 @@ export interface ClockEstimate {
 /**
  * Takes `samples` round trips and keeps the one with the smallest RTT: its midpoint is
  * the least affected by queuing delay, so its offset estimate is the most accurate.
+ * If all samples fail, a caller may offer one fallback request with a longer deadline.
  */
 export async function estimateClock(
   fetchServerTime: () => Promise<number>,
-  opts: { samples?: number; now?: () => number; signal?: AbortSignal } = {},
+  opts: { samples?: number; now?: () => number; signal?: AbortSignal; fallback?: () => Promise<number> } = {},
 ): Promise<ClockEstimate> {
   const now = opts.now ?? localNow;
   const n = opts.samples ?? 5;
   let best: { rtt: number; offset: number } | null = null;
   let samples = 0;
-  for (let i = 0; i < n; i++) {
+  const takeSample = async (fetchTime: () => Promise<number>) => {
     if (opts.signal?.aborted) throw opts.signal.reason;
     const t0 = now();
-    const server = await fetchServerTime().catch(() => NaN);
-    if (!Number.isFinite(server)) continue;
-    const t1 = now();
-    const rtt = t1 - t0;
-    const offset = server - (t0 + rtt / 2);
+    const server = await fetchTime().catch(() => NaN);
+    if (!Number.isFinite(server)) return null;
+    const rtt = now() - t0;
+    return { rtt, offset: server - (t0 + rtt / 2) };
+  };
+  for (let i = 0; i < n; i++) {
+    const sample = await takeSample(fetchServerTime);
+    if (!sample) continue;
     samples++;
-    if (!best || rtt < best.rtt) best = { rtt, offset };
+    if (!best || sample.rtt < best.rtt) best = sample;
+  }
+  if (!best && opts.fallback) {
+    best = await takeSample(opts.fallback);
+    if (best) samples++;
   }
   if (opts.signal?.aborted) throw opts.signal.reason;
   if (!best) throw new Error("Could not get a clock sample");

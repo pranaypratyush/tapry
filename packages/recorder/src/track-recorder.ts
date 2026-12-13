@@ -176,9 +176,15 @@ export class TrackRecorder {
       if (this.recorder && this.recorder.state !== "inactive") {
         try { this.recorder.stop(); } catch {}
       }
-      await this.writes;
-      if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
-      this.releaseLock();
+      if (this.seq > 0) {
+        // A browser can flush a chunk before reporting start. Close that piece, then let
+        // the caller handle the startup error and decide whether to start another one.
+        await this.finishTrack(true);
+      } else {
+        await this.writes;
+        await store.deleteTrack(sessionId, trackId).catch(() => {});
+        this.releaseLock();
+      }
       this.finished = undefined;
       this.state = "stopped";
       throw err;
@@ -276,6 +282,12 @@ export class TrackRecorder {
     } else if (interrupted) {
       this.opts.onError?.(new Error(`The ${this.opts.kind} recorder did not finish stopping. Captured chunks will keep uploading.`));
     }
+    const info = await this.finishTrack(interrupted);
+    if (unexpected) this.opts.onUnexpectedStop?.();
+    return info;
+  }
+
+  private async finishTrack(interrupted: boolean): Promise<CompletedTrack> {
     await this.writes;
     const info: CompletedTrack = {
       ...this.info!,
@@ -292,7 +304,6 @@ export class TrackRecorder {
     this.opts.queue.finishTrack(info);
     void this.opts.queue.whenVolatileDrained(info.sessionId, info.trackId).then(this.releaseLock);
     this.state = "stopped";
-    if (unexpected) this.opts.onUnexpectedStop?.();
     return info;
   }
 }
