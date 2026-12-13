@@ -89,6 +89,39 @@ async function expectWorkingGreenRoom(page: Page) {
   await expect(page.getByText(/Connection OK \(\d+ ms\)/)).toBeVisible();
 }
 
+test("lets a guest join after a slow clock check", async ({ page: host, browser }) => {
+  await signInHost(host);
+  const { inviteUrl } = await createStudio(host, `Slow connection ${randomBytes(3).toString("hex")}`);
+  await host.getByRole("button", { name: "Enter studio" }).click();
+  await host.getByRole("button", { name: "Enter the studio" }).click();
+
+  const context = await otherPerson(browser, { permissions: ["camera", "microphone"] });
+  try {
+    const guest = await context.newPage();
+    await guest.addInitScript(() => {
+      const fetchTime = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (new URL(url, location.href).pathname === "/api/time") {
+          await new Promise((resolve) => setTimeout(resolve, 3500));
+        }
+        return fetchTime(input, init);
+      };
+    });
+    await guest.goto(inviteUrl);
+    await guest.getByLabel("Your name").fill("Slow Guest");
+    await guest.getByRole("checkbox").check();
+    await guest.getByRole("button", { name: "Continue" }).click();
+    const join = guest.getByRole("button", { name: "Join the studio" });
+    await expect(guest.locator('[data-check="network"]')).toHaveAttribute("data-tone", "warn", { timeout: 35_000 });
+    await expect(join).toBeEnabled();
+    await join.click();
+    await expect(guest.getByText("Waiting for the host to start recording.")).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
 test("host and guest: green room, join, Record/Stop, end session", async ({ page: host, browser, browserName }) => {
   let inviteUrl = "";
   let studioUrl = "";
