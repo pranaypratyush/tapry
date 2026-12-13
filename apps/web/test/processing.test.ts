@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { migrate } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
+import { MIGRATIONS } from "../src/server/migrations";
 import { FakeStorage, setup, sha256 } from "./harness";
 
 const ffmpeg = process.env.FFMPEG_PATH ?? "ffmpeg";
@@ -103,6 +105,47 @@ describe("recording processing", () => {
       expect((await t.call(path, body)).status).toBe(200);
       expect(await processing()).toBe("queued");
       expect(await jobs()).toEqual([{ status: "queued" }]);
+    });
+
+    it("upgrades legacy pending and rendered recordings without losing track of late media", async () => {
+      const trackId = await uploadTrack([Buffer.from("a")]);
+      await t.db.transaction(async (tx) => {
+        // Recreate the preceding schema on this disposable database, then seed legacy rows.
+        await tx.query("ALTER TABLE recordings DROP COLUMN media_version, DROP COLUMN scheduled_media_version, DROP COLUMN published_media_version");
+        await tx.query("DELETE FROM schema_migrations WHERE version = $1", [MIGRATIONS.length]);
+        await tx.query(
+          `INSERT INTO recordings (id, session_id, status, processing, started_at, stopped_at, number, revision, processing_started_at, processed_at)
+           SELECT legacy.id, session_id, 'stopped', 'ready', started_at, started_at + 1000, number + extra, 1,
+                  now() - interval '1 minute', now() - interval '30 seconds'
+           FROM recordings CROSS JOIN (VALUES ('rec_legacy_ready', 1), ('rec_legacy_late', 2)) AS legacy(id, extra)
+           WHERE recordings.id = $1`,
+          [t.recordingId],
+        );
+        await tx.query(
+          `INSERT INTO tracks (id, session_id, recording_id, participant_id, kind, mime_type, started_at)
+           SELECT 'trk_legacy_late', session_id, 'rec_legacy_late', participant_id, kind, mime_type, started_at
+           FROM tracks WHERE id = $1`,
+          [trackId],
+        );
+        await tx.query(
+          `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key, committed_at)
+           SELECT 'trk_legacy_late', seq, start_ts, end_ts, bytes, sha256, storage_key, now() FROM chunks WHERE track_id = $1`,
+          [trackId],
+        );
+      });
+
+      await migrate(t.db);
+
+      expect.soft(await t.db.query("SELECT id, media_version, scheduled_media_version, published_media_version FROM recordings ORDER BY id")).toEqual(expect.arrayContaining([
+        { id: t.recordingId, media_version: 0, scheduled_media_version: null, published_media_version: 0 },
+        { id: "rec_legacy_ready", media_version: 0, scheduled_media_version: 0, published_media_version: 0 },
+        { id: "rec_legacy_late", media_version: 1, scheduled_media_version: 0, published_media_version: 0 },
+      ]));
+      expect((await stop()).status).toBe(200);
+      expect(await jobs()).toEqual([{ status: "queued" }]);
+      const completed = await t.call(`/sessions/${t.sessionId}/tracks/trk_legacy_late/complete`, { stoppedAt: t.now(), lastSeq: 0 });
+      expect(completed.status).toBe(200);
+      expect(await t.db.query("SELECT status FROM jobs WHERE recording_id = 'rec_legacy_late' AND type = 'process_recording'")).toEqual([{ status: "queued" }]);
     });
 
     it("never queues twice for the same recording", async () => {
@@ -357,6 +400,23 @@ describe("recording processing", () => {
         expect((await complete()).status).toBe(200);
         await runner().drain();
         expect(await summary()).toMatchObject({ processing: "ready", revision: 2 });
+      });
+
+      it("keeps the same revision when a track finishes after Process now with every chunk already rendered", async () => {
+        const trackId = await uploadTrack([media], { complete: false });
+        t.tick(2000);
+        await stop();
+        expect((await t.hostBrowser.post(`${recordingPath()}/process`)).status).toBe(202);
+        await runner().drain();
+        const first = await summary();
+        expect(first).toMatchObject({ processing: "ready", revision: 1, incompleteTracks: 1 });
+
+        const completion = await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 0 });
+        expect(completion).toMatchObject({ status: 200, body: { status: "complete", missingSeqs: [] } });
+        await runner().drain();
+
+        expect(await summary()).toMatchObject({ processing: "ready", revision: 1, incompleteTracks: 0, outputs: first.outputs });
+        expect(await jobs()).toEqual([{ status: "done" }]);
       });
     });
 
