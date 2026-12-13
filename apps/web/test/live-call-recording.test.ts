@@ -73,7 +73,13 @@ afterEach(() => {
 it("starts the next take after a camera stop timeout and ignores the old recorder's late events", async () => {
   let releaseChunk!: () => void;
   const pending = new Promise<void>((resolve) => { releaseChunk = resolve; });
-  const server = trackServer((data) => data === "first camera chunk" ? pending : undefined);
+  let uploadStarted!: () => void;
+  const uploading = new Promise<void>((resolve) => { uploadStarted = resolve; });
+  const server = trackServer((data) => {
+    if (data !== "first camera chunk") return;
+    uploadStarted();
+    return pending;
+  });
   const { controller, onError } = record(new Stream([new Input("audio", "mic"), new Input("video", "camera")]));
   await controller.sync("first");
   const { queue, store } = await getPipeline();
@@ -81,13 +87,17 @@ it("starts the next take after a camera stop timeout and ignores the old recorde
   const firstCameraId = server.registered.find((track) => track.kind === "video")!.trackId;
   vi.spyOn(firstCamera, "stop").mockImplementationOnce(() => { firstCamera.state = "inactive"; });
   firstCamera.emit("first camera chunk");
-  await vi.waitFor(async () => expect(await store.getChunk(ticket.sessionId, firstCameraId, 0)).toBeDefined());
+  await uploading;
+  expect(await store.getChunk(ticket.sessionId, firstCameraId, 0)).toBeDefined();
 
   vi.useFakeTimers();
   try {
     const stop = controller.stop();
     const next = controller.sync("second");
-    await vi.advanceTimersByTimeAsync(5_001);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(controller.recordingId).toBeNull();
+    expect(FakeMediaRecorder.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(2);
     expect(controller.recordingId).toBe("second");
     await Promise.all([stop, next]);
     expect(FakeMediaRecorder.instances).toHaveLength(4);

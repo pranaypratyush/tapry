@@ -35,7 +35,7 @@ export interface TrackRecorderOptions {
 
 export type TrackRecorderState = "idle" | "recording" | "stopping" | "stopped";
 
-const STOP_TIMEOUT_MS = 5_000;
+const STOP_TIMEOUT_MS = 30_000;
 
 /**
  * Records one MediaStream to the local chunk store and hands each chunk to

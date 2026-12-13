@@ -79,6 +79,38 @@ describe("TrackRecorder", () => {
     ]);
   });
 
+  it("keeps a mask's slow final flush before the 30-second deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const rec = make({ kind: "mask", mimeType: "video/webm;codecs=vp8", stallMs: 0 });
+      await rec.start();
+      const mr = FakeMediaRecorder.instances[0]!;
+      const delivered = vi.spyOn(mr, "stop").mockImplementationOnce(() => {
+        mr.state = "inactive";
+        setTimeout(() => {
+          clock += 20_000;
+          mr.emit("final mask data");
+          mr.dispatchEvent(new Event("stop"));
+        }, 20_000);
+      });
+      const stopping = rec.stop();
+      expect(delivered).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(rec.state).toBe("stopping");
+      await vi.advanceTimersByTimeAsync(1);
+
+      const info = await stopping;
+      await queue.drain();
+      expect(info.lastSeq).toBe(0);
+      expect(info.interrupted).toBeUndefined();
+      expect(transport.completed).toEqual([info]);
+      expect(text(transport.uploaded.get("cam/0")!.data)).toBe("final mask data");
+      expect(errors).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("persists chunks in seq order even when storage writes are slow and uneven", async () => {
     const order: number[] = [];
     const put = store.putChunk.bind(store);
