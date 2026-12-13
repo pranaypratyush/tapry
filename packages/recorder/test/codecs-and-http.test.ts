@@ -15,6 +15,14 @@ describe("pickMimeType", () => {
   });
 
   // Every iPhone video recorded in WebM (VP9) went black after a few seconds (16 Nov 2026).
+  it("chooses MP4 when the browser advertises Ogg Opus and MP4 for audio", () => {
+    expect(pickMimeType("audio", supports("audio/ogg;codecs=opus", "audio/mp4;codecs=mp4a.40.2"))).toBe("audio/mp4;codecs=mp4a.40.2");
+  });
+
+  it("rejects audio when Ogg is the browser's only audio container", () => {
+    expect(() => pickMimeType("audio", supports("audio/ogg;codecs=opus"))).toThrow(/No supported MediaRecorder audio format/);
+  });
+
   it("puts MP4 first for pictures where asked (Apple's hardware codec), never for sound", () => {
     const all = supports("video/webm;codecs=vp9,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "audio/webm;codecs=opus", "audio/mp4");
     expect(pickMimeType("video", all, { preferMp4: true })).toBe("video/mp4;codecs=avc1.42E01E,mp4a.40.2");
