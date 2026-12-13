@@ -6,6 +6,9 @@ const fake = vi.hoisted(() => ({
   effects: [] as Array<() => void | (() => void)>,
   statuses: [] as CallState["status"][],
   connect: vi.fn(),
+  publish: vi.fn(),
+  disconnected: [] as Array<() => void>,
+  pictures: [] as Array<ReturnType<typeof vi.fn>>,
 }));
 
 vi.mock("react", () => ({
@@ -23,14 +26,24 @@ vi.mock("react", () => ({
 
 vi.mock("livekit-client", () => ({
   ConnectionState: { Connected: "connected", Disconnected: "disconnected" },
-  RoomEvent: {},
-  Track: { Source: {} },
+  RoomEvent: { Disconnected: "disconnected" },
+  Track: { Source: { Camera: "camera", Microphone: "mic" } },
+  LocalAudioTrack: class {},
+  LocalVideoTrack: class {},
   Room: class {
     state = "disconnected";
     remoteParticipants = new Map();
-    localParticipant = { isSpeaking: false };
+    localParticipant = {
+      isSpeaking: false,
+      publishTrack: async (_track: unknown, options: { source: string }) => fake.publish(options.source),
+    };
     canPlaybackAudio = true;
-    on() {}
+    on(event: string | undefined, listener: () => void) {
+      if (event === "disconnected") fake.disconnected.push(() => {
+        this.state = "disconnected";
+        listener();
+      });
+    }
     removeAllListeners() {}
     async connect() { this.state = "connected"; fake.connect(); }
     async disconnect() { this.state = "disconnected"; }
@@ -41,12 +54,20 @@ vi.mock("../src/lib/client/diag", () => ({
   deviceLine: () => "",
   diagFor: () => () => {},
   errorLine: String,
-  isAppleWebKit: () => false,
+  isAppleWebKit: () => true,
   receivedVideoLine: async () => ({ line: "", decoded: 0 }),
   sentFrames: async () => null,
   sentVideoLine: async () => "",
 }));
 vi.mock("../src/lib/client/person-mask", () => ({ getPersonMask: () => null }));
+vi.mock("../src/lib/client/filter-picture", () => ({
+  canPreviewFilters: () => true,
+  startFilteredTrack: () => {
+    const stop = vi.fn();
+    fake.pictures.push(stop);
+    return { stop, setFilters: vi.fn(), track: {} };
+  },
+}));
 
 const tokenResponse = () => Response.json({ enabled: true, url: "wss://test.local", token: "test" });
 
@@ -60,6 +81,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("document", new EventTarget());
   vi.stubGlobal("window", { location: { search: "" } });
+  vi.stubGlobal("navigator", { userAgent: "Safari", maxTouchPoints: 1 });
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -70,6 +92,37 @@ afterEach(() => {
   fake.effects.length = 0;
   fake.statuses.length = 0;
   fake.connect.mockClear();
+  fake.publish.mockReset();
+  fake.disconnected.length = 0;
+  fake.pictures.length = 0;
+});
+
+it("keeps the second room and its picture when a stale publish rejects", async () => {
+  let rejectFirst!: (err: Error) => void;
+  const firstPublish = new Promise((_, reject) => { rejectFirst = reject; });
+  fake.publish.mockReturnValueOnce(firstPublish);
+  vi.stubGlobal("fetch", vi.fn(async () => tokenResponse()));
+  const mic = { clone: () => ({ stop: vi.fn() }), enabled: true };
+  const camera = Object.assign(new EventTarget(), { getSettings: () => ({ width: 640, height: 360 }) });
+  const stream = { getAudioTracks: () => [mic], getVideoTracks: () => [camera] } as unknown as MediaStream;
+  const stop = startCall(stream);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.publish.mock.calls).toEqual([["mic"]]);
+    fake.disconnected[0]!();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fake.connect).toHaveBeenCalledTimes(2);
+    expect(fake.statuses.at(-1)).toBe("connected");
+    expect(fake.pictures).toHaveLength(1);
+
+    rejectFirst(new Error("old room's pending publish failed"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fake.pictures[0]).not.toHaveBeenCalled();
+    expect(fake.connect).toHaveBeenCalledTimes(2);
+    expect(fake.statuses.at(-1)).toBe("connected");
+  } finally {
+    stop();
+  }
 });
 
 it("aborts a stalled call-token request and retries into a connected room", async () => {
