@@ -145,6 +145,8 @@ process.exit(result.status ?? 1);
       ["libx264", "camera.part.mp4"], ["libx264", "camera-rejoin.part.mp4"], ["h264_nvenc", "camera.mp4"], ["h264_nvenc", "combined.mp4"],
     ]);
     expect(outputFiles[2]).toEqual(expect.arrayContaining(["-cq", "20", "-rc", "vbr", "-maxrate", "4000000"]));
+    const profile = outputFiles[2]!.indexOf("-profile:v");
+    expect(outputFiles[2]!.slice(profile, profile + 2)).toEqual(["-profile:v", "high"]);
     expect(outputFiles[2]).not.toContain("-crf");
     expect(encoders).toEqual([{ requested: "h264_nvenc", actual: "h264_nvenc" }]);
     await expectPlayableVideo(outputs[1]!.path);

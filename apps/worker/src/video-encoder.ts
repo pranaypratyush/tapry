@@ -17,7 +17,7 @@ export class VideoEncodeError extends Error {
 
 export function h264Args(encoder: VideoEncoder, quality: number, maxBitrate?: number): string[] {
   const settings = encoder === "h264_nvenc"
-    ? ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", String(quality), "-b:v", "0"]
+    ? ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", String(quality), "-b:v", "0", "-profile:v", "high"]
     : ["-preset", "veryfast", "-crf", String(quality)];
   const cap = maxBitrate === undefined ? [] : ["-maxrate", String(maxBitrate), "-bufsize", String(maxBitrate * 2)];
   return ["-c:v", encoder, ...settings, ...cap];
