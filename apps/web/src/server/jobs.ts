@@ -237,9 +237,20 @@ export class JobRunner {
         this.kicked = false;
         for (let job = await this.claim(); job && !this.stopped; job = await this.claim()) {
           this.current = job;
+          const { id, attempts } = job;
+          const lockSeconds = this.lockSeconds();
+          // Every job holds a renewable lease, including long storage and clip work.
+          const renew = setInterval(() => {
+            this.db.query(
+              `UPDATE jobs SET locked_until = now() + make_interval(secs => $2)
+               WHERE id = $1 AND status = 'running' AND attempts = $3`,
+              [id, lockSeconds, attempts],
+            ).catch((err) => console.error(`[worker] could not renew the lock on ${id}`, err));
+          }, Math.min(60_000, (lockSeconds * 1000) / 3));
           try {
             await this.process(job);
           } finally {
+            clearInterval(renew);
             this.current = null;
           }
         }
@@ -345,7 +356,8 @@ export class JobRunner {
         );
         if (!row) return null;
         const { status, session_id, cancel_requested, ...job } = row;
-        if (status === "running" && job.attempts >= maxAttempts) {
+        // Storage failures can outlast the normal attempt budget. Keep unfinished cleanup claimable.
+        if (status === "running" && job.attempts >= maxAttempts && job.type !== "purge_recording" && job.type !== "purge_raw") {
           await this.failExpiredJob(tx, job, cancel_requested);
           return { expiredSessionId: session_id };
         }
@@ -408,16 +420,6 @@ export class JobRunner {
     );
     this.opts.onChange?.(rec.session_id);
 
-    // Keep the claim alive for as long as the work takes (transcribing a long recording on a
-    // small CPU can outlast any fixed lock); a dead worker stops renewing and loses it.
-    const renew = setInterval(() => {
-      this.db
-        .query(
-          "UPDATE jobs SET locked_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'",
-          [job.id, this.lockSeconds()],
-        )
-        .catch((err) => console.error(`[worker] could not renew the lock on ${job.id}`, err));
-    }, Math.min(60_000, (this.lockSeconds() * 1000) / 3));
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
     // once, for a job that was stopped while it waited to be picked up again.
     const stop = new AbortController();
@@ -473,7 +475,6 @@ export class JobRunner {
         await this.db.query("UPDATE recordings SET transcript = $2 WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
       }
     } finally {
-      clearInterval(renew);
       clearInterval(watch);
       await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1", [rec.id]).catch(() => {});
       await rm(work, { recursive: true, force: true });

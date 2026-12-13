@@ -1,29 +1,42 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NO_FILTERS } from "@tapry/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CancelledError,
   FfmpegError,
   probeDurationMs,
   probeFrameTimesMs,
   probeStreams,
   probeVideoHeight,
   run,
+  withCancel,
 } from "../src/ffmpeg.js";
+import { renderRecording } from "../src/pipeline.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 
-function stubChild() {
-  const child = Object.assign(new EventEmitter(), {
+function fakeChild() {
+  return Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
     kill: vi.fn(() => true),
   });
+}
+
+function stubChild() {
+  const child = fakeChild();
   vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
   return child;
 }
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.resetAllMocks();
 });
 
@@ -45,7 +58,45 @@ describe("binary output", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("binary process group", () => {
+  it.each(["timeout", "cancel"] as const)("kills the group on %s", async (reason) => {
+    vi.useFakeTimers();
+    const child = Object.assign(stubChild(), { pid: 12345 });
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    const controller = new AbortController();
+    const result = withCancel(controller.signal, () => run("ffmpeg", [], { timeoutMs: 50 }));
+
+    if (reason === "timeout") vi.advanceTimersByTime(50);
+    else controller.abort();
+    child.emit("close", null, "SIGKILL");
+
+    await expect(result).rejects.toBeInstanceOf(reason === "timeout" ? FfmpegError : CancelledError);
+    expect(kill).toHaveBeenCalledWith(-12345, "SIGKILL");
+    expect(spawn).toHaveBeenCalledWith("ffmpeg", [], expect.objectContaining({ detached: true }));
+  });
+});
+
 describe("ffprobe", () => {
+  it.each([
+    ["duration", probeDurationMs, 64 * 1024],
+    ["streams", probeStreams, 64 * 1024],
+    ["video height", probeVideoHeight, 64 * 1024],
+    ["frame times", probeFrameTimesMs, 32 * 1024 * 1024],
+  ] as const)("caps %s probe stdout at its byte limit", async (_kind, probe, limit) => {
+    const child = stubChild();
+    const result = probe("ffprobe", "recording");
+    const chunk = Buffer.alloc(64 * 1024, "0");
+    for (let emitted = 0; emitted < limit; emitted += chunk.length) child.stdout.emit("data", chunk);
+    expect(child.kill).not.toHaveBeenCalled();
+    child.stdout.emit("data", Buffer.from("0"));
+    child.emit("close", 0, null);
+
+    const failure = await result.then(() => null, (err: unknown) => err);
+    expect(failure).toBeInstanceOf(FfmpegError);
+    expect(failure).toHaveProperty("message", expect.stringMatching(/output limit/i));
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  });
+
   it.each([
     ["duration", probeDurationMs],
     ["streams", probeStreams],
@@ -79,6 +130,30 @@ describe("ffprobe", () => {
     await expect(result).rejects.toBeInstanceOf(FfmpegError);
   });
 
+  it("rejects over two million timestamps even below the byte and rate limits", async () => {
+    const child = stubChild();
+    const result = probeFrameTimesMs("ffprobe", "recording");
+    child.stdout.emit("data", Buffer.from("30000.000000\n"));
+    const chunk = Buffer.from("0.000000\n".repeat(1000));
+    for (let i = 0; i < 2000; i++) child.stdout.emit("data", chunk);
+    child.emit("close", 0, null);
+
+    const failure = await result.then(() => null, (err: unknown) => err);
+    expect(failure).toBeInstanceOf(FfmpegError);
+    expect(failure).toHaveProperty("message", expect.stringMatching(/2000000-packet limit/i));
+  });
+
+  it("accepts a short packet burst within one second of headroom", async () => {
+    const child = stubChild();
+    const result = probeFrameTimesMs("ffprobe", "recording");
+    child.stdout.emit("data", Buffer.from("0.000000\n".repeat(119) + "0.100000\n"));
+    child.emit("close", 0, null);
+
+    const times = await result;
+    expect(times).toHaveLength(120);
+    expect(times.at(-1)).toBe(100);
+  });
+
   it("returns sorted frame times for an unfinished track with out-of-order packets", async () => {
     const child = stubChild();
     const result = probeFrameTimesMs("ffprobe", "unfinished.webm");
@@ -87,4 +162,49 @@ describe("ffprobe", () => {
 
     await expect(result).resolves.toEqual([9000, 9017, 9033]);
   });
+});
+
+it("returns the restored audio when probing the cleaned WAV fails", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "tapry-cleaned-probe-"));
+  const path = join(workDir, "mic.wav");
+  let micProbes = 0;
+  vi.mocked(spawn).mockImplementation((bin, args) => {
+    const child = fakeChild();
+    const command = args as readonly string[];
+    const output = command.at(-1)!;
+    queueMicrotask(() => {
+      if (bin === "stub-ffprobe") {
+        if (output === path && ++micProbes === 2) child.emit("close", 1, null);
+        else {
+          child.stdout.emit("data", Buffer.from("1.000000\n"));
+          child.emit("close", 0, null);
+        }
+        return;
+      }
+      if (output.endsWith("delay-out.raw")) {
+        for (const raw of command.filter((arg) => arg.endsWith(".raw"))) writeFileSync(raw, Buffer.alloc(2));
+      } else {
+        const cleaned = command.includes(join(workDir, "mic.original.wav"));
+        writeFileSync(output, cleaned ? "cleaned" : "as recorded");
+      }
+      child.emit("close", 0, null);
+    });
+    return child as unknown as ReturnType<typeof spawn>;
+  });
+
+  try {
+    const onFilterFailed = vi.fn();
+    const outputs = await renderRecording([{
+      trackId: "mic", participantId: "guest", participantName: "Guest", kind: "audio",
+      rawPath: join(workDir, "input.webm"), offsetMs: 0, filters: { ...NO_FILTERS, noiseRemoval: true },
+    }], { ffmpeg: "stub-ffmpeg", ffprobe: "stub-ffprobe", workDir, durationMs: 1000, videoQuality: "720p", onFilterFailed });
+
+    expect(onFilterFailed).toHaveBeenCalledWith({ participantId: "guest", name: "Guest", kind: "audio" });
+    const audio = outputs.filter((output) => output.kind === "audio");
+    expect(audio.map((output) => output.path)).toEqual([path]);
+    expect(audio[0]?.durationMs).toBe(1000);
+    expect(await readFile(path, "utf8")).toBe("as recorded");
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });

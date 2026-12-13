@@ -171,14 +171,16 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   (0: right away). That saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
   the recording can't be processed again, and a guest's upload arriving after that is turned away.
   The originals are the best-quality copies: keep them if you edit from the raw video.
-- **Processing recovery:** if a worker loses its lock, another can pick up the job until it
-  reaches the attempt limit (three attempts by default). An expired job at the limit is marked
-  failed. Hosts can try processing again from the original uploads.
+- **Processing recovery:** if a worker loses its lock, another can pick up the job. Processing,
+  transcription, notes, and clips are marked failed once the lock expires at the attempt limit
+  (three attempts by default). Hosts can try processing again from the original uploads.
+  Storage cleanup jobs keep retrying.
   Media metadata probes have 60 seconds and a 64 KiB output limit. A mask's packet scan has
   15 minutes, 32 MiB of output, and a limit of 2 million frame timestamps. The scan rejects
   rates above 120 packets per second of timestamp span, with one second of headroom.
-  Each mask is probed separately. At 60 fps, a three-hour mask has 648,000 timestamps
-  (about 8 MiB of probe output) and is about 203 MB at the recorder's 150 kbps mask bitrate.
+  Each mask is probed separately. At the recorder's 15 fps and 150 kbps, a three-hour mask
+  has 162,000 timestamps (about 2 MiB of probe output) and is about 203 MB on disk.
+  If a mask is rejected, the video is kept without that blur and the host is told.
 - **Upload-speed check:** `/tools/upload-speed` is a free, public page on your server that tells
   anyone (no account) whether their upload keeps up with recording. Its test data is read and
   thrown away, at most 64 MB a minute per address. Set `SPEED_TEST_ORIGINS` only to let another
@@ -216,10 +218,10 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 
 - TURN relays the call through your server: budget bandwidth for guests who need it
   (≈ 1 Mbit/s each way per relayed guest at the call's 360p).
-- Processing scales out: `WORKER_REPLICAS=3 docker compose up -d` runs three workers on the
-  same queue (each job runs once). A stopped worker hands its job back; a crashed one's job is
-  picked up again after `WORKER_LOCK_SECONDS` (default 10 min). Running jobs renew their lock,
-  so long transcriptions are never taken over mid-way.
+- Processing scales out. `WORKER_REPLICAS=3 docker compose up -d` runs three workers on the
+  same queue. Running jobs renew their lock. A worker that shuts down cleanly can return its
+  job to the queue. If a worker crashes, the job becomes eligible for recovery after
+  `WORKER_LOCK_SECONDS` (default 10 min), subject to the attempt limit above.
 - One web container. Live-session updates and the sign-in lockout are held in memory, so
   scaling to several web containers needs a shared channel first (Redis / Postgres NOTIFY).
 

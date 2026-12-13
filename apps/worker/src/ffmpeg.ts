@@ -40,8 +40,20 @@ export function run(
   const cancel = cancelScope.getStore();
   return new Promise((resolve, reject) => {
     if (cancel?.aborted) return reject(new CancelledError());
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stop = () => child.kill("SIGKILL");
+    const detached = process.platform !== "win32";
+    const child = spawn(bin, args, { detached, stdio: ["ignore", "pipe", "pipe"] });
+    const stop = () => {
+      if (!detached || child.pid === undefined) {
+        child.kill("SIGKILL");
+        return;
+      }
+      // A wrapper's descendants can hold the output pipes open after the wrapper exits.
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH") child.kill("SIGKILL");
+      }
+    };
     cancel?.addEventListener("abort", stop, { once: true });
     let stdout = "";
     let stdoutBytes = 0;
