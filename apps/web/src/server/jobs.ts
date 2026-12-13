@@ -578,12 +578,16 @@ export class JobRunner {
       if (stop.signal.aborted) {
         // Stopped on purpose: no retry, and nothing is wrong with the recording.
         console.log(`[worker] ${job.type} ${job.id} for ${rec.id} stopped by the host after ${((Date.now() - started) / 1000).toFixed(1)} s`);
-        await this.db.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'cancelled' WHERE id = $1", [job.id]);
-        if (job.type === "process_recording") {
-          await this.db.query("UPDATE recordings SET processing = 'failed', processing_error = $2, rerun_requested = false WHERE id = $1", [rec.id, PROCESSING_STOPPED_TEXT]);
-        } else {
-          await this.db.query("UPDATE recordings SET transcript = 'failed' WHERE id = $1", [rec.id]);
-        }
+        await this.db.transaction(async (tx) => {
+          await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [rec.id]);
+          const [owned] = await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'cancelled' WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id", [job.id, job.attempts]);
+          if (!owned) return;
+          if (job.type === "process_recording") {
+            await tx.query("UPDATE recordings SET processing = 'failed', progress = NULL, processing_error = $2, rerun_requested = false WHERE id = $1", [rec.id, PROCESSING_STOPPED_TEXT]);
+          } else {
+            await tx.query("UPDATE recordings SET transcript = 'failed', progress = NULL WHERE id = $1", [rec.id]);
+          }
+        });
         return;
       }
       // Logs and the database get the reason only, never media.
@@ -600,7 +604,7 @@ export class JobRunner {
         );
         if (!updated) return;
         if (job.type === "process_recording") {
-          await tx.query("UPDATE recordings SET processing = $2, processing_error = $3 WHERE id = $1", [
+          await tx.query("UPDATE recordings SET processing = $2, progress = NULL, processing_error = $3 WHERE id = $1", [
             rec.id,
             finalAttempt ? "failed" : "queued",
             finalAttempt ? "Processing failed. Try again, or check the server logs." : null,
@@ -608,12 +612,12 @@ export class JobRunner {
           // A track that finished during this run may be what it needed.
           if (finalAttempt) await this.rerunIfRequested(rec.id, tx);
         } else {
-          await tx.query("UPDATE recordings SET transcript = $2 WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
+          await tx.query("UPDATE recordings SET transcript = $2, progress = NULL WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
         }
       });
     } finally {
       clearInterval(watch);
-      await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1", [rec.id]).catch(() => {});
+      await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1 AND EXISTS (SELECT 1 FROM jobs WHERE id = $2 AND status = 'running' AND attempts = $3)", [rec.id, job.id, job.attempts]).catch(() => {});
       if (work) await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
     }
@@ -641,7 +645,7 @@ export class JobRunner {
       const [row] = await tx.query<{ started_at: string; media_version: number }>(
         `UPDATE recordings SET processing = 'processing', processing_started_at = clock_timestamp(), progress = NULL,
                                rerun_requested = false, scheduled_media_version = media_version
-         WHERE id = $1 RETURNING processing_started_at::text AS started_at, media_version`,
+         WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version`,
         [recordingId],
       );
       return row ? { ...row, ...await this.readRenderInputs(tx, recordingId) } : null;
@@ -851,7 +855,7 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       await tx.query(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1`,
+        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1`,
         [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
       );
       if (rerun) {
@@ -968,7 +972,7 @@ export class JobRunner {
         [rec.id],
       );
       for (const o of uploaded) await insertOutput(tx, rec.id, o);
-      await tx.query("UPDATE recordings SET transcript = 'ready', transcribed_at = now() WHERE id = $1", [rec.id]);
+      await tx.query("UPDATE recordings SET transcript = 'ready', transcribed_at = now(), progress = NULL WHERE id = $1", [rec.id]);
       await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
       if (stale) {
         await tx.query(`INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'transcribe_recording', $2)`, [newId("job"), rec.id]);
