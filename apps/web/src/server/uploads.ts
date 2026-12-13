@@ -208,7 +208,8 @@ export class UploadService {
   }
 
   async commitChunk(p: Participant, trackId: string, seq: number, body: z.infer<typeof commitChunkBody>) {
-    this.checkOpen(await this.ownedTrack(p, trackId));
+    const owned = await this.ownedTrack(p, trackId);
+    this.checkOpen(owned);
     const key = chunkStorageKey(p.sessionId, trackId, seq);
 
     // Trust storage, not the client: the object must really be there, whole.
@@ -221,13 +222,17 @@ export class UploadService {
       throw new ApiError(409, "checksum_mismatch", `Stored chunk ${seq} does not match its checksum`);
     }
 
-    const inserted = await this.db.query(
-      `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (track_id, seq) DO NOTHING
-       RETURNING seq`,
-      [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
-    );
+    const inserted = await this.db.transaction(async (tx) => {
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+      if (!recording || recording.deleted_at || recording.raw_deleted_at) throw recordingGone();
+      return tx.query(
+        `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key, committed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+         ON CONFLICT (track_id, seq) DO NOTHING
+         RETURNING seq`,
+        [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
+      );
+    });
     if (inserted.length === 0) {
       const existing = await this.committedChunk(trackId, seq);
       if (existing?.sha256 !== body.sha256) {
@@ -246,6 +251,8 @@ export class UploadService {
     const owned = await this.ownedTrack(p, trackId);
     this.checkOpen(owned);
     const result = await this.db.transaction(async (tx): Promise<TrackCompletion> => {
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+      if (!recording || recording.deleted_at || recording.raw_deleted_at) throw recordingGone();
       const [track] = await tx.query<TrackRow>("SELECT * FROM tracks WHERE id = $1 FOR UPDATE", [trackId]);
       if (track!.status !== "recording") {
         return {

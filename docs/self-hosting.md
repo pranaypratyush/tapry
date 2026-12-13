@@ -173,6 +173,8 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   combined export failure leaves the originals and the previous files available for retry.
   Removing originals saves 40–50% of the space ([costs.md](costs.md)). Once they're gone,
   the recording can't be processed again, and a guest's upload arriving after that is turned away.
+  Originals are kept when the server cannot verify that every media track has a matching
+  processed file, including some recordings with merged tracks or older output metadata.
   The originals are the best-quality copies: keep them if you edit from the raw video.
 - **Processing recovery:** if a worker loses its lock, another can pick up the job. Processing,
   transcription, notes, and clips are marked failed once the lock expires at the attempt limit
