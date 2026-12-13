@@ -15,11 +15,11 @@ function fixtureDb(query: FixtureQuery): Db {
 
 function service(maxSeq: number, missing: number[] = []) {
   const queries: string[] = [];
-  const track = { id: "t", status: "recording", recording_id: "r", stopped_at: null };
+  const track = { id: "t", kind: "audio", status: "recording", recording_id: "r", stopped_at: null };
   const query = async (sql: string) => {
     queries.push(sql);
     if (sql.includes("JOIN recordings")) return [{ ...track, ...liveRecording }];
-    if (sql.includes("FOR SHARE")) return [liveRecording];
+    if (sql.includes("FOR NO KEY UPDATE")) return [liveRecording];
     if (sql.includes("FOR UPDATE")) return [track];
     if (sql.includes("max(seq)")) return [{ max_seq: maxSeq }];
     if (sql.includes("generate_series")) return [{ missing }];
@@ -46,7 +46,7 @@ describe("completion sequence bounds", () => {
     const large = Array.from({ length: 10_002 }, (_, seq) => seq);
     const db = fixtureDb(async (sql) => {
       if (sql.includes("JOIN recordings")) return [{ recording_id: "r", stopped_at: null, ...liveRecording }];
-      if (sql.includes("FOR SHARE")) return [liveRecording];
+      if (sql.includes("FOR NO KEY UPDATE")) return [liveRecording];
       if (sql.includes("FOR UPDATE")) {
         return [{ status: "complete", last_seq: 10_001,
           missing_seqs: sql.includes("missing_seqs[1:10001]") ? large.slice(0, 10_001) : large,
@@ -69,12 +69,13 @@ describe("completion sequence bounds", () => {
     const inserted: number[] = [];
     const db = fixtureDb(async (sql, params) => {
       if (sql.includes("JOIN recordings")) return [{ recording_id: "r", stopped_at: null, ...liveRecording }];
-      if (sql.includes("FOR SHARE")) return [liveRecording];
+      if (sql.includes("FOR NO KEY UPDATE")) return [liveRecording];
       if (sql.includes("INSERT INTO chunks")) {
         const seq = params?.[1] as number;
         inserted.push(seq);
         return [{ seq }];
       }
+      if (sql.includes("SELECT kind, status FROM tracks")) return [{ kind: "audio", status: "recording" }];
       return [];
     });
     const storage = { head: async () => ({ bytes: 3, sha256: "hash" }) } as unknown as Storage;
