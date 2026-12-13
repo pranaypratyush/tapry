@@ -1208,6 +1208,8 @@ function TrackRow({
   // and someone who's offline or whose device went quiet is a warning, never a green tick.
   const pill = !hasRecording
     ? null
+    : (upload?.missingTracks ?? 0) > 0
+      ? { tone: "warn", icon: ICON.alert, text: "Missing chunks" }
     : done
       ? { tone: "ok", icon: ICON.cloudCheck, text: "Saved" }
       : away
@@ -1427,20 +1429,23 @@ function EndedView({
   const ownSent = upload?.uploadedBytes ?? 0;
   const ownLeft = upload?.pendingBytes ?? 0;
   const ownDone = localUploadFinished(finishing, upload);
+  const ownMissing = (uploads.find(u => u.participantId === ticket.participantId)?.missingTracks ?? 0) > 0;
   // pct null: the host can't know how much is still to come, so the bar shows "arriving" without a share.
-  const rows: Array<{ name: string; done: boolean; label: string; pct: number | null }> = isHost
+  const rows: Array<{ name: string; done: boolean; missing: boolean; label: string; pct: number | null }> = isHost
     ? participants
         .map((p) => ({ p, u: uploads.find((u) => u.participantId === p.id) }))
         .filter((r) => r.u)
         .map(({ p, u }) => {
-          const done = u!.tracks > 0 && u!.completeTracks === u!.tracks;
-          return { name: p.displayName, done, label: done ? "Received" : `Still arriving · ${mb(u!.bytes)} so far`, pct: done ? 100 : null };
+          const missing = (u!.missingTracks ?? 0) > 0;
+          const done = !missing && u!.tracks > 0 && u!.completeTracks === u!.tracks;
+          return { name: p.displayName, done, missing, label: missing ? "Missing recorded chunks" : done ? "Received" : `Still arriving · ${mb(u!.bytes)} so far`, pct: done ? 100 : null };
         })
     : [
         {
           name: selfName,
-          done: ownDone,
-          label: ownDone ? t("end.sent") : t("end.leftToSend", { left: mb(ownLeft) }),
+          done: ownDone && !ownMissing,
+          missing: ownMissing,
+          label: ownMissing ? "Missing recorded chunks" : ownDone ? t("end.sent") : t("end.leftToSend", { left: mb(ownLeft) }),
           pct: ownDone ? 100 : Math.max(5, Math.round((ownSent / Math.max(1, ownSent + ownLeft)) * 100)),
         },
       ];
@@ -1455,14 +1460,18 @@ function EndedView({
   const sub = isHost
     ? !ownDone
       ? "Your recording is still being saved or uploaded. Keep this page open."
+      : rows.some(r => r.missing)
+        ? "Some recordings have missing chunks. The downloaded files will note the gaps."
       : rows.length === 0
       ? "The session has ended. Nothing was recorded in it."
       : allDone
         ? "Every recording has arrived. Your files will be ready to download in a few minutes."
         : "Guest recordings are still arriving. Your upload is finished, so you can leave this page."
-    : allDone
-      ? t("end.reached")
-      : t("end.sending");
+    : ownMissing
+      ? "This recording has missing chunks. The downloaded files will note the gaps."
+      : allDone
+        ? t("end.reached")
+        : t("end.sending");
 
   return (
     <div className="flex flex-1 justify-center px-[clamp(16px,4vw,44px)] py-7">
@@ -1692,7 +1701,9 @@ function ParticipantUpload({
     );
   }
   const done = upload.tracks > 0 && upload.completeTracks === upload.tracks;
-  const text = done
+  const text = (upload.missingTracks ?? 0) > 0
+    ? `Missing recorded chunks · ${mb(upload.bytes)} received`
+    : done
     ? `✓ Uploaded · ${mb(upload.bytes)}`
     : away
       ? `Offline. Recording is safe on their computer · ${mb(upload.bytes)} sent`

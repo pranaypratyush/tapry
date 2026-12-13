@@ -417,6 +417,8 @@ export interface SessionState {
     tracks: number;
     /** Tracks whose client has confirmed every chunk is uploaded. */
     completeTracks: number;
+    /** Finished tracks with known missing chunks. */
+    missingTracks?: number;
     bytes: number;
   }>;
   /** Each participant's latest quality report (alerts), for the host's view. */

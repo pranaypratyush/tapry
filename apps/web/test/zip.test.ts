@@ -118,6 +118,17 @@ describe("zip download", () => {
     expect(aboutLater!.text).toContain("Missing from these files: nothing.");
   });
 
+  it("reports missing trailing chunks in the archive note", async () => {
+    await processed();
+    const track = await t.call(`/sessions/${t.sessionId}/tracks`, { recordingId: t.recordingId, kind: "audio", mimeType: "audio/webm;codecs=opus", startedAt: t.now() });
+    await t.db.query("UPDATE tracks SET status = 'complete', last_seq = 2, missing_seqs = ARRAY[2] WHERE id = $1", [track.body.trackId]);
+    const response = await download();
+    expect(response.status).toBe(200);
+    const [about] = readZip(Buffer.from(await response.arrayBuffer()));
+    expect(about!.text).toContain("one or more recorded chunks are missing");
+    expect(about!.text).not.toContain("Missing from these files: nothing.");
+  });
+
   it("is refused until the recording has been processed", async () => {
     const res = await download();
     expect(res.status).toBe(409);
