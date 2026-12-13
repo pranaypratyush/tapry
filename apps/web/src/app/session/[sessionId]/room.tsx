@@ -1537,9 +1537,11 @@ function EndedView({
         )}
         {!isHost && (
           <Notice tone={allDone ? "ok" : "warn"}>
-            {allDone
-              ? t("end.free")
-              : t("end.reopen")}
+            {ownMissing
+              ? "Some recorded chunks are missing. Check the notes included with the downloaded files."
+              : allDone
+                ? t("end.free")
+                : t("end.reopen")}
           </Notice>
         )}
         {/* Only once their upload is done: nothing should compete with "keep this tab open". */}
