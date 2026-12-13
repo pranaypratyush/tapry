@@ -168,6 +168,7 @@ export const es: Messages = {
   "room.call.connected": "Llamada: conectada",
   "room.call.reconnecting": "Llamada: reconectando… (la grabación continúa)",
   "room.call.failed": "Llamada no disponible (la grabación continúa)",
+  "room.call.cameraUnavailable": "La cámara no está disponible en la llamada. Tu micrófono sigue conectado.",
   "room.up.behind": "Grabando en este dispositivo. La subida lleva {seconds} s de retraso; se pondrá al día.",
   "room.up.recording": "Grabando en este dispositivo y subiendo sobre la marcha ({sent} enviados).",
   "room.up.finishing": "Terminando la grabación en este dispositivo. Deja esta pestaña abierta.",

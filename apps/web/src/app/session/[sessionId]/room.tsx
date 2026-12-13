@@ -461,6 +461,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
         </div>
       )}
       {micMuted && recording && <AlertLine>{t("room.muted")}</AlertLine>}
+      {callLive && call.cameraUnavailable && <AlertLine>{t("room.call.cameraUnavailable")}</AlertLine>}
       {screenMayLock && awake && <AlertLine>{t("room.screenOn")}</AlertLine>}
     </>
   );

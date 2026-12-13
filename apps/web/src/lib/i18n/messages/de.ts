@@ -168,6 +168,7 @@ export const de: Messages = {
   "room.call.connected": "Gespräch: verbunden",
   "room.call.reconnecting": "Gespräch: wird wieder verbunden… (die Aufnahme läuft weiter)",
   "room.call.failed": "Gespräch nicht verfügbar (die Aufnahme läuft weiter)",
+  "room.call.cameraUnavailable": "Die Kamera ist im Anruf nicht verfügbar. Dein Mikrofon ist weiterhin verbunden.",
   "room.up.behind": "Aufnahme auf diesem Gerät. Der Upload liegt {seconds} s zurück; er holt auf.",
   "room.up.recording": "Aufnahme auf diesem Gerät, der Upload läuft mit ({sent} gesendet).",
   "room.up.finishing": "Die Aufnahme auf diesem Gerät wird abgeschlossen. Lassen Sie diesen Tab offen.",

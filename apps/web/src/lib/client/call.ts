@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "./api";
 import { deviceLine, diagFor, errorLine, isAppleWebKit, receivedVideoLine, sentFrames, sentVideoLine, type Note } from "./diag";
-import { canPreviewFilters, startFilteredTrack, type FilteredTrack } from "./filter-picture";
+import { startFilteredTrack, type FilteredTrack } from "./filter-picture";
 import { getPersonMask } from "./person-mask";
 
 export type CallStatus = "off" | "connecting" | "connected" | "reconnecting" | "failed";
@@ -41,6 +41,7 @@ export interface CallState {
   localSpeaking: boolean;
   /** The browser blocked autoplay; call `startAudio` from a click. */
   audioBlocked: boolean;
+  cameraUnavailable: boolean;
 }
 
 const CALL_VIDEO = { width: 640, height: 360, frameRate: 24 };
@@ -55,6 +56,7 @@ interface LocalTracks {
   cam?: MediaStreamTrack;
   micSource?: MediaStreamTrack;
   cameraSource?: MediaStreamTrack;
+  cameraUnavailable?: boolean;
   /** While the person has picture filters: the camera copy drawn with them, sent instead of it. */
   picture?: FilteredTrack;
   /** Apple's WebKit: the call always sends a drawn picture, filters or not (see publishCamera). */
@@ -72,14 +74,12 @@ interface LocalTracks {
 }
 
 /**
- * The live call. It runs beside the recording and never touches it: what goes to
- * LiveKit are clones of the camera and mic tracks, scaled down for the call, so a
- * bad connection only degrades the call while the local recording stays full quality.
- * The person's filters are shown on those clones only (picture: drawn on a canvas; noise
- * removal: the browser's own, on the mic clone); the recorder's tracks are never involved.
+ * The live call runs beside the recording. LiveKit gets a mic clone and a small
+ * copy or canvas picture of the camera. Camera filters are drawn on the canvas
+ * and live noise suppression is applied to the mic clone.
  */
 export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boolean, filters: TrackFilters = NO_FILTERS, capture = stream) {
-  const [state, setState] = useState<CallState>({ status: "off", peers: [], localSpeaking: false, audioBlocked: false });
+  const [state, setState] = useState<CallState>({ status: "off", peers: [], localSpeaking: false, audioBlocked: false, cameraUnavailable: false });
   const room = useRef<Room | null>(null);
   const local = useRef<LocalTracks>({});
   const wanted = useRef(filters);
@@ -149,6 +149,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         peers,
         localSpeaking: r.localParticipant.isSpeaking,
         audioBlocked: !r.canPlaybackAudio,
+        cameraUnavailable: current.tracks.cameraUnavailable ?? false,
       });
     };
 
@@ -239,6 +240,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         r.on(RoomEvent.Reconnected, () => {
           if (!isCurrent()) return;
           void syncInputs(r, tracks, stream, () => wanted.current, note)
+            .then(() => snapshot(r))
             .catch(reportInputError)
             .finally(() => { if (!isCurrent()) releaseTracks(tracks); });
         });
@@ -281,6 +283,12 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     if (r?.state !== ConnectionState.Connected) return;
     const tracks = local.current;
     void syncInputs(r, tracks, stream, () => wanted.current, noteRef.current)
+      .then(() => {
+        if (local.current === tracks) {
+          const cameraUnavailable = tracks.cameraUnavailable ?? false;
+          setState((s) => s.cameraUnavailable === cameraUnavailable ? s : { ...s, cameraUnavailable });
+        }
+      })
       .catch(reportInputError)
       .finally(() => { if (local.current !== tracks) releaseTracks(tracks); });
   }, [capture, filters, stream]);
@@ -346,7 +354,7 @@ async function publishScreen(r: Room, local: LocalTracks, track: MediaStreamTrac
   });
 }
 
-async function publish(r: Room, stream: MediaStream, local: LocalTracks, filters: TrackFilters, note: Note) {
+async function publish(r: Room, stream: MediaStream, local: LocalTracks, latest: () => TrackFilters, note: Note) {
   const mic = stream.getAudioTracks().find((track) => track.readyState === "live");
   const cam = stream.getVideoTracks().find((track) => track.readyState === "live");
   if (mic && mic !== local.micSource) {
@@ -375,7 +383,8 @@ async function publish(r: Room, stream: MediaStream, local: LocalTracks, filters
     releasePicture(local);
     local.cam?.stop();
     local.cam = local.video = undefined;
-    await publishCamera(r, cam, local, filters, note);
+    local.cameraUnavailable = false;
+    await publishCamera(r, cam, local, latest, note);
     local.cameraSource = cam;
   }
 }
@@ -439,14 +448,14 @@ function reportSent(video: LocalVideoTrack, note: Note) {
  * test, 16 Nov 2026). The canvas is drawn at the call's size, so the encoder gets a small picture.
  * The camera is only read here: never sized, disabled or stopped by the call.
  */
-async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, filters: TrackFilters, note: Note) {
+async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, latest: () => TrackFilters, note: Note) {
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
-    if (r.state !== ConnectionState.Connected) return false;
+    if (r.state !== ConnectionState.Connected) return;
     const began = performance.now();
     let picture: FilteredTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
-      picture = filteredCopy(cam, drawable(filters), true);
+      picture = filteredCopy(cam, latest(), true);
       local.alwaysPicture = true;
       local.picture = picture;
       video = new LocalVideoTrack(picture.track, undefined, true);
@@ -460,14 +469,12 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       note("call.video_published", `try ${attempt}, ${Math.round(performance.now() - began)} ms, drawn from ${s.width ?? "?"}x${s.height ?? "?"}`);
       local.stopStats?.();
       local.stopStats = reportSent(video, note);
-      return true;
+      return;
     } catch (err) {
       note("call.video_publish_failed", `try ${attempt}, drawn: ${errorLine(err)}`);
       console.warn("[call] camera", err);
-      // Without a canvas picture, publish the plain camera copy.
-      if (!picture) return false;
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
-      picture.stop();
+      picture?.stop();
       if (local.picture === picture) {
         local.picture = undefined;
         local.alwaysPicture = undefined;
@@ -476,7 +483,8 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
-  return false;
+  local.cameraUnavailable = true;
+  note("call.video_given_up");
 }
 
 /** How many times the camera is offered to a call before it carries on with sound only. */
@@ -490,11 +498,10 @@ const SIZE_WAIT_MS = 2000;
  * times. (It used to fail the whole call, which then left and rejoined every ten seconds on
  * an iPhone whose camera wouldn't publish: seen in the call server's log, 16 Nov 2026.)
  */
-async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, filters: TrackFilters, note: Note) {
-  // Apple's WebKit has one capture for every copy of a camera: asking this copy for a small
-  // size can change or stall the camera the recorder is using. There the encoder scales instead.
-  const shared = typeof navigator !== "undefined" && isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
-  if (shared && await publishDrawnCamera(r, cam, local, filters, note)) return;
+async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, latest: () => TrackFilters, note: Note) {
+  if (typeof navigator !== "undefined" && isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints)) {
+    return publishDrawnCamera(r, cam, local, latest, note);
+  }
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
     if (r.state !== ConnectionState.Connected) return;
     const began = performance.now();
@@ -505,17 +512,16 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       clone = cam.clone();
       clone.enabled = cam.enabled;
       // Scales only the clone; the original keeps recording at full resolution.
-      const sized = shared
-        ? "left to the encoder"
-        : await Promise.race([
-            clone
-              .applyConstraints({ width: { ideal: CALL_VIDEO.width }, height: { ideal: CALL_VIDEO.height }, frameRate: { max: CALL_VIDEO.frameRate } })
-              .then(() => "applied", () => "refused"),
-            new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), SIZE_WAIT_MS)),
-          ]);
+      const sized = await Promise.race([
+        clone
+          .applyConstraints({ width: { ideal: CALL_VIDEO.width }, height: { ideal: CALL_VIDEO.height }, frameRate: { max: CALL_VIDEO.frameRate } })
+          .then(() => "applied", () => "refused"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), SIZE_WAIT_MS)),
+      ]);
       local.cam = clone;
       // With picture filters, the others never see the plain picture, not even for a moment.
-      if (!shared && hasVideoFilters(filters) && canPreviewFilters()) local.picture = filteredCopy(clone, filters);
+      const filters = latest();
+      if (hasVideoFilters(filters)) local.picture = filteredCopy(clone, filters);
       video = new LocalVideoTrack(local.picture?.track ?? clone, undefined, true);
       local.video = video;
       await r.localParticipant.publishTrack(video, {
@@ -523,10 +529,9 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
         simulcast: false,
         videoEncoding: { maxBitrate: 600_000, maxFramerate: CALL_VIDEO.frameRate },
       });
-      // Firefox ignores those constraints on a cloned camera track and keeps its full size, and
-      // on Apple's WebKit they are never asked. Then the encoder scales the call's copy down
-      // instead (the camera itself is left alone), by its short side, so a phone held upright
-      // (2160x3840) becomes 360x640. The filtered picture is at the call's size already.
+      // Firefox ignores those constraints on a cloned camera track and keeps its full size.
+      // Scale the copy by its short side in the encoder (2160x3840 becomes 360x640).
+      // The filtered picture is already at the call's size.
       const settings = clone.getSettings();
       const short = local.picture ? 0 : Math.min(settings.width ?? 0, settings.height ?? 0);
       if (short > CALL_VIDEO.height * 1.1) await scaleDown(video, short / CALL_VIDEO.height);
@@ -552,6 +557,7 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
+  local.cameraUnavailable = true;
   note("call.video_given_up");
 }
 
@@ -560,9 +566,6 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
 const filteredCopy = (source: MediaStreamTrack, filters: TrackFilters, inPage = false) =>
   // Background blur uses the mask the room keeps running (person-mask.ts); until there is one, the whole picture is blurred.
   startFilteredTrack(source, { maxHeight: CALL_VIDEO.height, frameRate: CALL_VIDEO.frameRate, filters, mask: getPersonMask, inPage });
-
-/** The filters a drawn picture can show here: none where the canvas can't draw them. */
-const drawable = (filters: TrackFilters) => (hasVideoFilters(filters) && canPreviewFilters() ? filters : NO_FILTERS);
 
 /** Stops the canvas picture, and the camera copy behind it (LiveKit only stops the track it holds). */
 function releasePicture(local: LocalTracks) {
@@ -591,7 +594,7 @@ const reportInputError = (err: unknown) => console.warn("[call] could not publis
 function syncInputs(r: Room, local: LocalTracks, stream: MediaStream, latest: () => TrackFilters, note: Note) {
   const update = (local.chain ?? Promise.resolve()).then(async () => {
     if (r.state !== ConnectionState.Connected) return;
-    await publish(r, stream, local, latest(), note);
+    await publish(r, stream, local, latest, note);
     const filters = latest();
     try {
       await syncPicture(local, filters);
@@ -607,11 +610,11 @@ function syncInputs(r: Room, local: LocalTracks, stream: MediaStream, latest: ()
 async function syncPicture(local: LocalTracks, filters: TrackFilters) {
   const { video, cam } = local;
   // Apple's WebKit: always a drawn picture; only what it is drawn with changes.
-  if (local.alwaysPicture) return local.picture?.setFilters(drawable(filters));
+  if (local.alwaysPicture) return local.picture?.setFilters(filters);
   if (!video || !cam || !video.sender) return;
-  const want = hasVideoFilters(filters) && canPreviewFilters() && cam.readyState === "live";
-  if (want && local.picture) return local.picture.setFilters(filters);
-  if (want) {
+  if (hasVideoFilters(filters)) {
+    if (local.picture) return local.picture.setFilters(filters);
+    if (cam.readyState !== "live") return;
     const picture = filteredCopy(cam, filters);
     cam.enabled = !video.isMuted;
     try {

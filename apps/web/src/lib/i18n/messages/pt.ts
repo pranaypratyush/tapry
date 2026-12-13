@@ -168,6 +168,7 @@ export const pt: Messages = {
   "room.call.connected": "Chamada: ligada",
   "room.call.reconnecting": "Chamada: a religar… (a gravação continua)",
   "room.call.failed": "Chamada indisponível (a gravação continua)",
+  "room.call.cameraUnavailable": "A câmara está indisponível na chamada. O teu microfone continua ligado.",
   "room.up.behind": "A gravar neste dispositivo. O envio está {seconds} s atrasado; vai recuperar.",
   "room.up.recording": "A gravar neste dispositivo e a enviar à medida ({sent} enviados).",
   "room.up.finishing": "A terminar a gravação neste dispositivo. Mantenha este separador aberto.",

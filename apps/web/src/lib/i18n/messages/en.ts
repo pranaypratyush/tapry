@@ -175,6 +175,7 @@ export const en = {
   "room.call.connected": "Call: connected",
   "room.call.reconnecting": "Call: reconnecting… (recording continues)",
   "room.call.failed": "Call unavailable (recording continues)",
+  "room.call.cameraUnavailable": "The camera is unavailable in the call. Your microphone is still connected.",
   "room.up.behind": "Recording on this device. Upload is {seconds} s behind; it will catch up.",
   "room.up.recording": "Recording on this device and uploading as you go ({sent} sent).",
   "room.up.finishing": "Finishing the recording on this device. Keep this tab open.",
