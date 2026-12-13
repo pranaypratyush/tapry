@@ -18,7 +18,7 @@ export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: 
   const [ticket, setTicket] = useState<SessionTicket | null | undefined>(undefined);
   const [ready, setReady] = useState<ReadyToJoin | null>(null);
 
-  const [tab, setTab] = useState<"checking" | "held" | "elsewhere">("checking");
+  const [tab, setTab] = useState<"checking" | "held" | "elsewhere" | "recovery-error">("checking");
 
   useEffect(() => setTicket(loadTicket(sessionId)), [sessionId]);
   useEffect(() => {
@@ -32,7 +32,10 @@ export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: 
           // The previous tab may have joined with a newer ticket.
           setTicket(loadTicket(sessionId));
           setTab("held");
-        }).catch((err) => console.error("[recording] recovery failed", err));
+        }).catch((err) => {
+          console.error("[recording] recovery failed", err);
+          if (!cancelled) setTab("recovery-error");
+        });
       },
       () => setTab("elsewhere"),
     );
@@ -53,6 +56,19 @@ export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: 
     );
   }
   if (tab === "checking") return null;
+  if (tab === "recovery-error") return (
+    <div className="mx-auto max-w-xl px-4 py-16">
+      <Notice tone="warn">
+        This browser cannot safely check whether another tab is recording. Close other Tapry tabs before recovering recordings.
+        <button type="button" onClick={() => {
+          setTab("checking");
+          void rescanPipeline({ allowUnsafeRecovery: !navigator.locks }).then(() => {
+            setTicket(loadTicket(sessionId)); setTab("held");
+          }).catch(() => setTab("recovery-error"));
+        }}>Recover recordings and continue</button>
+      </Notice>
+    </div>
+  );
   if (tab === "elsewhere") {
     return (
       <div className="mx-auto max-w-xl px-4 py-16">

@@ -184,11 +184,11 @@ export function getPipeline(): Promise<Pipeline> {
 
 /** Rescan after taking the session lock; serialize scans with initial recovery and each other. */
 let recoveryScan: Promise<void> = Promise.resolve();
-export async function rescanPipeline(): Promise<void> {
+export async function rescanPipeline(opts: { allowUnsafeRecovery?: boolean } = {}): Promise<void> {
   const current = recoveryScan.catch(() => {}).then(async () => {
     const p = await getPipeline();
-    await p.queue.resume({ only: t => t.kind !== "mask" });
-    await p.maskQueue.resume({ only: t => t.kind === "mask" });
+    await p.queue.resume({ only: t => t.kind !== "mask", ...opts });
+    await p.maskQueue.resume({ only: t => t.kind === "mask", ...opts });
   });
   recoveryScan = current;
   await current;

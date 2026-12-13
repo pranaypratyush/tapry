@@ -84,6 +84,7 @@ export class UploadQueue {
   private closed = false;
   private volatileBytes = 0;
   private volatileBudgetBytes: number;
+  private volatileWaiters = new Map<string, Array<() => void>>();
   private onOnline = () => this.retryNow();
 
   constructor(opts: UploadQueueOptions) {
@@ -135,7 +136,10 @@ export class UploadQueue {
    * `only` picks the tracks this queue takes, when several queues share one store (for example
    * one for the recording and one for its helper tracks, so each reports its own progress).
    */
-  async resume(opts: { only?: (track: TrackInfo) => boolean } = {}) {
+  async resume(opts: { only?: (track: TrackInfo) => boolean; allowUnsafeRecovery?: boolean } = {}) {
+    if (typeof window !== "undefined" && !globalThis.navigator?.locks && !opts.allowUnsafeRecovery) {
+      throw new Error("Automatic recovery requires browser locks; pending recordings remain on this device.");
+    }
     for (let track of await this.store.listTracks()) {
       if (opts.only && !opts.only(track)) continue;
       if (await isLockHeld(trackLockName(track.sessionId, track.trackId))) continue;
@@ -173,6 +177,24 @@ export class UploadQueue {
         this.finishTrack(info);
       }
     }
+  }
+
+  /** Keep the recorder's ownership until all non-durable chunks have left memory. */
+  whenVolatileDrained(sessionId: string, trackId: string): Promise<void> {
+    const key = trackKey(sessionId, trackId);
+    if (!this.hasVolatileFor(key)) return Promise.resolve();
+    return new Promise(resolve => this.volatileWaiters.set(key, [...(this.volatileWaiters.get(key) ?? []), resolve]));
+  }
+
+  private hasVolatileFor(key: string) {
+    const prefix = key + "\u0000";
+    return [...this.waiting, ...this.uploading].some(([k, j]) => k.startsWith(prefix) && (j.volatileBytes ?? 0) > 0);
+  }
+
+  private notifyVolatile(key: string) {
+    if (this.hasVolatileFor(key)) return;
+    for (const resolve of this.volatileWaiters.get(key) ?? []) resolve();
+    this.volatileWaiters.delete(key);
   }
 
   /** Skip backoff and retry everything now (called automatically on the `online` event). */
@@ -273,6 +295,7 @@ export class UploadQueue {
           ? { ...job, notBefore: Infinity } : this.backoff(job));
       }
     }
+    this.notifyVolatile(trackKey(sessionId, trackId));
     this.pump();
   }
 
@@ -298,6 +321,7 @@ export class UploadQueue {
     this.gone.add(key);
     for (const [k, job] of this.waiting) if (k.startsWith(key + "\u0000")) { this.releaseCapture(job.volatileBytes ?? 0); this.waiting.delete(k); }
     this.tracksWaiting.delete(key);
+    this.notifyVolatile(key);
     // If this fails, the next page load finds the track again and the server says 410 again.
     await this.store.deleteTrack(sessionId, trackId).catch((err) => (this.lastError = err));
   }

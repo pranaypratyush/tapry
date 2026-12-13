@@ -196,7 +196,7 @@ export class TrackRecorder {
       this.opts.onError?.(err);
     }
     this.opts.queue.finishTrack(info);
-    this.releaseLock();
+    void this.opts.queue.whenVolatileDrained(info.sessionId, info.trackId).then(this.releaseLock);
     this.state = "stopped";
     if (unexpected) this.opts.onUnexpectedStop?.();
     return info;
