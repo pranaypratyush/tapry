@@ -91,8 +91,8 @@ export class UploadService {
    * they register (and upload) once they're back, possibly after Stop.
    */
   async createTrack(p: Participant, body: z.infer<typeof createTrackBody>) {
-    const [recording] = await this.db.query<{ status: string; started_at: number; stopped_at: number | null; deleted_at: Date | null; mine: number }>(
-      `SELECT status, started_at, stopped_at, coalesce(deleted_at, raw_deleted_at) AS deleted_at,
+    const [recording] = await this.db.query<{ status: string; started_at: number; stopped_at: number | null; deleted_at: Date | null; raw_deleted_at: Date | null; mine: number }>(
+      `SELECT status, started_at, stopped_at, deleted_at, raw_deleted_at,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.participant_id = $3) AS mine
        FROM recordings r WHERE id = $1 AND session_id = $2`,
       [body.recordingId, p.sessionId, p.id],
@@ -100,7 +100,7 @@ export class UploadService {
     if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
     // A producer is in the call, never in the recording.
     if (p.producer) throw new ApiError(409, "not_recorded", "A producer isn't recorded");
-    if (recording.deleted_at) throw recordingGone();
+    checkRemoved(recording);
     this.checkOpen(recording);
     // A track began while the recording ran: not before Record (clock error aside), not after Stop.
     const startedBeforeStop =
@@ -213,7 +213,8 @@ export class UploadService {
   }
 
   async commitChunk(p: Participant, trackId: string, seq: number, body: z.infer<typeof commitChunkBody>) {
-    this.checkOpen(await this.ownedTrack(p, trackId));
+    const owned = await this.ownedTrack(p, trackId);
+    this.checkOpen(owned);
     const key = chunkStorageKey(p.sessionId, trackId, seq);
 
     // Trust storage, not the client: the object must really be there, whole.
@@ -226,13 +227,20 @@ export class UploadService {
       throw new ApiError(409, "checksum_mismatch", `Stored chunk ${seq} does not match its checksum`);
     }
 
-    const inserted = await this.db.query(
-      `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (track_id, seq) DO NOTHING
-       RETURNING seq`,
-      [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
-    );
+    const inserted = await this.db.transaction(async (tx) => {
+      // This lock conflicts with the processing-start update and purge's marker.
+      // Processing collects after a holder commits. A chunk arriving after
+      // collection gets its timestamp after acquiring the lock.
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+      checkRemoved(recording);
+      return tx.query(
+        `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key, committed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+         ON CONFLICT (track_id, seq) DO NOTHING
+         RETURNING seq`,
+        [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
+      );
+    });
     if (inserted.length === 0) {
       const existing = await this.committedChunk(trackId, seq);
       if (existing?.sha256 !== body.sha256) {
@@ -251,6 +259,8 @@ export class UploadService {
     const owned = await this.ownedTrack(p, trackId);
     this.checkOpen(owned);
     const result = await this.db.transaction(async (tx): Promise<TrackCompletion> => {
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+      checkRemoved(recording);
       const [track] = await tx.query<TrackRow>("SELECT id, session_id, recording_id, participant_id, mime_type, status, last_seq, missing_seqs[1:10001] AS missing_seqs, cardinality(missing_seqs) AS missing_count FROM tracks WHERE id = $1 FOR UPDATE", [trackId]);
       if (track!.status !== "recording") {
         return {
@@ -319,16 +329,16 @@ export class UploadService {
   }
 
   private async ownedTrack(p: Participant, trackId: string) {
-    const [track] = await this.db.query<TrackRow & { deleted_at: Date | null; started_at: number; stopped_at: number | null }>(
+    const [track] = await this.db.query<TrackRow & { deleted_at: Date | null; raw_deleted_at: Date | null; started_at: number; stopped_at: number | null }>(
       `SELECT t.id, t.session_id, t.recording_id, t.participant_id, t.mime_type, t.status,
-              coalesce(r.deleted_at, r.raw_deleted_at) AS deleted_at, r.started_at, r.stopped_at
+              r.deleted_at, r.raw_deleted_at, r.started_at, r.stopped_at
        FROM tracks t JOIN recordings r ON r.id = t.recording_id
        WHERE t.id = $1 AND t.session_id = $2 AND t.participant_id = $3`,
       [trackId, p.sessionId, p.id],
     );
     // Same 404 for "doesn't exist" and "not yours", so ids can't be probed.
     if (!track) throw new ApiError(404, "track_not_found", "Track not found");
-    if (track.deleted_at) throw recordingGone();
+    checkRemoved(track);
     return track;
   }
 
@@ -344,9 +354,8 @@ export class UploadService {
 /** How filters are kept on a track: null when nothing is switched on. */
 const storedFilters = (f: TrackFilters | undefined) => (f && hasFileFilters(f) ? JSON.stringify(f) : null);
 
-/**
- * The host deleted the recording, or its originals were removed after the retention period
- * (an upload arriving that late can't join the processed files). 410 is the one answer that tells the recorder to drop its
- * local copy of the track (TrackGoneError) instead of retrying: nobody wants it any more.
- */
-const recordingGone = () => new ApiError(410, "recording_deleted", "The host deleted this recording");
+function checkRemoved(recording: { deleted_at: Date | null; raw_deleted_at: Date | null } | undefined) {
+  // Only deletion of the whole recording tells the recorder to drop a local track.
+  if (!recording || recording.deleted_at) throw new ApiError(410, "recording_deleted", "The host deleted this recording");
+  if (recording.raw_deleted_at) throw new ApiError(409, "originals_removed", "The original uploads were removed after the retention period");
+}

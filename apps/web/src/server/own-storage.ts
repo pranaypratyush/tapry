@@ -180,8 +180,11 @@ export class RoutedStorage implements Storage {
   async presignPut(key: string, opts: { bytes: number; sha256: string; contentType: string }): Promise<PresignedPut> {
     return (await this.of(key)).presignPut(key, opts);
   }
-  async head(key: string): Promise<StoredObject | null> {
-    return (await this.of(key)).head(key);
+  async head(key: string, signal?: AbortSignal): Promise<StoredObject | null> {
+    signal?.throwIfAborted();
+    const storage = await this.of(key);
+    signal?.throwIfAborted();
+    return storage.head(key, signal);
   }
   async openRead(key: string, signal?: AbortSignal) {
     return (await this.of(key)).openRead(key, signal);
