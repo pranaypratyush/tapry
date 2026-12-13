@@ -9,7 +9,9 @@ import { renderRecording, type PipelineOptions, type TrackInput } from "../src/p
 vi.mock("../src/ffmpeg.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/ffmpeg.js")>(),
   probeDurationMs: async () => 40_000,
+  probeFrameTimesMs: async () => [],
   probeStreams: async () => ["video"],
+  probeVideoHeight: async () => null,
   run: vi.fn<typeof run>(),
 }));
 
@@ -78,11 +80,11 @@ it("emits closed speaker and share ranges around the moving-fixture cues", async
   silenceReports.set("camera2-audio.wav", "lavfi.silence_start=0\nlavfi.silence_end=10\nlavfi.silence_start=20");
   silenceReports.set("camera3-audio.wav", "lavfi.silence_start=0\nlavfi.silence_end=20\nlavfi.silence_start=30");
   silenceReports.set("camera4-audio.wav", "lavfi.silence_start=0\nlavfi.silence_end=30");
-  const { graph, inputs, command } = await combined([
+  const { graph, inputs, command, workDir } = await combined([
     ...cameras.flatMap((id) => [track(id, "video"), track(id, "audio")]),
     track("camera2", "video", 25_000),
     track("camera2", "screen", 12_000, 28_000),
-  ]);
+  ], { font: "/font.ttf", nameLabels: true });
 
   const times = [9.999, 10, 11.999, 12, 20, 25, 28, 28.001, 30];
   const expected = [
@@ -99,6 +101,19 @@ it("emits closed speaker and share ranges around the moving-fixture cues", async
     args.some((arg) => arg.includes("start_duration=25.000")))).toBe(true);
   expect(ffmpeg.mock.calls.some(([, args]) => args.includes("camera2-screen-12000.webm") &&
     args.some((arg) => arg.includes("drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,28.000)'")))).toBe(true);
+  const filters = graph.split(";");
+  expect(filters.filter((filter) => filter.includes("label-full-"))).toHaveLength(cameras.length);
+  for (const [slot, camera] of cameras.entries()) {
+    const speaker = filters.find((filter) => filter.endsWith(`[f${slot}]`));
+    const labelPath = join(workDir, `label-full-${slot}.txt`);
+    expect(speaker, "speaker fits into the full frame with tile-colour padding").toContain(
+      "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x202020,setsar=1,drawtext=",
+    );
+    expect(speaker, "speaker label uses its full-frame slot and height").toContain(
+      `fontfile='/font.ttf':textfile='${labelPath}':expansion=none:fontcolor=white:fontsize=37:`,
+    );
+    expect(await readFile(labelPath, "utf8")).toBe(camera);
+  }
   expect(graph).toContain("scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[s0]");
   expect(graph).toContain("scale=352:198:force_original_aspect_ratio=decrease,pad=352:198:(ow-iw)/2:(oh-ih)/2:color=0x202020,setsar=1[p0]");
   expect(graph).toContain("[cs0][p0]overlay=x=1540:y=854:shortest=0:enable='between(t,12,28)'[cp0]");
@@ -120,7 +135,7 @@ it("emits closed speaker and share ranges around the moving-fixture cues", async
   expect(visible(shareBelow)).not.toEqual(expected);
 });
 
-it("keeps first-shot speaker layering on a return, later shares on top, and the logo last", async () => {
+it("reuses the first speaker layer on a return, puts later shares on top, and renders the logo last", async () => {
   silenceReports.set("a-audio.wav", "lavfi.silence_start=10\nlavfi.silence_end=20\nlavfi.silence_start=30");
   silenceReports.set("b-audio.wav", "lavfi.silence_start=0\nlavfi.silence_end=10\nlavfi.silence_start=20");
   const onSkipped = vi.fn();
