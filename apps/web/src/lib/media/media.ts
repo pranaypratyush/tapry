@@ -228,11 +228,19 @@ export function browserChecks(env: BrowserEnv): Check[] {
   if (!env.hasMediaRecorder) {
     checks.push({ id: "recorder", tone: "danger", label: "This browser can't record. Use Chrome, Edge, Firefox or Safari.", msg: ["chk.noRecorder"] });
   } else {
+    let format: string | undefined;
     try {
-      const format = pickMimeType("video", env.isTypeSupported).split(";")[0];
-      checks.push({ id: "recorder", tone: "ok", label: `Recording supported (${format})`, msg: ["chk.recorderOk", { format: format ?? "" }] });
+      format = pickMimeType("video", env.isTypeSupported).split(";")[0];
     } catch {
       checks.push({ id: "recorder", tone: "danger", label: "This browser can't record video. Try Chrome or Edge.", msg: ["chk.noVideo"] });
+    }
+    if (format) {
+      try {
+        pickMimeType("audio", env.isTypeSupported);
+        checks.push({ id: "recorder", tone: "ok", label: `Recording supported (${format})`, msg: ["chk.recorderOk", { format }] });
+      } catch {
+        checks.push({ id: "recorder", tone: "danger", label: "This browser can't record in a supported audio format. Try Chrome or Edge.", msg: ["chk.noRecorder"] });
+      }
     }
   }
   checks.push(

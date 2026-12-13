@@ -126,7 +126,7 @@ describe("browser checks", () => {
   const chrome: BrowserEnv = {
     isSecureContext: true,
     hasMediaRecorder: true,
-    isTypeSupported: (t) => t === "video/webm;codecs=vp9,opus",
+    isTypeSupported: (t) => ["video/webm;codecs=vp9,opus", "audio/webm;codecs=opus"].includes(t),
     hasIndexedDB: true,
     userAgent: "Mozilla/5.0 (Macintosh) Chrome/130",
   };
@@ -135,6 +135,15 @@ describe("browser checks", () => {
     const checks = browserChecks(chrome);
     expect(checks.every((c) => c.tone === "ok")).toBe(true);
     expect(checks.find((c) => c.id === "recorder")?.label).toContain("video/webm");
+  });
+
+  it("blocks admission before Record when the camera supports WebM but the mic only supports Ogg", () => {
+    const supports = new Set(["video/webm;codecs=vp9,opus", "audio/ogg;codecs=opus"]);
+    const check = () => browserChecks({ ...chrome, isTypeSupported: (type) => supports.has(type) }).find((c) => c.id === "recorder");
+    expect(check()).toMatchObject({ tone: "danger", msg: ["chk.noRecorder"] });
+
+    supports.add("audio/mp4;codecs=mp4a.40.2");
+    expect(check()).toMatchObject({ tone: "ok" });
   });
 
   it("blocks insecure pages, missing MediaRecorder and missing storage", () => {

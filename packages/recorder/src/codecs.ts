@@ -9,9 +9,9 @@ const VIDEO_TYPES = [
   "video/mp4",
 ];
 
+// Match the WebM and MP4 containers accepted by the worker.
 const AUDIO_TYPES = [
   "audio/webm;codecs=opus",
-  "audio/ogg;codecs=opus",
   "audio/mp4;codecs=mp4a.40.2",
   "audio/webm",
   "audio/mp4",
