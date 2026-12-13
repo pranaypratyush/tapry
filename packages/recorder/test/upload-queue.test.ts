@@ -68,10 +68,12 @@ describe("UploadQueue", () => {
   });
 
   it.each([
-    { hint: undefined, attemptsAt: [0, 500, 1250, 2000] },
-    { hint: "2", attemptsAt: [0, 2000] },
-    { hint: "Thu, 01 Jan 1970 00:00:03 GMT", attemptsAt: [0, 3000] },
-  ])("uploads a quota-refused chunk when eligible (Retry-After: $hint)", async ({ hint, attemptsAt }) => {
+    { hint: undefined, retryMaxMs: 750, attemptsAt: [0, 500, 1250, 2000] },
+    { hint: "2", retryMaxMs: 5000, attemptsAt: [0, 2000] },
+    { hint: "Thu, 01 Jan 1970 00:00:03 GMT", retryMaxMs: 5000, attemptsAt: [0, 3000] },
+    { hint: "86400", retryMaxMs: 750, attemptsAt: [0, 750] },
+    { hint: "Fri, 02 Jan 1970 00:00:00 GMT", retryMaxMs: 750, attemptsAt: [0, 750] },
+  ])("uploads a quota-refused chunk when eligible (Retry-After: $hint)", async ({ hint, attemptsAt, retryMaxMs }) => {
     queue.close();
     vi.setSystemTime(0);
     const [meta] = await putChunks(store, 1);
@@ -93,7 +95,7 @@ describe("UploadQueue", () => {
       return new Response(null, { status: 204 });
     });
     queue = new UploadQueue({
-      store, transport: createHttpTransport({ baseUrl: "/api", fetch }), retryMaxMs: 750, random: () => 1,
+      store, transport: createHttpTransport({ baseUrl: "/api", fetch }), retryMaxMs, random: () => 1,
     });
     try {
       await store.putTrack(track);

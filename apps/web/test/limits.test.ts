@@ -57,6 +57,21 @@ describe("how much one person may upload", () => {
     expect(res.body.error).toBe("invalid_body");
   });
 
+  it("reports a permanent quota refusal for a recording that has stopped", async () => {
+    const t = await setup(new FakeStorage(), { bytesPerSecondCap: 1 });
+    const { trackId } = (await expectOk(guestTrack(t))).body;
+    const requestUpload = (bytes: number) => t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/0/upload-url`, {
+      bytes, sha256: sha256("chunk"), mimeType: MIME,
+    });
+    expect((await requestUpload(601)).body.error).toBe("upload_quota");
+    await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
+    t.tick(1000);
+    const refused = await requestUpload(601);
+    expect(refused.status).toBe(413);
+    expect(refused.body.error).toBe("upload_quota_stopped");
+    expect((await requestUpload(600)).status).toBe(200);
+  });
+
   it(`allows ${MAX_TRACKS_PER_PERSON} tracks per person and recording, and still a retry of a known one`, async () => {
     const t = await setup();
     let last = "";
