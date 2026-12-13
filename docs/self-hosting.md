@@ -122,6 +122,11 @@ The NVIDIA overlay also enables CUDA decode for video inputs to the combined MP4
 worker retries the combined MP4 with software decoding and the same encoder. Host workers
 can opt in with `VIDEO_HWACCEL=cuda` when `VIDEO_ENCODER=h264_nvenc`.
 
+After the first positive output timestamp, video renders and clip exports fail the FFmpeg
+command if that timestamp stops advancing for five minutes. Set `FFMPEG_PROGRESS_TIMEOUT_MS`
+in the worker's environment to change this interval. The command's overall deadline also
+covers seeking and filter startup before the first output.
+
 ## Transcripts
 
 On by default. Each person's audio is transcribed separately with whisper.cpp (language

@@ -39,7 +39,7 @@ export async function canEncodeNvenc(ffmpeg: string): Promise<boolean> {
 
 export async function runVideo(ffmpeg: string, args: string[], encoder: VideoEncoder, timeoutMs: number) {
   try {
-    await run(ffmpeg, args, { timeoutMs });
+    await run(ffmpeg, args, { timeoutMs, watchProgress: true });
   } catch (err) {
     if (encoder === "h264_nvenc" && err instanceof FfmpegError) throw new VideoEncodeError(err);
     throw err;

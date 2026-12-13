@@ -1043,7 +1043,7 @@ export class JobRunner {
             await writeFile(ass, captionsAss(cues, from, to, shape));
           }
           const args = kind === "video" && (shape !== "wide" || ass) ? shapedClipArgs({ combined: src, people, out, startMs: from, endMs: to, shape, ass, fps }) : clipArgs(src, out, from, to, kind);
-          await runFfmpeg(this.opts.ffmpeg, args, { timeoutMs: 10 * 60 * 1000 });
+          await runFfmpeg(this.opts.ffmpeg, args, { timeoutMs: 10 * 60 * 1000, watchProgress: true });
           const id = newId("out");
           const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
           throwIfCancelled();

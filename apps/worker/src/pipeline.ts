@@ -170,8 +170,8 @@ function cappedVideo(height: VideoHeight, encoder: VideoEncoder) {
   return h264Args(encoder, 20, VIDEO_MAX_BITRATE[height]);
 }
 
-// The default AAC coder in FFmpeg 9.1 can stall as silence gives way to sound.
-const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "twoloop", "-b:a", "192k"];
+// FFmpeg 9.1's nmr and twoloop AAC coders can stall on delayed audio (adelay + apad).
+const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"];
 
 const TILE_BG = "0x202020";
 /** The sharer's camera in the corner of the combined video while their screen fills it. */
@@ -1087,6 +1087,10 @@ export const FONT_CANDIDATES = [
   "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
   "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
   "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+  "/usr/share/fonts/noto/NotoSans-Regular.ttf",
   "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
   "/System/Library/Fonts/Supplemental/Arial.ttf",
   "/System/Library/Fonts/Helvetica.ttc",
@@ -1105,6 +1109,10 @@ export async function findFont(candidates = FONT_CANDIDATES): Promise<string | n
 /** Fonts with many scripts (Arabic, Hebrew, Armenian…), for names Inter has no letters for. */
 export const WIDE_FONT_CANDIDATES = [
   "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+  "/usr/share/fonts/noto/NotoSans-Regular.ttf",
   "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
   "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];

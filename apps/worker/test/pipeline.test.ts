@@ -1203,7 +1203,7 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           // The device stopped making the mask for a while (frames from 0.6 s to 2.4 s are missing).
           const paused = join(dir, "mask-paused.webm");
           await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=black:s=256x144:r=15:d=3,drawbox=x=0:y=0:w=128:h=144:color=white:t=fill",
-            "-vf", "select='lt(t,0.6)+gt(t,2.4)'", "-vsync", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "200k", "-an", paused]);
+            "-vf", "select='lt(t,0.6)+gt(t,2.4)'", "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "200k", "-an", paused]);
           await expectUnblurred("blur-paused", camera({ mask: { rawPath: paused, offsetMs: 0 } }));
         });
 

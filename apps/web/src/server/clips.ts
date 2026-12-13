@@ -127,8 +127,8 @@ export function clipFileName(clip: { startMs: number; endMs: number; title: stri
   return `Clip ${at(clip.startMs)}-${at(clip.endMs)}${title ? ` - ${title}` : ""}${shape}.${ext}`;
 }
 
-// Match the recording encoder to avoid the FFmpeg 9.1 stall after silence.
-const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "twoloop", "-b:a", "192k"];
+// Match the recording encoder: FFmpeg 9.1's nmr and twoloop AAC coders can stall on delayed audio.
+const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"];
 
 /** ffmpeg arguments that cut [startMs, endMs) out of a finished file, exact to the frame (it is re-encoded). */
 export function clipArgs(source: string, out: string, startMs: number, endMs: number, kind: "video" | "wav" | "flac"): string[] {

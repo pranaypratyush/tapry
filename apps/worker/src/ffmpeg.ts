@@ -27,6 +27,13 @@ export function throwIfCancelled(): void {
   if (cancelScope.getStore()?.aborted) throw new CancelledError();
 }
 
+function progressTimeoutMs(): number {
+  const configured = Number(process.env.FFMPEG_PROGRESS_TIMEOUT_MS);
+  return Number.isInteger(configured) && configured > 0 && configured <= 2_147_483_647 ? configured : 5 * 60_000;
+}
+
+const PROGRESS_LINE = /^(?:frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time(?:_us|_ms)?|dup_frames|drop_frames|speed|progress)=/;
+
 /**
  * Runs `work` so that every binary it starts (through `run`, however deep) is killed when
  * `signal` aborts, and none is started after that: each rejects with CancelledError. Lets a
@@ -43,13 +50,15 @@ export function withCancel<T>(signal: AbortSignal, work: () => Promise<T>): Prom
 export function run(
   bin: string,
   args: string[],
-  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean } = {},
+  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean; watchProgress?: boolean } = {},
 ): Promise<string> {
   const cancel = cancelScope.getStore();
   return new Promise((resolve, reject) => {
     if (cancel?.aborted) return reject(new CancelledError());
     const detached = process.platform !== "win32";
-    const child = spawn(bin, args, { detached, stdio: ["ignore", "pipe", "pipe"] });
+    // Watched encodes have one output. Keep the input and decode options in their original order.
+    const commandArgs = opts.watchProgress ? [...args.slice(0, -1), "-nostats", "-progress", "pipe:2", ...args.slice(-1)] : args;
+    const child = spawn(bin, commandArgs, { detached, stdio: ["ignore", "pipe", "pipe"] });
     const stop = () => {
       if (!detached || child.pid === undefined) {
         child.kill("SIGKILL");
@@ -81,19 +90,49 @@ export function run(
         stdout += d;
       }
     });
-    // Keep only the tail: ffmpeg is chatty and only the last lines explain a failure.
-    child.stderr.on("data", (d) => (stderr = (stderr + d).slice(-8000)));
+    const stallMs = opts.watchProgress ? progressTimeoutMs() : undefined;
+    let watchdog: NodeJS.Timeout | undefined;
+    let pendingLine = "";
+    let latestOutputTime = 0;
+    // FFmpeg is chatty and only the last lines explain a failure.
+    const keepStderr = (chunk: string) => { stderr = (stderr + chunk).slice(-8000); };
+    child.stderr.on("data", (d: Buffer) => {
+      const chunk = d.toString();
+      if (stallMs === undefined) return keepStderr(chunk);
+      const lines = (pendingLine + chunk).split("\n");
+      pendingLine = lines.pop()!.slice(-8000);
+      for (const line of lines) {
+        if (!PROGRESS_LINE.test(line)) {
+          keepStderr(line + "\n");
+          continue;
+        }
+        const timestamp = /^out_time_us=(\d+)\r?$/.exec(line);
+        if (!timestamp || failure || cancel?.aborted) continue;
+        const outputTime = Number(timestamp[1]);
+        if (Number.isFinite(outputTime) && outputTime > latestOutputTime) {
+          latestOutputTime = outputTime;
+          // Seeking and filter startup may precede output by minutes. Keep the overall
+          // deadline in charge until the encoder has actually moved past time zero.
+          if (watchdog) watchdog.refresh();
+          else watchdog = setTimeout(() => fail(`${bin} output time did not advance for ${stallMs} ms`), stallMs);
+        }
+      }
+    });
     const timer = opts.timeoutMs
       ? setTimeout(() => fail(`${bin} timed out after ${opts.timeoutMs} ms`), opts.timeoutMs)
       : undefined;
-    child.on("error", (err) => {
+    const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(watchdog);
       cancel?.removeEventListener("abort", stop);
+    };
+    child.on("error", (err) => {
+      cleanup();
       reject(new FfmpegError(`Could not run ${bin}: ${err.message}`, ""));
     });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      cancel?.removeEventListener("abort", stop);
+      cleanup();
+      if (!PROGRESS_LINE.test(pendingLine)) keepStderr(pendingLine);
       // Killed because the work was cancelled: said as that, so nothing treats it as a bad file.
       if (cancel?.aborted) return reject(new CancelledError());
       if (failure) return reject(new FfmpegError(failure, stderr.slice(-2000)));
