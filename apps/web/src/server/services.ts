@@ -23,7 +23,7 @@ import type { Mailer } from "./mail";
 import { MembersService } from "./members";
 import { PaddleBilling, type PaddleOptions } from "./paddle";
 import { OwnStorageService, RoutedStorage, StorageTargets, type MakeStorage } from "./own-storage";
-import { ProcessingService } from "./processing";
+import { ProcessingService, type ScheduleProcessing } from "./processing";
 import { ProductEvents, type AnalyticsConfig } from "./analytics";
 import { RecapService } from "./recap";
 import type { Storage } from "./storage";
@@ -106,8 +106,7 @@ export function createServices(
   let processing: ProcessingService;
   // Processing is queued when the last track finishes uploading or the host presses Stop,
   // whichever comes last; both paths check whether everything has arrived.
-  const maybeProcess = (recordingId: string) =>
-    processing.maybeEnqueue(recordingId).catch((err) => console.error("[processing] enqueue failed", err));
+  const maybeProcess: ScheduleProcessing = (recordingId, tx) => processing.maybeEnqueue(recordingId, tx);
   const paddle = opts.paddle && opts.billing?.cloud ? new PaddleBilling(db, opts.paddle) : null;
   const billing = new BillingService(db, {
     cloud: false,

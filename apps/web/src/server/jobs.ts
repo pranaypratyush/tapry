@@ -119,6 +119,13 @@ interface RecordingRow {
   settings: unknown;
 }
 
+interface RenderChunk {
+  track_id: string;
+  seq: number;
+  storage_key: string;
+  end_ts: number;
+}
+
 class ProcessingClaimLost extends Error {}
 
 /** Which recordings column shows a job type's progress. */
@@ -331,7 +338,7 @@ export class JobRunner {
   }
 
   /** Queue the processing asked for while a run was under way. */
-  private async rerunIfRequested(recordingId: string, db: Queryable = this.db) {
+  private async rerunIfRequested(recordingId: string, db: Queryable) {
     const again = await db.query("UPDATE recordings SET rerun_requested = false WHERE id = $1 AND rerun_requested RETURNING id", [recordingId]);
     if (again.length === 0) return;
     await db.query(
@@ -428,12 +435,10 @@ export class JobRunner {
       await this.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE id = $1", [job.id]);
       return;
     }
-    const startedAt = job.type === "process_recording" ? await this.startProcessing(rec.id, job) : null;
-    if (job.type === "process_recording" && startedAt === null) return;
     if (job.type === "transcribe_recording") {
       await this.db.query("UPDATE recordings SET transcript = 'processing', progress = NULL WHERE id = $1", [rec.id]);
+      this.opts.onChange?.(rec.session_id);
     }
-    this.opts.onChange?.(rec.session_id);
 
     // The host can stop it (cancel_requested on the job): looked for every few seconds, and at
     // once, for a job that was stopped while it waited to be picked up again.
@@ -450,9 +455,14 @@ export class JobRunner {
     const work = await mkdtemp(join(tmpdir(), "tapry-job-"));
     const started = Date.now();
     try {
+      const render = job.type === "process_recording" ? await this.startProcessing(rec.id, job) : null;
+      if (job.type === "process_recording") {
+        if (!render) return;
+        this.opts.onChange?.(rec.session_id);
+      }
       await withCancel(stop.signal, async () => {
         if (stop.signal.aborted) throw new CancelledError();
-        if (startedAt !== null) await this.processRecording(rec, work, job, startedAt);
+        if (render) await this.processRecording(rec, work, job, render);
         else await this.transcribeRecording(rec, work, job);
       });
       console.log(`[worker] ${job.type} ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s`);
@@ -476,23 +486,27 @@ export class JobRunner {
       const reason = err instanceof FfmpegError ? `${err.message}: ${err.stderrTail.split("\n").slice(-3).join(" ")}` : String(err);
       console.error(`[worker] ${job.type} ${job.id} attempt ${job.attempts} failed:`, reason);
       const finalAttempt = job.attempts >= (this.opts.maxAttempts ?? 3);
-      await this.db.query(
-        finalAttempt
-          ? "UPDATE jobs SET status = 'failed', finished_at = now(), error = $2 WHERE id = $1"
-          : "UPDATE jobs SET status = 'queued', run_after = now() + make_interval(secs => $3), error = $2 WHERE id = $1",
-        finalAttempt ? [job.id, reason.slice(0, 2000)] : [job.id, reason.slice(0, 2000), 30 * job.attempts],
-      );
-      if (job.type === "process_recording") {
-        await this.db.query("UPDATE recordings SET processing = $2, processing_error = $3 WHERE id = $1", [
-          rec.id,
-          finalAttempt ? "failed" : "queued",
-          finalAttempt ? "Processing failed. Try again, or check the server logs." : null,
-        ]);
-        // A track that finished during this run may be what it needed.
-        if (finalAttempt) await this.rerunIfRequested(rec.id);
-      } else {
-        await this.db.query("UPDATE recordings SET transcript = $2 WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
-      }
+      await this.db.transaction(async (tx) => {
+        await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [rec.id]);
+        const [updated] = await tx.query(
+          finalAttempt
+            ? "UPDATE jobs SET status = 'failed', finished_at = now(), error = $2 WHERE id = $1 AND status = 'running' AND attempts = $3 RETURNING id"
+            : "UPDATE jobs SET status = 'queued', run_after = now() + make_interval(secs => $4), error = $2 WHERE id = $1 AND status = 'running' AND attempts = $3 RETURNING id",
+          finalAttempt ? [job.id, reason.slice(0, 2000), job.attempts] : [job.id, reason.slice(0, 2000), job.attempts, 30 * job.attempts],
+        );
+        if (!updated) return;
+        if (job.type === "process_recording") {
+          await tx.query("UPDATE recordings SET processing = $2, processing_error = $3 WHERE id = $1", [
+            rec.id,
+            finalAttempt ? "failed" : "queued",
+            finalAttempt ? "Processing failed. Try again, or check the server logs." : null,
+          ]);
+          // A track that finished during this run may be what it needed.
+          if (finalAttempt) await this.rerunIfRequested(rec.id, tx);
+        } else {
+          await tx.query("UPDATE recordings SET transcript = $2 WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
+        }
+      });
     } finally {
       clearInterval(watch);
       await this.db.query("UPDATE recordings SET progress = NULL WHERE id = $1", [rec.id]).catch(() => {});
@@ -515,18 +529,18 @@ export class JobRunner {
 
   private async startProcessing(recordingId: string, job: JobRow) {
     return this.withLease(job, () => this.db.transaction(async (tx) => {
-      // This must conflict with the chunk commit's FOR SHARE. A commit that already
-      // holds the lock becomes visible before we collect, even if its timestamp is
-      // earlier than processing_started_at.
+      // Snapshot render inputs while excluding chunk commits and track completions.
+      // The timestamp also fences publication and lets retention detect later commits.
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
       const [owned] = await tx.query("SELECT id FROM jobs WHERE id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz FOR UPDATE", [job.id, job.attempts, job.locked_until]);
       if (!owned) return null;
-      const [row] = await tx.query<{ started_at: string }>(
-        `UPDATE recordings SET processing = 'processing', processing_started_at = now(), progress = NULL, rerun_requested = false
-         WHERE id = $1 RETURNING processing_started_at::text AS started_at`,
+      const [row] = await tx.query<{ started_at: string; media_version: number }>(
+        `UPDATE recordings SET processing = 'processing', processing_started_at = clock_timestamp(), progress = NULL,
+                               rerun_requested = false, scheduled_media_version = media_version
+         WHERE id = $1 RETURNING processing_started_at::text AS started_at, media_version`,
         [recordingId],
       );
-      return row?.started_at ?? null;
+      return row ? { ...row, ...await this.readRenderInputs(tx, recordingId) } : null;
     }));
   }
 
@@ -699,14 +713,14 @@ export class JobRunner {
     return Math.max(1, Math.round((this.opts.lockMs ?? 10 * 60 * 1000) / 1000));
   }
 
-  private async processRecording(rec: RecordingRow, work: string, job: JobRow, startedAt: string) {
-    const { outputs, skipped, filtersFailed } = await this.render(rec, work);
+  private async processRecording(rec: RecordingRow, work: string, job: JobRow, render: NonNullable<Awaited<ReturnType<JobRunner["startProcessing"]>>>) {
+    const { outputs, skipped, filtersFailed } = await this.render(rec, work, render);
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
-      const [row] = await tx.query<{ rerun_requested: boolean }>(
-        `SELECT rerun_requested FROM recordings WHERE id = $1 AND processing_started_at = $2::timestamptz
+      const [row] = await tx.query<{ rerun_requested: boolean; published_media_version: number }>(
+        `SELECT rerun_requested, published_media_version FROM recordings WHERE id = $1 AND processing_started_at = $2::timestamptz
          AND deleted_at IS NULL AND raw_deleted_at IS NULL FOR UPDATE`,
-        [rec.id, startedAt],
+        [rec.id, render.started_at],
       );
       if (!row) throw new ProcessingClaimLost();
       const [finished] = await tx.query(
@@ -716,18 +730,18 @@ export class JobRunner {
       );
       if (!finished) throw new ProcessingClaimLost();
       const rerun = row.rerun_requested;
-      // Re-processing (a late upload, "Process now" twice) replaces the previous files,
-      // transcripts included: they are redone from the new audio.
-      // Clips were cut from the old combined file: they go with it.
-      await tx.query("DELETE FROM clips WHERE recording_id = $1", [rec.id]);
-      const old = await tx.query<{ storage_key: string }>("DELETE FROM outputs WHERE recording_id = $1 RETURNING storage_key", [
-        rec.id,
-      ]);
+      // Clips remain valid across explicit reprocessing of the same media.
+      const mediaChanged = row.published_media_version !== render.media_version;
+      if (mediaChanged) await tx.query("DELETE FROM clips WHERE recording_id = $1", [rec.id]);
+      const old = await tx.query<{ storage_key: string }>(
+        "DELETE FROM outputs WHERE recording_id = $1 AND ($2 OR kind <> 'clip') RETURNING storage_key",
+        [rec.id, mediaChanged],
+      );
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       await tx.query(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1 WHERE id = $1`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed)],
+        `UPDATE recordings SET processing = $2, processed_at = now(), processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1`,
+        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
       );
       if (rerun) {
         await tx.query(`INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'process_recording', $2)`, [newId("job"), rec.id]);
@@ -1073,34 +1087,54 @@ export class JobRunner {
     await this.storage.delete(keys).catch((err) => console.error("[worker] could not remove replaced files:", String(err)));
   }
 
-  private async render(rec: RecordingRow, work: string) {
-    const tracks = await this.db.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown }>(
+  private async readRenderInputs(tx: Queryable, recordingId: string) {
+    const tracks = await tx.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown }>(
       `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at,
               CASE WHEN r.apply_filters THEN t.filters END AS filters
        FROM tracks t JOIN recordings r ON r.id = t.recording_id JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask' AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)
        ORDER BY p.created_at, t.kind`,
-      [rec.id],
+      [recordingId],
     );
     // Masks (background blur): only whole ones are any use. One still uploading, cut short or
     // missing a chunk is left out, and the pipeline then makes that video without the blur and says so.
-    const masks = await this.db.query<{ id: string; participant_id: string; started_at: number }>(
+    const masks = await tx.query<{ id: string; participant_id: string; started_at: number }>(
       `SELECT t.id, t.participant_id, t.started_at FROM tracks t
        WHERE t.recording_id = $1 AND t.kind = 'mask' AND t.status = 'complete' AND coalesce(cardinality(t.missing_seqs), 0) = 0
          AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)`,
-      [rec.id],
+      [recordingId],
     );
-    if (tracks.length === 0) throw new Error("No uploaded media for this recording");
 
     // Each person's filters over the recording, from their choices and when they made them.
     // One choice throughout applies to the whole file as it always did; a choice that changed
     // is applied stretch by stretch. Recordings from before choices were timed have none here,
     // and their tracks' own filters apply whole.
-    const changes = await this.db.query<{ participant_id: string; at_ms: number; filters: unknown }>(
+    const changes = await tx.query<{ participant_id: string; at_ms: number; filters: unknown }>(
       `SELECT f.participant_id, f.at_ms, f.filters FROM filter_changes f JOIN recordings r ON r.id = f.recording_id
        WHERE f.recording_id = $1 AND r.apply_filters ORDER BY f.at_ms, f.id`,
-      [rec.id],
+      [recordingId],
     );
+    const chunks = new Map<string, RenderChunk[]>();
+    if (tracks.length > 0) {
+      const rows = await tx.query<RenderChunk>(
+        "SELECT track_id, seq, storage_key, end_ts FROM chunks WHERE track_id = ANY($1::text[]) ORDER BY track_id, seq",
+        [[...tracks, ...masks].map(({ id }) => id)],
+      );
+      for (const row of rows) {
+        const track = chunks.get(row.track_id);
+        if (track) track.push(row);
+        else chunks.set(row.track_id, [row]);
+      }
+    }
+    return { tracks, masks, changes, chunks };
+  }
+
+  private async render(
+    rec: RecordingRow,
+    work: string,
+    { tracks, masks, changes, chunks }: Awaited<ReturnType<JobRunner["readRenderInputs"]>>,
+  ) {
+    if (tracks.length === 0) throw new Error("No uploaded media for this recording");
     const timelines = new Map<string, ReturnType<typeof filterTimeline>>();
     for (const id of new Set(changes.map((c) => c.participant_id))) {
       timelines.set(id, filterTimeline(changes.filter((c) => c.participant_id === id).map((c) => ({ atMs: Number(c.at_ms), filters: filtersFor(c.filters).filters ?? null }))));
@@ -1110,14 +1144,11 @@ export class JobRunner {
     let lastEnd = rec.started_at;
     /** A track's chunks from storage, joined in order. */
     const collect = async (trackId: string) => {
-      const chunks = await this.db.query<{ seq: number; storage_key: string; end_ts: number }>(
-        "SELECT seq, storage_key, end_ts FROM chunks WHERE track_id = $1 ORDER BY seq",
-        [trackId],
-      );
+      const parts = chunks.get(trackId) ?? [];
       const dir = join(work, trackId);
       await mkdir(dir);
       const paths: string[] = [];
-      for (const c of chunks) {
+      for (const c of parts) {
         const path = join(dir, `${String(c.seq).padStart(8, "0")}.chunk`);
         await this.storage.downloadTo(c.storage_key, path);
         paths.push(path);
@@ -1127,8 +1158,8 @@ export class JobRunner {
       await rm(dir, { recursive: true, force: true });
       return {
         rawPath,
-        hasGaps: chunks.some((c, n) => n > 0 && c.seq !== chunks[n - 1]!.seq + 1),
-        endTs: chunks.reduce((end, c) => Math.max(end, c.end_ts), 0),
+        hasGaps: parts.some((c, n) => n > 0 && c.seq !== parts[n - 1]!.seq + 1),
+        endTs: parts.reduce((end, c) => Math.max(end, c.end_ts), 0),
       };
     };
     const collectedMasks = new Map<string, MaskInput | null>();

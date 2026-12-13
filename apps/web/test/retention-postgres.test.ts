@@ -75,7 +75,7 @@ async function fixture(opts: { repeatableRead?: boolean } = {}) {
   }
 }
 
-/** Pause the API's real chunk transaction after INSERT, while it still holds FOR SHARE. */
+/** Pause the API's real chunk transaction after INSERT, while it holds the recording lock. */
 function holdLateChunk({ t, storage, first }: Awaited<ReturnType<typeof fixture>>) {
   const key = chunkStorageKey(t.sessionId, first, 1);
   storage.put(key, "late");
@@ -139,11 +139,13 @@ it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repe
       }
       return head(objectKey);
     });
-    const purge = new JobRunner(other, storage, { ffmpeg: "unused", ffprobe: "unused", rawRetentionMs: 0 }).drain();
+    const runner = new JobRunner(other, storage, { ffmpeg: "unused", ffprobe: "unused", rawRetentionMs: 0 });
+    const purge = runner.drain();
     try {
       const chunk = await bounded(verifying, "purge reached export verification");
       await waitForRecordingLock(other, await chunk.pid());
     } finally {
+      runner.stop(); // Finish the purge claim and leave the new render queued.
       try {
         await late?.commit();
       } finally {
@@ -155,6 +157,7 @@ it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repe
     expect.soft(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
     expect.soft(storage.objects.has(chunkStorageKey(t.sessionId, first, 1))).toBe(true);
     expect(await other.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
+    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
   } finally {
     await other.close();
     await t.db.close();
@@ -238,7 +241,7 @@ it.skipIf(!serverUrl)("purges covered originals and keeps both published exports
   }
 }, 30000);
 
-it.skipIf(!serverUrl)("keeps a late completion when purge runs before its enqueue", async () => {
+it.skipIf(!serverUrl)("keeps a late track while completion and its render enqueue commit together", async () => {
   const { t, other, storage, create, first } = await fixture();
   try {
     const late = await create("late", false);
@@ -246,10 +249,18 @@ it.skipIf(!serverUrl)("keeps a late completion when purge runs before its enqueu
     let release!: () => void;
     const arrived = new Promise<void>((resolve) => { reached = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(t.services.processing, "maybeEnqueue").mockImplementationOnce(async () => { reached(); await gate; });
+    const enqueue = t.services.processing.maybeEnqueue.bind(t.services.processing);
+    vi.spyOn(t.services.processing, "maybeEnqueue").mockImplementationOnce(async (id, tx) => {
+      const notify = await enqueue(id, tx);
+      reached();
+      await gate;
+      return notify;
+    });
     const complete = t.call(`/sessions/${t.sessionId}/tracks/${late}/complete`, { stoppedAt: t.now(), lastSeq: 0 });
     try {
-      await bounded(arrived, "completion before enqueue");
+      await bounded(arrived, "completion and enqueue before commit");
+      expect.soft(await other.query("SELECT status FROM tracks WHERE id = $1", [late])).toEqual([{ status: "recording" }]);
+      expect.soft(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([]);
       await bounded(new JobRunner(other, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 }).drain(), "purge");
       const [row] = await other.query<{ raw_deleted_at: Date | null }>("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]);
       expect(row!.raw_deleted_at).toBeNull();
@@ -258,8 +269,10 @@ it.skipIf(!serverUrl)("keeps a late completion when purge runs before its enqueu
       expect(await other.query("SELECT seq FROM chunks WHERE track_id = $1", [late])).toEqual([{ seq: 0 }]);
     } finally {
       release();
-      await bounded(complete, "completion cleanup");
+      await expectOk(bounded(complete, "completion cleanup"));
     }
+    expect(await other.query("SELECT status FROM tracks WHERE id = $1", [late])).toEqual([{ status: "complete" }]);
+    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
   } finally {
     await other.close();
     await t.db.close();
@@ -325,6 +338,8 @@ it.skipIf(!serverUrl)("keeps a chunk inserted after collection even when its tra
   try {
     const key = chunkStorageKey(t.sessionId, first, 1);
     storage.put(key, "late");
+    // Exercise retention's independent guard for older publications with no pending render.
+    vi.spyOn(t.services.processing, "maybeEnqueue").mockResolvedValueOnce(undefined);
     type Start = { at: string; transactional: boolean };
     let signal!: (started: Start) => void;
     let release!: () => void;
@@ -367,7 +382,6 @@ it.skipIf(!serverUrl)("keeps a chunk inserted after collection even when its tra
       t.db.query = originalQuery;
     }
     expect((await pending).status).toBe(200);
-    vi.spyOn(t.services.processing, "maybeEnqueue").mockRejectedValueOnce(new Error("enqueue unavailable"));
     await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${first}/complete`, { stoppedAt: t.now(), lastSeq: 1 }));
     await bounded(new JobRunner(other, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 }).drain(), "purge");
     const [row] = await other.query<{ raw_deleted_at: Date | null }>("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]);
@@ -388,21 +402,24 @@ it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late
     const chunkKey = chunkStorageKey(t.sessionId, first, 1);
     storage.put(chunkKey, "late");
     const head = storage.head.bind(storage);
+    const runner = new JobRunner(other, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 });
     let called = 0;
     vi.spyOn(storage, "head").mockImplementation(async (key) => {
       const result = await head(key);
       if (key === outputKey) {
         called++;
         await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${first}/chunks/1/commit`, { bytes: 4, sha256: sha256("late"), startTs: t.now(), endTs: t.now() + 1 }));
+        runner.stop();
       }
       return result;
     });
-    await bounded(new JobRunner(other, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 0 }).drain(), "purge with HEAD hook");
+    await bounded(runner.drain(), "purge with HEAD hook");
     const [row] = await other.query<{ raw_deleted_at: Date | null }>("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId]);
     const [job] = await other.query<{ status: string }>("SELECT status FROM jobs WHERE id = 'job_raw'");
     expect(called).toBe(1);
     expect(row!.raw_deleted_at).toBeNull();
     expect(job!.status).toBe("queued");
+    expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
     expect(storage.objects.has(chunkKey)).toBe(true);
     expect(storage.objects.has(chunkStorageKey(t.sessionId, first, 0))).toBe(true);
     expect(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);

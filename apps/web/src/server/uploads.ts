@@ -13,6 +13,7 @@ import type { Db } from "./db";
 import { ApiError } from "./errors";
 import { newId } from "./ids";
 import type { Participant } from "./live";
+import type { ScheduleProcessing } from "./processing";
 import type { Storage } from "./storage";
 
 interface TrackRow {
@@ -20,6 +21,7 @@ interface TrackRow {
   session_id: string;
   recording_id: string;
   participant_id: string;
+  kind: "audio" | "video" | "screen" | "mask";
   mime_type: string;
   status: "recording" | "complete" | "interrupted";
   last_seq: number | null;
@@ -72,8 +74,7 @@ export class UploadService {
     private storage: Storage,
     /** Called when upload progress in a session changed (drives the host's progress view). */
     private onProgress: (sessionId: string) => void = () => {},
-    /** Called when a track is fully uploaded (the last one triggers processing). */
-    private onTrackDone: (recordingId: string) => void | Promise<void> = () => {},
+    private scheduleProcessing: ScheduleProcessing = async () => undefined,
     opts: UploadServiceOptions = {},
   ) {
     this.now = opts.now ?? Date.now;
@@ -222,26 +223,40 @@ export class UploadService {
       throw new ApiError(409, "checksum_mismatch", `Stored chunk ${seq} does not match its checksum`);
     }
 
-    const inserted = await this.db.transaction(async (tx) => {
+    const notify = await this.db.transaction(async (tx) => {
       // This lock conflicts with the processing-start update and purge's marker.
       // Processing collects after a holder commits. A chunk arriving after
       // collection gets its timestamp after acquiring the lock.
-      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [owned.recording_id]);
       checkRemoved(recording);
-      return tx.query(
+      const inserted = await tx.query(
         `INSERT INTO chunks (track_id, seq, start_ts, end_ts, bytes, sha256, storage_key, committed_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
          ON CONFLICT (track_id, seq) DO NOTHING
          RETURNING seq`,
         [trackId, seq, body.startTs, body.endTs, body.bytes, body.sha256, key],
       );
-    });
-    if (inserted.length === 0) {
-      const existing = await this.committedChunk(trackId, seq);
-      if (existing?.sha256 !== body.sha256) {
-        throw new ApiError(409, "chunk_conflict", `Chunk ${seq} was already committed with different content`);
+      if (inserted.length === 0) {
+        const [existing] = await tx.query<{ sha256: string }>("SELECT sha256 FROM chunks WHERE track_id = $1 AND seq = $2", [trackId, seq]);
+        if (existing?.sha256 !== body.sha256) {
+          throw new ApiError(409, "chunk_conflict", `Chunk ${seq} was already committed with different content`);
+        }
+        return;
       }
-    }
+      const [track] = await tx.query<Pick<TrackRow, "kind" | "status">>("SELECT kind, status FROM tracks WHERE id = $1", [trackId]);
+      if (track!.kind === "mask") {
+        if (track!.status !== "complete") return;
+        const [updated] = await tx.query<{ whole: boolean }>(
+          `UPDATE tracks SET missing_seqs = array_remove(missing_seqs, $2), last_seq = greatest(last_seq, $2)
+           WHERE id = $1 RETURNING coalesce(cardinality(missing_seqs), 0) = 0 AS whole`,
+          [trackId, seq],
+        );
+        if (!updated?.whole) return;
+      }
+      await tx.query("UPDATE recordings SET media_version = media_version + 1 WHERE id = $1", [owned.recording_id]);
+      if (track!.status !== "recording") return this.scheduleProcessing(owned.recording_id, tx);
+    });
+    notify?.();
     this.onProgress(p.sessionId);
     return { seq };
   }
@@ -253,16 +268,18 @@ export class UploadService {
   ): Promise<TrackCompletion> {
     const owned = await this.ownedTrack(p, trackId);
     this.checkOpen(owned);
-    const result = await this.db.transaction(async (tx): Promise<TrackCompletion> => {
-      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR SHARE", [owned.recording_id]);
+    const { result, notify } = await this.db.transaction(async (tx): Promise<{ result: TrackCompletion; notify?: () => void }> => {
+      const [recording] = await tx.query<{ deleted_at: Date | null; raw_deleted_at: Date | null }>("SELECT deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [owned.recording_id]);
       checkRemoved(recording);
       const [track] = await tx.query<TrackRow>("SELECT * FROM tracks WHERE id = $1 FOR UPDATE", [trackId]);
       if (track!.status !== "recording") {
         return {
-          trackId,
-          status: track!.status,
-          lastSeq: track!.last_seq ?? -1,
-          missingSeqs: track!.missing_seqs ?? [],
+          result: {
+            trackId,
+            status: track!.status,
+            lastSeq: track!.last_seq ?? -1,
+            missingSeqs: track!.missing_seqs ?? [],
+          },
         };
       }
 
@@ -290,10 +307,14 @@ export class UploadService {
         `UPDATE tracks SET status = $2, stopped_at = $3, last_seq = $4, missing_seqs = $5 WHERE id = $1`,
         [trackId, status, body.stoppedAt, lastSeq, missingSeqs],
       );
-      return { trackId, status, lastSeq, missingSeqs };
+      // A whole mask becomes a render input upon completion.
+      if (track!.kind === "mask" && status === "complete" && max_seq !== null && missingSeqs.length === 0) {
+        await tx.query("UPDATE recordings SET media_version = media_version + 1 WHERE id = $1", [owned.recording_id]);
+      }
+      return { result: { trackId, status, lastSeq, missingSeqs }, notify: await this.scheduleProcessing(owned.recording_id, tx) };
     });
+    notify?.();
     this.onProgress(p.sessionId);
-    await this.onTrackDone(owned.recording_id);
     return result;
   }
 

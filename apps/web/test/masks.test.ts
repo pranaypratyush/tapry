@@ -207,11 +207,23 @@ describe("mask tracks", () => {
     });
 
     it("removes them with the originals after the retention period, and an unfinished mask doesn't keep the originals", async () => {
-      await upload("audio", bytes(10));
+      const audio = await upload("audio", bytes(10));
       const mask = await upload("mask", bytes(1000), { complete: false });
       await stop();
       await t.db.query("DELETE FROM jobs");
-      await t.db.query("UPDATE recordings SET processing = 'ready' WHERE id = $1", [t.recordingId]);
+      // Raw retention requires verified per-track and combined exports.
+      for (const [kind, fileName, trackId] of [["audio", "Guest - audio.wav", audio], ["combined", "Combined.wav", null]]) {
+        const id = `out_${kind}`;
+        const key = `outputs/${t.sessionId}/${t.recordingId}/${id}.wav`;
+        const data = bytes(20);
+        storage.put(key, data, "audio/wav");
+        await t.db.query(
+          `INSERT INTO outputs (id, recording_id, kind, track_id, file_name, storage_key, content_type, bytes)
+           VALUES ($1, $2, $3, $4, $5, $6, 'audio/wav', $7)`,
+          [id, t.recordingId, kind, trackId, fileName, key, data.length],
+        );
+      }
+      await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processing_started_at = clock_timestamp(), processed_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
       await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
       await new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 1 }).drain();
       expect((await summary()).rawDeleted).toBe(true);
