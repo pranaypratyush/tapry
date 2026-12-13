@@ -200,6 +200,14 @@ describe("upload API", () => {
   });
 
   describe("completion", () => {
+    it("keeps all gaps for a three hour track uploaded out of order", async () => {
+      const trackId = await createTrack();
+      for (const seq of [2700, 0, 2699]) await upload(trackId, seq);
+      const res = await complete(trackId, { lastSeq: 2700 });
+      expect(res.status).toBe(200);
+      expect(res.body.missingSeqs).toEqual(Array.from({ length: 2698 }, (_, i) => i + 1));
+    });
+
     it("records gaps instead of rejecting", async () => {
       const trackId = await createTrack();
       for (const seq of [0, 2, 4]) await upload(trackId, seq);
