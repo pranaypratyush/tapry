@@ -113,6 +113,22 @@ describe("recording processing", () => {
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
+  it("reserves a margin above the sampled four-camera scratch peak", async () => {
+    const trackId = await uploadTrack([Buffer.from("media")], { kind: "video" });
+    await t.db.query("UPDATE chunks SET bytes = 1326777468 WHERE track_id = $1", [trackId]);
+    t.tick(1_800_000);
+    await stop();
+    // Measured peak plus the existing reserve is below the four-times estimate.
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(5 * 1024 ** 3 + 4_845_746_327);
+    const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("unexpected download"));
+    try {
+      await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
+      expect(download).not.toHaveBeenCalled();
+      const [job] = await t.db.query<{ status: string; attempts: number }>("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId]);
+      expect(job).toEqual({ status: "failed", attempts: 1 });
+    } finally { space.mockRestore(); download.mockRestore(); }
+  });
+
   describe("when processing is queued", () => {
     it("waits for the last upload after Stop", async () => {
       const trackId = await uploadTrack([Buffer.from("a")], { complete: false });
