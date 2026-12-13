@@ -38,7 +38,7 @@ import { EXPIRY_NOTICE_MS, planOfRecording, planRetention, warnExpiring } from "
 import { videoLogo } from "./brand";
 import type { Db, Queryable } from "./db";
 import { isApiError } from "./errors";
-import { captionsAss, clipArgs, clipFileName, shapedClipArgs } from "./clips";
+import { captionsAss, clipArgs, clipFileName, queueClips, shapedClipArgs } from "./clips";
 import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
@@ -165,6 +165,7 @@ interface RenderChunk {
 }
 
 class ProcessingClaimLost extends Error {}
+class InsufficientScratchSpace extends Error {}
 
 /** Which recordings column shows a job type's progress. */
 const STATUS_COLUMN: Record<MediaJobType, "processing" | "transcript"> = {
@@ -594,7 +595,7 @@ export class JobRunner {
       // Logs and the database get the reason only, never media.
       const reason = err instanceof FfmpegError ? `${err.message}: ${err.stderrTail.split("\n").slice(-3).join(" ")}` : String(err);
       console.error(`[worker] ${job.type} ${job.id} attempt ${job.attempts} failed:`, reason);
-      const finalAttempt = job.attempts >= (this.opts.maxAttempts ?? 3);
+      const finalAttempt = err instanceof InsufficientScratchSpace || job.attempts >= (this.opts.maxAttempts ?? 3);
       await this.db.transaction(async (tx) => {
         await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [rec.id]);
         const [updated] = await tx.query(
@@ -608,10 +609,10 @@ export class JobRunner {
           await tx.query("UPDATE recordings SET processing = $2, progress = NULL, processing_error = $3 WHERE id = $1", [
             rec.id,
             finalAttempt ? "failed" : "queued",
-            finalAttempt ? "Processing failed. Try again, or check the server logs." : null,
+            finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null,
           ]);
           // A track that finished during this run may be what it needed.
-          if (finalAttempt) await this.rerunIfRequested(rec.id, tx);
+          if (finalAttempt && !(err instanceof InsufficientScratchSpace)) await this.rerunIfRequested(rec.id, tx);
         } else {
           await tx.query("UPDATE recordings SET transcript = $2, progress = NULL WHERE id = $1", [rec.id, finalAttempt ? "failed" : "queued"]);
         }
@@ -649,7 +650,11 @@ export class JobRunner {
          WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version`,
         [recordingId],
       );
-      return row ? { ...row, ...await this.readRenderInputs(tx, recordingId) } : null;
+      if (!row) {
+        await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'originals removed' WHERE id = $1 AND status = 'running' AND attempts = $2", [job.id, job.attempts]);
+        return null;
+      }
+      return { ...row, ...await this.readRenderInputs(tx, recordingId) };
     }));
   }
 
@@ -1089,11 +1094,19 @@ export class JobRunner {
       if (this.shuttingDown) return;
       const again = job.attempts < (this.opts.maxAttempts ?? 3);
       console.error(`[worker] clip_recording ${job.id} attempt ${job.attempts} failed:`, String(err).slice(0, 300));
-      await this.db.query(
-        again ? "UPDATE jobs SET status = 'queued', run_after = now() + make_interval(secs => $2), error = $3 WHERE id = $1" : "UPDATE jobs SET status = 'failed', finished_at = now(), error = $3 WHERE id = $1 AND $2 > 0",
-        [job.id, 30 * job.attempts, String(err).slice(0, 500)],
-      );
-      if (!again) await this.db.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [rec.id]);
+      await this.db.transaction(async (tx) => {
+        await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [rec.id]);
+        const [owned] = await tx.query(
+          again
+            ? "UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now() + make_interval(secs => $2), error = $3 WHERE id = $1 AND status = 'running' AND attempts = $4 RETURNING id"
+            : "UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = $3 WHERE id = $1 AND $2 > 0 AND status = 'running' AND attempts = $4 RETURNING id",
+          [job.id, 30 * job.attempts, String(err).slice(0, 500), job.attempts],
+        );
+        if (!owned || again) return;
+        await tx.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND id = ANY($2::text[]) AND status = 'queued'", [rec.id, clips.map((clip) => clip.id)]);
+        const [waiting] = await tx.query("SELECT 1 FROM clips WHERE recording_id = $1 AND status = 'queued' LIMIT 1", [rec.id]);
+        if (waiting) await queueClips(tx, rec.id);
+      });
     } finally {
       if (work) await rm(work, { recursive: true, force: true });
       this.opts.onChange?.(rec.session_id);
@@ -1281,18 +1294,17 @@ export class JobRunner {
     { tracks, masks, changes, chunks }: Awaited<ReturnType<JobRunner["readRenderInputs"]>>,
   ) {
     if (tracks.length === 0) throw new Error("No uploaded media for this recording");
-    // Estimate scratch before the first download; keep a 5 GiB filesystem reserve.
-    // Inputs can temporarily be duplicated during concatenation, and long, sparse
-    // recordings can expand far beyond their compressed source size when rendered.
+    // Working estimate, not a reservation: three copies of compressed inputs cover
+    // raw, capped per-person exports and combined output, with headroom for a
+    // single group's temporary rejoin parts. PCM audio and a 5 GiB reserve are
+    // additional. CRF parts and concurrent writers remain content dependent.
     const sourceBytes = [...chunks.values()].flat().reduce((sum, c) => sum + Number(c.bytes), 0);
     const seconds = Math.max(1, ((rec.stopped_at ?? [...chunks.values()].flat().reduce((latest, c) => Math.max(latest, Number(c.end_ts)), rec.started_at)) - rec.started_at) / 1000);
-    const videos = new Set(tracks.filter((t) => t.kind !== "audio").map((t) => `${t.participant_id}:${t.kind}`)).size;
     const audios = new Set(tracks.filter((t) => t.kind === "audio").map((t) => t.participant_id)).size;
-    const reserve = 5 * 1024 ** 3;
-    const required = reserve + 2 * sourceBytes + seconds * (videos ? (videos + 1) * 6_000_000 : 0) + seconds * 96_000 * (3 * audios + 3);
+    const required = 5 * 1024 ** 3 + 3 * sourceBytes + seconds * 96_000 * (audios ? 2 * audios + 2 : 0);
     const available = await freeBytes(work);
     if (available === null) throw new Error("Cannot determine free scratch space before processing");
-    if (available < required) throw new Error(`Insufficient scratch space: need approximately ${Math.ceil(required / 1024 ** 3)} GiB including reserve, have ${Math.floor(available / 1024 ** 3)} GiB`);
+    if (available < required) throw new InsufficientScratchSpace(`Insufficient scratch space on ${work}: need about ${Math.ceil(required / 1024 ** 3)} GiB, available ${Math.floor(available / 1024 ** 3)} GiB free.`);
 
     const timelines = new Map<string, ReturnType<typeof filterTimeline>>();
     for (const id of new Set(changes.map((c) => c.participant_id))) {

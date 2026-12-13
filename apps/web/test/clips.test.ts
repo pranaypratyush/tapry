@@ -121,6 +121,43 @@ describe("clips", () => {
     expect(clips.map((clip: { status: string }) => clip.status)).toEqual(["ready", "ready"]);
   });
 
+  it.skipIf(!hasFfmpeg)("requeues clips added during a finally failed batch", { timeout: 120_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tapry-clip-failure-"));
+    const combined = join(dir, "combined.wav");
+    execFileSync(ffmpeg, ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", combined], { stdio: "ignore" });
+    await ready(5, { name: "Combined.wav", data: readFileSync(combined), type: "audio/wav" });
+    expect((await t.hostBrowser.post(path(), { startMs: 0, endMs: 2000 }, ORIGIN)).status).toBe(201);
+    let arrived!: () => void;
+    let resume!: () => void;
+    const downloading = new Promise<void>((resolve) => { arrived = resolve; });
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    vi.spyOn(storage, "downloadTo").mockImplementationOnce(async () => { arrived(); await gate; throw new Error("storage failure"); });
+    const run = new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts: 1 }).drain();
+    try {
+      await Promise.race([downloading, run.then(() => { throw new Error("worker stopped before download"); })]);
+      expect((await t.hostBrowser.post(path(), { startMs: 2000, endMs: 4000 }, ORIGIN)).status).toBe(201);
+    } finally { resume(); await run; }
+    const clips = (await t.hostBrowser.get(path())).body.clips;
+    expect(clips.map((clip: { status: string }) => clip.status)).toEqual(["failed", "ready"]);
+  });
+
+  it("does not let a stale failed clip batch change the new claim", async () => {
+    await ready(5, { name: "Combined.wav", data: "x", type: "audio/wav" });
+    await t.hostBrowser.post(path(), { startMs: 0, endMs: 2000 }, ORIGIN);
+    let arrived!: () => void;
+    let resume!: () => void;
+    const downloading = new Promise<void>((resolve) => { arrived = resolve; });
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    vi.spyOn(storage, "downloadTo").mockImplementationOnce(async () => { arrived(); await gate; throw new Error("storage failure"); });
+    const run = new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts: 1 }).drain();
+    try {
+      await Promise.race([downloading, run.then(() => { throw new Error("worker stopped before download"); })]);
+      await t.db.query("UPDATE jobs SET attempts = attempts + 1 WHERE recording_id = $1 AND type = 'clip_recording'", [t.recordingId]);
+    } finally { resume(); await run; }
+    expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND type = 'clip_recording'", [t.recordingId])).toEqual([{ status: "running", attempts: 2 }]);
+    expect((await t.hostBrowser.get(path())).body.clips[0].status).toBe("queued");
+  });
+
   it("lays people out so their pictures are cut as little as possible", () => {
     // Vertical: one above the other, never slivers side by side.
     expect(clipTiles(1, CLIP_FRAMES.vertical)).toEqual([{ x: 0, y: 0, w: 1080, h: 1920 }]);
