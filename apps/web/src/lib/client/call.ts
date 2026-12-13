@@ -385,11 +385,12 @@ function reportSent(video: LocalVideoTrack, note: Note) {
  */
 async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks, filters: TrackFilters, note: Note) {
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
-    if (r.state !== ConnectionState.Connected) return;
+    if (r.state !== ConnectionState.Connected) return false;
     const began = performance.now();
-    const picture = filteredCopy(cam, drawable(filters), true);
+    let picture: FilteredTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
+      picture = filteredCopy(cam, drawable(filters), true);
       local.source = cam;
       local.alwaysPicture = true;
       local.picture = picture;
@@ -404,18 +405,24 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       note("call.video_published", `try ${attempt}, ${Math.round(performance.now() - began)} ms, drawn from ${s.width ?? "?"}x${s.height ?? "?"}`);
       local.stopStats?.();
       local.stopStats = reportSent(video, note);
-      return;
+      return true;
     } catch (err) {
       note("call.video_publish_failed", `try ${attempt}, drawn: ${errorLine(err)}`);
       console.warn("[call] camera", err);
+      // Without a canvas picture, publish the plain camera copy.
+      if (!picture) return false;
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
       picture.stop();
-      if (local.picture === picture) local.picture = undefined;
+      if (local.picture === picture) {
+        local.picture = undefined;
+        local.alwaysPicture = undefined;
+        local.source = undefined;
+      }
       if (local.video === video) local.video = undefined;
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
-  note("call.video_given_up");
+  return false;
 }
 
 /** How many times the camera is offered to a call before it carries on with sound only. */
@@ -433,15 +440,16 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
   // Apple's WebKit has one capture for every copy of a camera: asking this copy for a small
   // size can change or stall the camera the recorder is using. There the encoder scales instead.
   const shared = typeof navigator !== "undefined" && isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
-  if (shared) return publishDrawnCamera(r, cam, local, filters, note);
+  if (shared && await publishDrawnCamera(r, cam, local, filters, note)) return;
   for (let attempt = 1; attempt <= CAMERA_TRIES; attempt++) {
     if (r.state !== ConnectionState.Connected) return;
     const began = performance.now();
     const took = () => `${Math.round(performance.now() - began)} ms`;
-    const clone = cam.clone();
-    clone.enabled = cam.enabled;
+    let clone: MediaStreamTrack | undefined;
     let video: LocalVideoTrack | undefined;
     try {
+      clone = cam.clone();
+      clone.enabled = cam.enabled;
       // Scales only the clone; the original keeps recording at full resolution.
       const sized = shared
         ? "left to the encoder"
@@ -454,7 +462,7 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       local.cam = clone;
       local.source = clone;
       // With picture filters, the others never see the plain picture, not even for a moment.
-      if (hasVideoFilters(filters) && canPreviewFilters()) local.picture = filteredCopy(clone, filters);
+      if (!shared && hasVideoFilters(filters) && canPreviewFilters()) local.picture = filteredCopy(clone, filters);
       video = new LocalVideoTrack(local.picture?.track ?? clone, undefined, true);
       local.video = video;
       await r.localParticipant.publishTrack(video, {
@@ -485,7 +493,7 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       // Leave nothing half-published behind, then offer it again with a fresh copy.
       if (video) await r.localParticipant.unpublishTrack(video).catch(() => {});
       releasePicture(local);
-      clone.stop();
+      clone?.stop();
       if (local.video === video) local.video = undefined;
       if (local.cam === clone) local.cam = undefined;
       if (attempt < CAMERA_TRIES) await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
