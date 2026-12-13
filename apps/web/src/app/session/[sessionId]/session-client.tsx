@@ -4,7 +4,7 @@ import type { SessionTicket } from "@tapry/shared";
 import { useEffect, useState } from "react";
 import { Notice } from "@/components/ui";
 import { loadTicket } from "@/lib/client/api";
-import { getPipeline } from "@/lib/client/recording";
+import { getPipeline, rescanPipeline } from "@/lib/client/recording";
 import { holdSessionLock } from "@/lib/client/session-lock";
 import { dirOf, translate, type Locale, type MessageKey } from "@/lib/i18n";
 import { LocaleProvider } from "@/lib/i18n/client";
@@ -23,15 +23,20 @@ export function SessionClient({ sessionId, brand, locale: guestLocale = "en" }: 
   useEffect(() => setTicket(loadTicket(sessionId)), [sessionId]);
   useEffect(() => {
     setTab("checking");
-    return holdSessionLock(
+    let cancelled = false;
+    const release = holdSessionLock(
       sessionId,
       () => {
-        setTab("held");
-        // The other tab may have been someone else joining, with a newer ticket.
-        setTicket(loadTicket(sessionId));
+        void rescanPipeline().then(() => {
+          if (cancelled) return;
+          // The previous tab may have joined with a newer ticket.
+          setTicket(loadTicket(sessionId));
+          setTab("held");
+        }).catch((err) => console.error("[recording] recovery failed", err));
       },
       () => setTab("elsewhere"),
     );
+    return () => { cancelled = true; release(); };
   }, [sessionId]);
   // Upload anything a crashed or closed tab left behind, as early as possible.
   useEffect(() => void getPipeline(), []);

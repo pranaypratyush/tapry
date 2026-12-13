@@ -165,7 +165,7 @@ export function getPipeline(): Promise<Pipeline> {
     const maskQueue = new UploadQueue({ store, transport, concurrency: 1 });
     await queue.resume({ only: (t) => t.kind !== "mask" }).catch((err) => console.error("[recording] resume failed", err));
     // After the recording's own leftovers, and never in their way.
-    void maskQueue.resume({ only: (t) => t.kind === "mask" }).catch((err) => console.warn("[recording] mask resume failed", err));
+    await maskQueue.resume({ only: (t) => t.kind === "mask" }).catch((err) => console.warn("[recording] mask resume failed", err));
     return {
       store,
       queue,
@@ -180,6 +180,18 @@ export function getPipeline(): Promise<Pipeline> {
     };
   })();
   return pipeline;
+}
+
+/** Rescan after taking the session lock; serialize scans with initial recovery and each other. */
+let recoveryScan: Promise<void> = Promise.resolve();
+export async function rescanPipeline(): Promise<void> {
+  const current = recoveryScan.catch(() => {}).then(async () => {
+    const p = await getPipeline();
+    await p.queue.resume({ only: t => t.kind !== "mask" });
+    await p.maskQueue.resume({ only: t => t.kind === "mask" });
+  });
+  recoveryScan = current;
+  await current;
 }
 
 // ── Recording controller ─────────────────────────────────────────────────────
