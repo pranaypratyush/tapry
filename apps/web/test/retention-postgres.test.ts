@@ -65,7 +65,7 @@ async function fixture(opts: { repeatableRead?: boolean } = {}) {
     const combinedKey = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
     storage.put(combinedKey, "processed mix");
     await t.db.query("INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('out_mix', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 13)", [t.recordingId, combinedKey]);
-    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processing_started_at = now(), processed_at = now() WHERE id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, published_media_version = media_version, processing_started_at = now(), processed_at = now() WHERE id = $1", [t.recordingId]);
     await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
     return { t, other, storage, create, url, first, key, combinedKey };
   } catch (err) {

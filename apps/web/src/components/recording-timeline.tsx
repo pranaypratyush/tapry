@@ -60,7 +60,7 @@ export function timelineSteps(e: RecordingSummary, now: number, levelLoudness: b
       key: "files",
       label: "Files ready",
       state: "done",
-      detail: e.processedAt ? join(time(e.processedAt), took(e.processingStartedAt, e.processedAt)) : null,
+      detail: join(e.processedAt ? join(time(e.processedAt), took(e.processingStartedAt, e.processedAt)) : null, e.processingError),
     });
   } else if (e.processing === "processing") {
     const p = e.progress ? describeProgress(e.progress) : null;

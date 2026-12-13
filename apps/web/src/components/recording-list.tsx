@@ -181,6 +181,12 @@ function RecordingRow({
 
       {open && (
         <div className="flex animate-fade-up flex-col gap-4 pt-1 pb-5">
+          {e.processing === "ready" && e.processingError && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-warn-soft px-3.5 py-3 text-sm text-warn-strong">
+              <span>{e.processingError}</span>
+              {!e.rawDeleted && <Button variant="secondary" size="sm" onClick={onProcessNow}>Process again</Button>}
+            </div>
+          )}
           {note && (
             <div
               className={cn(

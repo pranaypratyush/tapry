@@ -606,11 +606,24 @@ export class JobRunner {
         );
         if (!updated) return;
         if (job.type === "process_recording") {
-          await tx.query("UPDATE recordings SET processing = $2, progress = NULL, processing_error = $3 WHERE id = $1", [
-            rec.id,
-            finalAttempt ? "failed" : "queued",
-            finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null,
-          ]);
+          await tx.query(
+            `UPDATE recordings SET
+               processing = CASE WHEN $4 AND revision > 0 THEN 'ready' ELSE $2 END,
+               progress = NULL,
+               processing_error = CASE WHEN $4 AND revision > 0 THEN 'Previous files remain available but may not include the latest changes. ' || $3 ELSE $3 END
+             WHERE id = $1`,
+            [rec.id, finalAttempt ? "failed" : "queued", finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null, err instanceof InsufficientScratchSpace],
+          );
+          // A queued retention job from the previous revision must not survive a rollback
+          // and delete newer uploads that this refused attempt never published.
+          if (err instanceof InsufficientScratchSpace) {
+            await tx.query(
+              `UPDATE jobs SET status = 'done', finished_at = now(), error = 'kept: re-render refused'
+               WHERE recording_id = $1 AND type = 'purge_raw' AND status = 'queued'
+                 AND EXISTS (SELECT 1 FROM recordings WHERE id = $1 AND revision > 0)`,
+              [rec.id],
+            );
+          }
           // A track that finished during this run may be what it needed.
           if (finalAttempt && !(err instanceof InsufficientScratchSpace)) await this.rerunIfRequested(rec.id, tx);
         } else {
@@ -652,6 +665,7 @@ export class JobRunner {
       );
       if (!row) {
         await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = 'originals removed' WHERE id = $1 AND status = 'running' AND attempts = $2", [job.id, job.attempts]);
+        await tx.query("UPDATE recordings SET processing = CASE WHEN revision > 0 THEN 'ready' ELSE 'failed' END, progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
         return null;
       }
       return { ...row, ...await this.readRenderInputs(tx, recordingId) };
@@ -714,8 +728,8 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
       const [owned] = await tx.query(`SELECT id FROM jobs WHERE ${ownsJob} AND locked_until > clock_timestamp() FOR UPDATE`, claim());
       if (!owned) return;
-      const [row] = await tx.query<{ session_id: string; processing: string; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
-        `SELECT r.session_id, r.processing, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
+      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
+        `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 r.processing_started_at::text AS started,
                 EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
          FROM recordings r WHERE r.id = $1`,
@@ -729,7 +743,7 @@ export class JobRunner {
         return { resumeSessionId: row.session_id };
       }
       if (row.busy || row.processing === "queued" || row.processing === "processing") return void (await requeue(tx));
-      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at) return void (await done(tx, "kept: not fully processed"));
+      if (row.processing !== "ready" || row.revision === 0 || !row.processed_at || row.processing_error || row.media_version !== row.published_media_version) return void (await done(tx, "kept: not fully processed"));
 
       const tracks = await tx.query<TrackEvidence>(
         `SELECT t.id, t.status,

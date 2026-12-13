@@ -223,7 +223,7 @@ describe("mask tracks", () => {
           [id, t.recordingId, kind, trackId, fileName, key, data.length],
         );
       }
-      await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processing_started_at = clock_timestamp(), processed_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
+      await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, published_media_version = media_version, processing_started_at = clock_timestamp(), processed_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
       await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
       await new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", rawRetentionMs: 1 }).drain();
       expect((await summary()).rawDeleted).toBe(true);

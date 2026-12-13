@@ -211,7 +211,9 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   Originals are kept when any non-mask track is unfinished, has a chunk committed at or
   after processing started, or lacks its own matching processed file. This includes rejoined
   or repeated shares merged into one export, empty tracks, and older outputs without track IDs.
-  The originals are the best-quality copies: keep them if you edit from the raw video.
+  Originals are also kept after a refused or failed processing attempt, or when newer uploads
+  are not yet in the files. Retention resumes after successful processing; deleting the whole
+  recording also removes them. The originals are the best-quality copies: keep them if you edit from the raw video.
 - **Processing recovery:** if a worker loses its lock, another can pick up the job. Processing,
   transcription, notes, and clips are marked failed once the lock expires at the attempt limit
   (three attempts by default). Hosts can try processing again from the original uploads.
