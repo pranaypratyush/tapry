@@ -41,6 +41,8 @@ interface ChunkJob {
   meta: ChunkMeta;
   attempts: number;
   notBefore: number;
+  /** Earliest retry allowed by the server, including after coming back online. */
+  serverNotBefore?: number;
   /** Only set when the local store failed to persist this chunk. */
   memoryData?: ArrayBuffer;
   volatileBytes?: number;
@@ -217,9 +219,9 @@ export class UploadQueue {
     this.volatileWaiters.delete(key);
   }
 
-  /** Skip backoff and retry everything now (called automatically on the `online` event). */
+  /** Skip local backoff when possible (called automatically on the `online` event). */
   retryNow() {
-    for (const job of this.waiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
+    for (const job of this.waiting.values()) if (job.notBefore !== Infinity) job.notBefore = job.serverNotBefore ?? 0;
     for (const job of this.tracksWaiting.values()) if (job.notBefore !== Infinity) job.notBefore = 0;
     this.pump();
   }
@@ -281,7 +283,7 @@ export class UploadQueue {
     const wakeAt = Math.min(
       ...[...this.waiting.values(), ...this.tracksWaiting.values()].map((j) => j.notBefore).filter((t) => t > now),
     );
-    if (Number.isFinite(wakeAt)) this.timer = setTimeout(() => this.pump(), wakeAt - now);
+    if (Number.isFinite(wakeAt)) this.timer = setTimeout(() => this.pump(), Math.min(wakeAt - now, 2 ** 31 - 1));
 
     this.onProgress?.(this.progress());
     if (this.isIdle()) for (const resolve of this.idleWaiters.splice(0)) resolve();
@@ -312,9 +314,19 @@ export class UploadQueue {
         this.lastError = err;
         // An answer that says no (a status code), as opposed to no answer at all (offline).
         if (isRefusal(err)) this.refusedSince ??= this.now();
-        // 413 cannot succeed by retrying identical bytes. Retain the local chunk and block completion.
-        this.waiting.set(key, (err as { status?: unknown } | null)?.status === 413
-          ? { ...job, notBefore: Infinity } : this.backoff(job));
+        const refusal = err as { status?: number; code?: string; retryAfterMs?: number } | null;
+        // The recording's quota grows while recording. Other 413s keep the local chunk parked.
+        if (refusal?.status === 413 && refusal.code !== "upload_quota") {
+          this.waiting.set(key, { ...job, notBefore: Infinity });
+        } else {
+          const retry = this.backoff(job);
+          const delay = refusal?.status === 413 ? refusal.retryAfterMs : undefined;
+          const serverNotBefore = typeof delay === "number" && Number.isFinite(delay) && delay > 0
+            ? this.now() + delay : undefined;
+          retry.serverNotBefore = serverNotBefore;
+          retry.notBefore = Math.max(retry.notBefore, serverNotBefore ?? 0);
+          this.waiting.set(key, retry);
+        }
       }
     }
     this.notifyVolatile(trackKey(sessionId, trackId));

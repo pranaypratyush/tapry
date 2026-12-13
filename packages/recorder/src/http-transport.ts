@@ -17,6 +17,8 @@ export class HttpError extends Error {
   constructor(
     readonly status: number,
     readonly url: string,
+    readonly code?: string,
+    readonly retryAfterMs?: number,
   ) {
     super(`HTTP ${status} from ${url}`);
   }
@@ -45,6 +47,12 @@ export function createHttpTransport(opts: HttpTransportOptions): ChunkTransport 
         body: JSON.stringify(body),
       });
       if (res.status === 410) throw new TrackGoneError(`Track deleted on the server (${url})`);
+      if (res.status === 413) {
+        // The API also uses 413 for requests that are permanently too large.
+        const body = await res.json().catch(() => null) as { error?: unknown } | null;
+        const code = typeof body?.error === "string" ? body.error : undefined;
+        throw new HttpError(res.status, url, code, retryAfterMs(res.headers.get("retry-after")));
+      }
       if (!res.ok) throw new HttpError(res.status, url);
       const text = await res.text();
       return (text ? JSON.parse(text) : undefined) as T;
@@ -81,6 +89,13 @@ export function createHttpTransport(opts: HttpTransportOptions): ChunkTransport 
       await api(`${trackPath(info.sessionId, info.trackId)}/complete`, info);
     },
   };
+}
+
+function retryAfterMs(value: string | null): number | undefined {
+  if (!value) return;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000
+    : /[a-z]/i.test(value) ? Date.parse(value) - Date.now() : NaN;
+  if (Number.isFinite(delay) && delay >= 0) return delay;
 }
 
 async function sha256Hex(data: ArrayBuffer) {
