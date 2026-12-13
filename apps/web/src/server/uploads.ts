@@ -24,6 +24,7 @@ interface TrackRow {
   status: "recording" | "complete" | "interrupted";
   last_seq: number | null;
   missing_seqs: number[] | null;
+  missing_count?: number;
 }
 
 export interface TrackCompletion {
@@ -31,6 +32,8 @@ export interface TrackCompletion {
   status: "complete" | "interrupted";
   lastSeq: number;
   missingSeqs: number[];
+  /** Present for legacy tracks whose stored list exceeds the response limit. */
+  missingCount?: number;
 }
 
 /**
@@ -57,6 +60,8 @@ export const BYTES_PER_SECOND_CAP = 6 * 1024 * 1024;
 const QUOTA_SLACK_S = 600;
 /** The most a "complete" may say was recorded beyond the last committed chunk (missing seqs are listed one by one). */
 const MAX_SEQ_GAP = 10_000;
+/** At four seconds per chunk this accommodates over eleven hours per track. */
+export const MAX_COMPLETION_SEQ = 10_000;
 
 export interface UploadServiceOptions {
   now?: () => number;
@@ -246,13 +251,15 @@ export class UploadService {
     const owned = await this.ownedTrack(p, trackId);
     this.checkOpen(owned);
     const result = await this.db.transaction(async (tx): Promise<TrackCompletion> => {
-      const [track] = await tx.query<TrackRow>("SELECT * FROM tracks WHERE id = $1 FOR UPDATE", [trackId]);
+      const [track] = await tx.query<TrackRow>("SELECT id, session_id, recording_id, participant_id, mime_type, status, last_seq, missing_seqs[1:10001] AS missing_seqs, cardinality(missing_seqs) AS missing_count FROM tracks WHERE id = $1 FOR UPDATE", [trackId]);
       if (track!.status !== "recording") {
         return {
           trackId,
           status: track!.status,
           lastSeq: track!.last_seq ?? -1,
           missingSeqs: track!.missing_seqs ?? [],
+          ...(track!.missing_count != null && track!.missing_count > MAX_COMPLETION_SEQ + 1
+            ? { missingCount: track!.missing_count } : {}),
         };
       }
 
@@ -266,6 +273,9 @@ export class UploadService {
         throw new ApiError(400, "last_seq_too_high", "lastSeq is far beyond the last uploaded chunk");
       }
       const lastSeq = Math.max(body.lastSeq ?? -1, max_seq ?? -1);
+      if (lastSeq > MAX_COMPLETION_SEQ) {
+        throw new ApiError(400, "last_seq_too_high", "Track exceeds the completion sequence limit");
+      }
       const [{ missing }] = (await tx.query<{ missing: number[] | null }>(
         `SELECT array_agg(s ORDER BY s) AS missing FROM generate_series(0, $2::int) AS s
          WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE track_id = $1 AND seq = s)`,
@@ -310,7 +320,8 @@ export class UploadService {
 
   private async ownedTrack(p: Participant, trackId: string) {
     const [track] = await this.db.query<TrackRow & { deleted_at: Date | null; started_at: number; stopped_at: number | null }>(
-      `SELECT t.*, coalesce(r.deleted_at, r.raw_deleted_at) AS deleted_at, r.started_at, r.stopped_at
+      `SELECT t.id, t.session_id, t.recording_id, t.participant_id, t.mime_type, t.status,
+              coalesce(r.deleted_at, r.raw_deleted_at) AS deleted_at, r.started_at, r.stopped_at
        FROM tracks t JOIN recordings r ON r.id = t.recording_id
        WHERE t.id = $1 AND t.session_id = $2 AND t.participant_id = $3`,
       [trackId, p.sessionId, p.id],
