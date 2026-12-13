@@ -25,6 +25,8 @@ import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { ChatDot, ChatPanel, useChat, useChatPanel } from "./chat-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { RecapEmail } from "./recap-email";
+import { buildConstraints } from "@/lib/media/media";
+import { watchInputRecovery } from "@/lib/media/recover-inputs";
 import { followSession, type ConnectionStatus } from "@/lib/client/session-events";
 import { FilterDot, type ReadyToJoin } from "./green-room";
 
@@ -52,14 +54,17 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   // Filters are for the call's copies, this person's own tile and the finished files. The stream
   // from the green room goes to the recorder as it is.
   const [prefs, setPrefs] = useFilterPrefs();
-  const call = useCall(ticket, ready.stream, !ended && !ticket.solo, prefs.filters);
-  const hasCamera = ready.stream.getVideoTracks().length > 0;
+  const [capture, setCapture] = useState(ready.stream);
+  const call = useCall(ticket, ready.stream, !ended && !ticket.solo, prefs.filters, capture);
+  const cameraTrack = capture.getVideoTracks()[0];
+  const hasCamera = !!cameraTrack;
   const filtersPanel = useFiltersPanel(true);
   const chatPanel = useChatPanel();
   // Background blur: where the person is, from its own copy of the camera. The mask is drawn
   // into the call's copy and this person's tile, and recorded as a small third track; whatever
   // goes wrong with it turns blur off and never touches the camera and mic recording.
-  const blur = useBackgroundBlur(hasCamera ? ready.stream : null, prefs);
+  const cameraStream = useMemo(() => cameraTrack ? new MediaStream([cameraTrack]) : null, [cameraTrack]);
+  const blur = useBackgroundBlur(cameraStream, prefs);
   const blurGiveUp = useRef(blur.giveUp);
   blurGiveUp.current = blur.giveUp;
 
@@ -137,13 +142,24 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const recording = state?.recording?.status === "recording" ? state.recording : null;
   // A producer's device records nothing: it never follows the recording.
   const producer = !!ready.producer;
+  useEffect(() => {
+    if (ended || producer || !navigator.mediaDevices) return;
+    return watchInputRecovery(
+      ready.stream, navigator.mediaDevices, buildConstraints(ticket.studio.settings, ready.choice),
+      () => setCapture(new MediaStream(ready.stream.getTracks())),
+      (err) => {
+        console.warn("[recording] input recovery", err);
+        setRecorderError(err instanceof Error ? err.message : String(err));
+      },
+    );
+  }, [ticket, ready, ended, producer]);
   // Before following the recording, so a recording that starts now has the mask from its first moment.
   useEffect(() => {
     void controller.current?.setMask(blur.maskStream);
   }, [blur.maskStream]);
   useEffect(() => {
     if (state && !producer) void controller.current?.sync(recording?.id ?? null);
-  }, [state, recording?.id, producer]);
+  }, [state, recording?.id, producer, capture]);
   // Blur switched on after the recording began is in the file from that moment only: the panel says so.
   const blurAtStart = useRef<{ id: string; covered: boolean } | null>(null);
   if (recording && blurAtStart.current?.id !== recording.id) blurAtStart.current = { id: recording.id, covered: blur.status === "ready" };
@@ -193,10 +209,10 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   }
 
   // A camera that is on but black is recorded black: looked for on this person's own view.
-  const cameraBlack = useBlackCamera(ticket, !ended && !cameraOff && ready.stream.getVideoTracks().length > 0);
+  const cameraBlack = useBlackCamera(ticket, !ended && !cameraOff && hasCamera);
   const quality = useQualityAlerts({
     ticket,
-    stream: ready.stream,
+    stream: capture,
     upload,
     micMuted,
     headphones: ready.choice.headphones,
@@ -666,7 +682,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
                 )}
                 <div className={cn(fullOpen && "flex min-h-0 flex-1 px-[18px]")}>
                   <CallGrid
-                    stream={ready.stream}
+                    stream={capture}
                     selfId={ticket.participantId}
                     selfName={selfName}
                     selfMicMuted={micMuted}

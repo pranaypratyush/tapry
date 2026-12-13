@@ -13,6 +13,7 @@ vi.mock("../src/lib/client/diag", () => ({ diagFor: () => () => {}, isAppleWebKi
 class Input extends EventTarget {
   enabled = true;
   readyState: MediaStreamTrackState = "live";
+  stop = vi.fn();
   constructor(readonly kind: "audio" | "video", readonly id: string) { super(); }
   getSettings() { return { height: 720 }; }
 }
@@ -109,4 +110,45 @@ it("starts the next take after a camera stop timeout and ignores the old recorde
   ]);
   expect(onError).toHaveBeenCalledTimes(1);
   expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("did not finish stopping") }));
+});
+
+it("records and uploads a replacement mic piece while the camera stays live", async () => {
+  const server = trackServer();
+  const mic = new Input("audio", "original");
+  const camera = new Input("video", "camera");
+  const capture = new Stream([mic, camera]);
+  const { controller } = record(capture);
+  await controller.sync("take");
+  const originalRecorder = FakeMediaRecorder.instances[0]!;
+  originalRecorder.emit("before interruption");
+  mic.readyState = "ended";
+  mic.dispatchEvent(new Event("ended"));
+  originalRecorder.stop();
+
+  const replacement = new Input("audio", "replacement");
+  capture.removeTrack(mic);
+  capture.addTrack(replacement);
+  await controller.sync("take");
+  const recorder = FakeMediaRecorder.instances.find((instance) => {
+    const tracks = (instance.stream as Stream).getTracks();
+    return tracks.length === 1 && tracks[0] === replacement;
+  });
+  expect(recorder?.state).toBe("recording");
+  expect(camera.readyState).toBe("live");
+  expect(camera.stop).not.toHaveBeenCalled();
+  expect((FakeMediaRecorder.instances[3]?.stream as Stream).getTracks()).toEqual([camera, replacement]);
+  recorder!.emit("after interruption");
+  await controller.sync("take");
+  expect(FakeMediaRecorder.instances).toHaveLength(4);
+  await controller.stop();
+  await (await getPipeline()).queue.drain();
+
+  const audio = server.registered.filter((track) => track.kind === "audio");
+  expect(audio.map((track) => track.recordingId)).toEqual(["take", "take"]);
+  expect(audio[0]?.trackId).not.toBe(audio[1]?.trackId);
+  expect(server.uploads.get(`/api/sessions/session/tracks/${audio[0]?.trackId}/chunks/0`)).toBe("before interruption");
+  expect(server.uploads.get(`/api/sessions/session/tracks/${audio[1]?.trackId}/chunks/0`)).toBe("after interruption");
+  expect(server.completed).toEqual(expect.arrayContaining([
+    expect.objectContaining({ trackId: audio[1]?.trackId, lastSeq: 0 }),
+  ]));
 });
