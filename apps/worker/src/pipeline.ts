@@ -163,6 +163,10 @@ function cappedVideo(height: VideoHeight) {
   const max = VIDEO_MAX_BITRATE[height];
   return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", String(max), "-bufsize", String(max * 2)];
 }
+
+// FFmpeg 9.1 can stall with delayed audio in the default AAC coder.
+const AAC_ARGS = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"];
+
 const TILE_BG = "0x202020";
 /** The sharer's camera in the corner of the combined video while their screen fills it. */
 const PIP = { w: 352, h: 198, margin: 28 };
@@ -889,7 +893,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
       opts.ffmpeg,
       [...INPUT_FLAGS, "-i", track.rawPath,
         ...picture,
-        ...(hasAudio ? ["-af", [alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps), clean, volumeFilter(gainDb)].filter(Boolean).join(","), "-c:a", multi ? "pcm_s16le" : "aac", ...(multi ? [] : ["-b:a", "192k"])] : ["-an"]),
+        ...(hasAudio ? ["-af", [alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps), clean, volumeFilter(gainDb)].filter(Boolean).join(","), ...(multi ? ["-c:a", "pcm_s16le"] : AAC_ARGS)] : ["-an"]),
         // A piece of several is an intermediate (merged next), so it stays near-lossless and uncapped.
         "-t", duration, ...(multi ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16"] : cappedVideo(h)), "-r", rate(opts),
         ...(multi ? ["-f", "mov"] : ["-movflags", "+faststart"]), path],
@@ -1017,7 +1021,7 @@ async function mergePieces(
     opts.ffmpeg,
     // One piece left (the others were unreadable): nothing to blend, so its video is mapped straight.
     ["-y", "-hide_banner", "-nostdin", ...inputs, ...(filters.length ? ["-filter_complex", filters.join(";")] : []), "-map", parts.length > 1 ? video : "0:v",
-      ...(audioLabels.length ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
+      ...(audioLabels.length ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, ...cappedVideo(videoHeight ?? videoTier(opts.videoQuality).height), "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", out],
     { timeoutMs },
@@ -1237,7 +1241,7 @@ async function renderCombined(
   await run(
     opts.ffmpeg,
     ["-y", "-hide_banner", "-nostdin", ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
-      ...(mixAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []),
+      ...(mixAudio ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", rate(opts),
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],
     { timeoutMs },
