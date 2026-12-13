@@ -37,7 +37,7 @@ export interface TrackInfo {
    * committed seq — it is exact, since completion waits for every local chunk.
    */
   lastSeq?: number | null;
-  /** True when the recording ended by crash/close rather than stop(). */
+  /** True when capture ended without a confirmed stop event. */
   interrupted?: boolean;
   /** Opaque app data stored with the track (e.g. which recording it belongs to), for transports. */
   meta?: Record<string, string>;
