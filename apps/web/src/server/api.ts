@@ -4,7 +4,7 @@ import {
   completeTrackBody,
   confirmStorageCheckBody,
   createStudioBody,
-  createTrackBody,
+  createTrackRegistrationBody,
   forgotPasswordBody,
   inviteMemberBody,
   joinBody,
@@ -700,7 +700,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
 
     // ── Chunk uploads (docs/decisions/0001-one-object-per-chunk.md) ────────────
     createTrack: asParticipant(async (svc, p, req) =>
-      json(201, await svc.uploads.createTrack(p, await parseBody(req, createTrackBody))),
+      json(201, await svc.uploads.createTrack(p, await parseBody(req, createTrackRegistrationBody))),
     ),
     uploadUrl: asParticipant(async (svc, p, req, params) =>
       json(200, await svc.uploads.createUploadUrl(p, params.trackId!, parseSeq(params), await parseBody(req, uploadUrlBody))),

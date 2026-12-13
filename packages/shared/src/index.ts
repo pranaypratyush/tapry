@@ -585,6 +585,9 @@ export const createTrackBody = z.object({
   filters: trackFilters.optional(),
 });
 
+/** Registration permits an existing legacy format to reach the ownership check. */
+export const createTrackRegistrationBody = createTrackBody.extend({ mimeType });
+
 export const uploadUrlBody = z.object({
   bytes: z.number().int().positive().max(MAX_CHUNK_BYTES),
   mimeType,
