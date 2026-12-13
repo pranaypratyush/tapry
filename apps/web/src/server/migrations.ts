@@ -622,4 +622,10 @@ CREATE INDEX filter_changes_recording ON filter_changes (recording_id, participa
   `ALTER TABLE recordings ADD COLUMN revision integer NOT NULL DEFAULT 0;
 UPDATE recordings SET revision = 1 WHERE processed_at IS NOT NULL;
 `,
+  // Version zero represents the media already present when this migration runs.
+  `ALTER TABLE recordings ADD COLUMN media_version bigint NOT NULL DEFAULT 0;
+ALTER TABLE recordings ADD COLUMN scheduled_media_version bigint;
+ALTER TABLE recordings ADD COLUMN published_media_version bigint NOT NULL DEFAULT 0;
+UPDATE recordings SET scheduled_media_version = 0 WHERE processing <> 'pending' OR revision > 0;
+`,
 ];

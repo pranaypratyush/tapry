@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRunner } from "../src/server/jobs";
 import { FakeStorage, setup, sha256 } from "./harness";
 
@@ -82,6 +82,27 @@ describe("recording processing", () => {
       await uploadTrack([Buffer.from("a")]);
       await host().post(`/sessions/${t.sessionId}/end`);
       expect(await processing()).toBe("queued");
+    });
+
+    it("rolls back track completion if the render cannot be queued, so the client can retry", async () => {
+      const trackId = await uploadTrack([Buffer.from("a")], { complete: false });
+      await stop();
+      const path = `/sessions/${t.sessionId}/tracks/${trackId}/complete`;
+      const body = { stoppedAt: t.now(), lastSeq: 0 };
+
+      await t.db.query("ALTER TABLE jobs ADD CONSTRAINT test_reject_process_job CHECK (type <> 'process_recording')");
+      try {
+        expect.soft((await t.call(path, body)).status).toBe(500);
+        const { recordings } = (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body;
+        expect.soft(recordings[0]).toMatchObject({ processing: "pending", incompleteTracks: 1, uploadedAt: null });
+        expect.soft(await jobs()).toEqual([]);
+      } finally {
+        await t.db.query("ALTER TABLE jobs DROP CONSTRAINT test_reject_process_job");
+      }
+
+      expect((await t.call(path, body)).status).toBe(200);
+      expect(await processing()).toBe("queued");
+      expect(await jobs()).toEqual([{ status: "queued" }]);
     });
 
     it("never queues twice for the same recording", async () => {
@@ -247,6 +268,97 @@ describe("recording processing", () => {
       return Array.from({ length: n }, (_, i) => data.subarray(i * size, (i + 1) * size));
     };
     const runner = (maxAttempts = 3) => new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts });
+
+    describe("track completion replay", () => {
+      const recordingPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+      const clipsPath = () => `${recordingPath()}/clips`;
+      const listClips = async () => (await t.hostBrowser.get(clipsPath())).body.clips;
+      const summary = async () => (await t.hostBrowser.get(`/studios/${t.studio.id}/recordings`)).body.recordings[0];
+
+      async function finishWithClip() {
+        const trackId = await uploadTrack([media], { complete: false });
+        t.tick(2000);
+        await stop();
+        const complete = () => t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 0 });
+        const original = await complete();
+        expect(original).toMatchObject({ status: 200, body: { trackId, status: "complete", lastSeq: 0, missingSeqs: [] } });
+        await runner().drain();
+        expect(await summary()).toMatchObject({ processing: "ready", revision: 1 });
+        const made = await t.hostBrowser.post(clipsPath(), { startMs: 200, endMs: 1500, title: "Edited excerpt" }, { origin: "https://app.test" });
+        expect(made.status).toBe(201);
+        await runner().drain();
+        const clips = await listClips();
+        expect(clips).toEqual([expect.objectContaining({ id: made.body.id, status: "ready", title: "Edited excerpt", output: expect.objectContaining({ id: expect.any(String) }) })]);
+        const clipFile = [...storage.objects].find(([key]) => key.startsWith(`outputs/${t.sessionId}/${t.recordingId}/${clips[0].output.id}.`));
+        expect(clipFile?.[1].data.length).toBeGreaterThan(0);
+        return { trackId, complete, original, clips, clipFile: clipFile! };
+      }
+
+      it("keeps the published revision and edited clip when the guest retries after Ready", async () => {
+        const { complete, original, clips, clipFile: [key, file] } = await finishWithClip();
+        const before = await summary();
+        const downloads = vi.spyOn(storage, "downloadTo");
+
+        expect(await complete()).toMatchObject({ status: 200, body: original.body });
+        await runner().drain();
+
+        expect.soft(await summary()).toMatchObject({ processing: "ready", revision: 1, outputs: before.outputs });
+        expect.soft(await listClips()).toEqual(clips);
+        expect.soft(downloads).not.toHaveBeenCalled();
+        expect(storage.objects.get(key)).toEqual(file);
+      });
+
+      it("adds no revision and keeps the edited clip when the guest retries during a host-requested render", async () => {
+        const { trackId, complete, original, clips, clipFile: [key, file] } = await finishWithClip();
+        expect((await t.hostBrowser.post(`${recordingPath()}/process`)).status).toBe(202);
+        const downloadTo = storage.downloadTo.bind(storage);
+        const replay = vi.spyOn(storage, "downloadTo").mockImplementationOnce(async (source, target) => {
+          expect(source).toBe(chunkStorageKey(t.sessionId, trackId, 0));
+          expect(await summary()).toMatchObject({ processing: "processing", revision: 1 });
+          expect(await complete()).toMatchObject({ status: 200, body: original.body });
+          expect(await summary()).toMatchObject({ processing: "processing", revision: 1 });
+          await downloadTo(source, target);
+        });
+
+        await runner().drain();
+
+        expect.soft(replay).toHaveBeenCalledTimes(1);
+        expect.soft(await summary()).toMatchObject({ processing: "ready", revision: 2 });
+        expect.soft(await listClips()).toEqual(clips);
+        expect(storage.objects.get(key)).toEqual(file);
+      });
+
+      it("renders again for a newly committed chunk on a finished track, once across chunk and completion retries", async () => {
+        const midpoint = Math.ceil(media.length / 2);
+        const first = media.subarray(0, midpoint);
+        const late = media.subarray(midpoint);
+        const trackId = await uploadTrack([first], { complete: false });
+        const key = chunkStorageKey(t.sessionId, trackId, 1);
+        const meta = { bytes: late.length, sha256: sha256(late) };
+        const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
+        expect((await t.call(`${chunkPath}/upload-url`, { ...meta, mimeType: MIME })).status).toBe(200);
+        storage.put(key, late);
+        t.tick(2000);
+        await stop();
+        const complete = () => t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 1 });
+        expect((await complete()).body.missingSeqs).toEqual([1]);
+        await runner().drain();
+        expect(await summary()).toMatchObject({ processing: "ready", revision: 1 });
+
+        const commit = () => t.call(`${chunkPath}/commit`, { ...meta, startTs: t.now() - 1000, endTs: t.now() });
+        const downloads = vi.spyOn(storage, "downloadTo");
+        expect(await commit()).toMatchObject({ status: 200, body: { seq: 1 } });
+        expect.soft(await summary()).toMatchObject({ processing: "queued", revision: 1 });
+        await runner().drain();
+        expect.soft(await summary()).toMatchObject({ processing: "ready", revision: 2 });
+        expect.soft(downloads).toHaveBeenCalledWith(key, expect.any(String));
+
+        expect(await commit()).toMatchObject({ status: 200, body: { seq: 1 } });
+        expect((await complete()).status).toBe(200);
+        await runner().drain();
+        expect(await summary()).toMatchObject({ processing: "ready", revision: 2 });
+      });
+    });
 
     describe("required combined export", () => {
       const snapshot = () => t.db.query(

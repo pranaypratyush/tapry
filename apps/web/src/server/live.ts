@@ -3,6 +3,7 @@ import type { z } from "zod";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
 import { hashToken, newId } from "./ids";
+import type { ScheduleProcessing } from "./processing";
 
 /** Lines of call diagnostics one person may add to the log in an hour. */
 const DIAG_PER_HOUR = 400;
@@ -48,7 +49,7 @@ export class LiveHub {
  */
 export class LiveService {
   private hub: LiveHub;
-  private onStopped: (recordingId: string) => void | Promise<void>;
+  private onStopped: ScheduleProcessing;
   private beforeRecording: ((sessionId: string) => Promise<void>) | undefined;
   private now: () => number;
 
@@ -57,14 +58,14 @@ export class LiveService {
     opts: {
       now?: () => number;
       hub?: LiveHub;
-      onStopped?: (recordingId: string) => void | Promise<void>;
+      onStopped?: ScheduleProcessing;
       /** Asked before a recording starts; throws to refuse it. */
       beforeRecording?: (sessionId: string) => Promise<void>;
     } = {},
   ) {
     this.beforeRecording = opts.beforeRecording;
     this.now = opts.now ?? Date.now;
-    this.onStopped = opts.onStopped ?? (() => {});
+    this.onStopped = opts.onStopped ?? (async () => undefined);
     this.hub = opts.hub ?? new LiveHub();
   }
 
@@ -215,19 +216,22 @@ export class LiveService {
       host.sessionId,
     ]);
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
-    await this.db.query(
-      "UPDATE recordings SET status = 'stopped', stopped_at = $2 WHERE id = $1 AND status = 'recording'",
-      [recordingId, this.now()],
-    );
+    const notify = await this.db.transaction(async (tx) => {
+      const stopped = await tx.query(
+        "UPDATE recordings SET status = 'stopped', stopped_at = $2 WHERE id = $1 AND status = 'recording' RETURNING id",
+        [recordingId, this.now()],
+      );
+      if (stopped.length > 0) return this.onStopped(recordingId, tx);
+    });
+    notify?.();
     await this.publish(host.sessionId);
-    await this.onStopped(recordingId);
     return this.state(host.sessionId);
   }
 
   /** Host leaves for good: stops any running recording and closes the room to new guests. */
   async endSession(host: Participant) {
     requireHost(host);
-    const stopped = await this.db.transaction(async (tx) => {
+    const notifications = await this.db.transaction(async (tx) => {
       const rows = await tx.query<{ id: string }>(
         "UPDATE recordings SET status = 'stopped', stopped_at = $2 WHERE session_id = $1 AND status = 'recording' RETURNING id",
         [host.sessionId, this.now()],
@@ -235,11 +239,13 @@ export class LiveService {
       await tx.query("UPDATE sessions SET status = 'ended', ended_at = now() WHERE id = $1 AND status IN ('open', 'solo')", [
         host.sessionId,
       ]);
-      return rows;
+      const notifications = [];
+      for (const { id } of rows) notifications.push(await this.onStopped(id, tx));
+      return notifications;
     });
+    for (const notify of notifications) notify?.();
     this.hub.chat.delete(host.sessionId);
     await this.publish(host.sessionId);
-    for (const r of stopped) await this.onStopped(r.id);
     return this.state(host.sessionId);
   }
 
