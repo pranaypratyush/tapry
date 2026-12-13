@@ -614,6 +614,16 @@ export class JobRunner {
              WHERE id = $1`,
             [rec.id, finalAttempt ? "failed" : "queued", finalAttempt ? (err instanceof InsufficientScratchSpace ? err.message : "Processing failed. Try again, or check the server logs.") : null, err instanceof InsufficientScratchSpace],
           );
+          // A queued retention job from the previous revision must not survive a rollback
+          // and delete newer uploads that this refused attempt never published.
+          if (err instanceof InsufficientScratchSpace) {
+            await tx.query(
+              `UPDATE jobs SET status = 'done', finished_at = now(), error = 'kept: re-render refused'
+               WHERE recording_id = $1 AND type = 'purge_raw' AND status = 'queued'
+                 AND EXISTS (SELECT 1 FROM recordings WHERE id = $1 AND revision > 0)`,
+              [rec.id],
+            );
+          }
           // A track that finished during this run may be what it needed.
           if (finalAttempt && !(err instanceof InsufficientScratchSpace)) await this.rerunIfRequested(rec.id, tx);
         } else {
