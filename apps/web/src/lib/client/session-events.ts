@@ -31,6 +31,14 @@ export const SSE_SILENCE_MS = 45_000;
 
 export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "unauthorized";
 
+/** Only the event stream changes epochs. An in-flight control response can outlive its server. */
+export function latestSessionState(previous: SessionState | null, next: SessionState, source: "events" | "control"): SessionState {
+  if (!previous?.snapshot || previous.session.id !== next.session.id) return next;
+  const snapshot = next.snapshot;
+  if (!snapshot || snapshot.epoch !== previous.snapshot.epoch) return source === "events" ? next : previous;
+  return snapshot.version > previous.snapshot.version ? next : previous;
+}
+
 /**
  * Follows a session's state over SSE. Uses fetch rather than EventSource so the
  * bearer token goes in a header, not the URL. Reconnects with backoff; every
@@ -45,6 +53,7 @@ export function followSession(
 ): () => void {
   const abort = new AbortController();
   let attempt = 0;
+  let latest: SessionState | null = null;
 
   const run = async () => {
     while (!abort.signal.aborted) {
@@ -69,6 +78,7 @@ export function followSession(
         let buffer = "";
         for (;;) {
           const { value, done } = await reader.read();
+          if (abort.signal.aborted) return;
           if (done) break;
           clearTimeout(silence);
           silence = setTimeout(hangUp, SSE_SILENCE_MS);
@@ -79,7 +89,10 @@ export function followSession(
             if (m.event !== "state") continue;
             attempt = 0;
             onStatus("live");
-            onState(JSON.parse(m.data) as SessionState);
+            const state = JSON.parse(m.data) as SessionState;
+            if (latestSessionState(latest, state, "events") !== state) continue;
+            latest = state;
+            onState(state);
           }
         }
       } catch {
