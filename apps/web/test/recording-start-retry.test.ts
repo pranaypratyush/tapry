@@ -24,7 +24,7 @@ describe.each(["audio", "video"])("startup failure for %s", (kind) => {
     class Stream { constructor(private tracks: unknown[]) {} getTracks() { return this.tracks; } getAudioTracks() { return this.tracks.filter(t => t === audio); } getVideoTracks() { return this.tracks.filter(t => t === video); } }
     vi.stubGlobal("MediaStream", Stream);
     const errors: unknown[] = [];
-    const controller = new RecordingController({ ticket: { sessionId: "s", participantId: "p", token: "t", studio: { settings: { videoQuality: "hd" } } } as never,
+    const controller = new RecordingController({ ticket: { sessionId: "s", participantId: "p", token: "t", studio: { settings: { videoQuality: "720p" } } } as never,
       stream: new Stream([audio, video]) as unknown as MediaStream, clockOffsetMs: 0, onError: e => errors.push(e) });
     await controller.sync("r");
     expect(state.started).toHaveLength(1);
