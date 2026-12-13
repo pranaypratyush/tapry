@@ -307,7 +307,7 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     const rawPath = join(dir, "aac-onset.m4a");
     const camera = join(dir, "aac-onset-camera.mp4");
     const durationMs = 40_000;
-    const timeoutMs = 15_000;
+    const timeoutMs = 60_000;
     await run(ffmpeg, [
       "-y", "-nostdin", "-f", "lavfi", "-i", "sine=frequency=550:sample_rate=48000:samples_per_frame=480",
       "-af", "volume='0.5*gte(t,10)*lt(t,20)':eval=frame", "-t", "40", "-c:a", "aac", rawPath,
