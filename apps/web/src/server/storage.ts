@@ -1,6 +1,6 @@
 import { createReadStream, createWriteStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import type { Readable } from "node:stream";
+import { Transform, type Readable } from "node:stream";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import {
   CreateBucketCommand,
@@ -34,9 +34,9 @@ export interface Storage {
   /** Stream an object (the zip download reads outputs this way). Aborting `signal` stops the transfer. */
   openRead(key: string, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>;
   /** Download an object to a local file (the worker reads chunks this way). */
-  downloadTo(key: string, path: string): Promise<void>;
+  downloadTo(key: string, path: string, signal?: AbortSignal): Promise<void>;
   /** Upload a local file; returns its size. Large files go up in parts. */
-  uploadFrom(key: string, path: string, contentType: string): Promise<number>;
+  uploadFrom(key: string, path: string, contentType: string, signal?: AbortSignal): Promise<number>;
   /** Short-lived download link that saves under `fileName`. */
   presignGet(key: string, opts: { fileName: string; contentType: string; ttlSeconds?: number }): Promise<string>;
   /** Delete these objects. Missing ones are fine. */
@@ -47,6 +47,29 @@ export interface Storage {
 
 /** Default lifetime of presigned upload URLs, in seconds. */
 export const UPLOAD_URL_TTL_S = 15 * 60;
+
+/** No bytes or completed upload parts for this long means the transfer is stalled. */
+export const STORAGE_INACTIVITY_MS = 2 * 60_000;
+
+function transferWatch(parent?: AbortSignal) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const abort = () => controller.abort(parent?.reason);
+  const progress = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, STORAGE_INACTIVITY_MS);
+  };
+  parent?.addEventListener("abort", abort, { once: true });
+  if (parent?.aborted) abort();
+  progress();
+  return {
+    signal: controller.signal,
+    progress,
+    timedOut: () => timedOut,
+    close: () => { clearTimeout(timer); parent?.removeEventListener("abort", abort); },
+  };
+}
 
 export interface S3StorageConfig {
   endpoint?: string;
@@ -119,21 +142,54 @@ export class S3Storage implements Storage {
     return res.Body.transformToWebStream() as ReadableStream<Uint8Array>;
   }
 
-  async downloadTo(key: string, path: string) {
-    const res = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: key }));
-    if (!res.Body) throw new Error(`Empty body for ${key}`);
-    await streamPipeline(res.Body as Readable, createWriteStream(path));
+  async downloadTo(key: string, path: string, signal?: AbortSignal) {
+    const watch = transferWatch(signal);
+    try {
+      watch.signal.throwIfAborted();
+      const res = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: key }), { abortSignal: watch.signal });
+      if (!res.Body) throw new Error(`Empty body for ${key}`);
+      const meter = new Transform({ transform(chunk, _encoding, callback) { watch.progress(); callback(null, chunk); } });
+      await streamPipeline(res.Body as Readable, meter, createWriteStream(path), { signal: watch.signal });
+    } catch (err) {
+      if (watch.timedOut()) throw new Error("Storage download stalled");
+      throw err;
+    } finally { watch.close(); }
   }
 
-  async uploadFrom(key: string, path: string, contentType: string) {
-    const { size } = await stat(path);
-    await new Upload({
-      client: this.client,
-      params: { Bucket: this.config.bucket, Key: key, Body: createReadStream(path), ContentType: contentType },
-      partSize: 16 * 1024 * 1024,
-      queueSize: 4,
-    }).done();
-    return size;
+  async uploadFrom(key: string, path: string, contentType: string, signal?: AbortSignal) {
+    const watch = transferWatch(signal);
+    try {
+      watch.signal.throwIfAborted();
+      const { size } = await stat(path);
+      watch.signal.throwIfAborted();
+      const source = createReadStream(path);
+      const meter = new Transform({ transform(chunk, _encoding, callback) { watch.progress(); callback(null, chunk); } });
+      source.on("error", (err) => meter.destroy(err));
+      source.pipe(meter);
+      const upload = new Upload({
+        client: this.client,
+        params: { Bucket: this.config.bucket, Key: key, Body: meter, ContentType: contentType },
+        partSize: 16 * 1024 * 1024,
+        queueSize: 4,
+      });
+      upload.on("httpUploadProgress", watch.progress);
+      let rejectAbort!: (reason: unknown) => void;
+      const interrupted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+      const abort = () => {
+        source.destroy();
+        meter.destroy();
+        void upload.abort().catch(() => {});
+        rejectAbort(watch.signal.reason ?? new Error("Storage upload aborted"));
+      };
+      watch.signal.addEventListener("abort", abort, { once: true });
+      if (watch.signal.aborted) abort();
+      try { await Promise.race([upload.done(), interrupted]); } finally { watch.signal.removeEventListener("abort", abort); source.destroy(); meter.destroy(); }
+      watch.signal.throwIfAborted();
+      return size;
+    } catch (err) {
+      if (watch.timedOut()) throw new Error("Storage upload stalled");
+      throw err;
+    } finally { watch.close(); }
   }
 
   async presignGet(key: string, opts: { fileName: string; contentType: string; ttlSeconds?: number }) {

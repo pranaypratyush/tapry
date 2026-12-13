@@ -6,17 +6,23 @@ import { join } from "node:path";
 
 const marker = ".tapry-owner";
 const names = /^tapry-(?:job|whisper|clips|notes)-.+$/;
-const jobScope = new AsyncLocalStorage<string>();
+export interface TemporaryOwner {
+  jobId: string;
+  attempts: number;
+  instance: string;
+  claimedAt: string;
+}
+const jobScope = new AsyncLocalStorage<TemporaryOwner>();
 
-export function withTemporaryJob<T>(id: string, work: () => Promise<T>): Promise<T> {
-  return jobScope.run(id, work);
+export function withTemporaryJob<T>(owner: TemporaryOwner, work: () => Promise<T>): Promise<T> {
+  return jobScope.run(owner, work);
 }
 
 export async function makeTemporaryDirectory(prefix: "job" | "whisper" | "clips" | "notes") {
   const dir = await mkdtemp(join(tmpdir(), `tapry-${prefix}-`));
   try {
-    const jobId = jobScope.getStore();
-    if (jobId) await writeFile(join(dir, marker), JSON.stringify({ jobId }), { flag: "wx", mode: 0o600 });
+    const owner = jobScope.getStore();
+    if (owner) await writeFile(join(dir, marker), JSON.stringify(owner), { flag: "wx", mode: 0o600 });
     return dir;
   } catch (err) {
     await rm(dir, { recursive: true, force: true });
@@ -28,7 +34,8 @@ export async function makeTemporaryDirectory(prefix: "job" | "whisper" | "clips"
 export async function cleanupTemporaryDirectories(
   root: string,
   ageMs: number,
-  canRemove: (jobId: string) => Promise<boolean>,
+  instance: string,
+  canRemove: (owner: TemporaryOwner) => Promise<boolean>,
 ) {
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !names.test(entry.name)) continue;
@@ -40,15 +47,16 @@ export async function cleanupTemporaryDirectories(
       try { file = await open(join(dir, marker), constants.O_RDONLY | constants.O_NOFOLLOW); }
       catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          await rm(dir, { recursive: true, force: true });
+          if (Date.now() - stat.mtimeMs > 24 * 60 * 60_000) await rm(dir, { recursive: true, force: true });
           continue;
         }
         throw err;
       }
-      let owner: { jobId?: unknown };
+      let owner: TemporaryOwner;
       try { owner = JSON.parse(await file.readFile("utf8")); } finally { await file.close(); }
-      if (typeof owner.jobId !== "string" || !owner.jobId) continue;
-      if (await canRemove(owner.jobId)) await rm(dir, { recursive: true, force: true });
+      if (typeof owner.jobId !== "string" || !owner.jobId || owner.instance !== instance ||
+          !Number.isSafeInteger(owner.attempts) || typeof owner.claimedAt !== "string" || !owner.claimedAt) continue;
+      if (await canRemove(owner)) await rm(dir, { recursive: true, force: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") console.error("[worker] temporary cleanup skipped:", entry.name, String(err));
     }

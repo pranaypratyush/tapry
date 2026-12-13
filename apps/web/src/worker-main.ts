@@ -26,6 +26,7 @@ async function main() {
   // Sessions of accounts with their own bucket are read and written there.
   const runner = new JobRunner(db, new RoutedStorage(storage, new StorageTargets(db, config.ownStorage.serverKey)), {
     ...config.worker,
+    databaseUrl: config.databaseUrl,
     kind: "worker",
     mail: config.mail && { mailer: new SmtpMailer(config.mail.smtp), appUrl: config.mail.appUrl, promoUrl: config.guestPromoUrl, cloud: !!config.cloud },
     // Proof of life for the container health check: written after every poll.

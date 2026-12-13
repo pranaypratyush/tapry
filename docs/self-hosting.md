@@ -226,10 +226,21 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   scaling to several web containers needs a shared channel first (Redis / Postgres NOTIFY).
 
 
-At startup workers remove old temporary media belonging to known jobs whose database locks expired
-more than ten minutes ago, or whose jobs have finished and hold no lock. Temporary directories must
-also be older than the configured job lock duration plus ten minutes. Legacy directories without an
-owner marker are removed by this age rule; directories belonging to unknown jobs are retained.
-This follows queue lock ownership: a worker paused beyond its lock expiry is not protected, even if
-its process remains alive. Graceful shutdown waits up to eight seconds for a running job to clean up
-before handing it back; if the wait expires, the existing job lock remains in place for recovery.
+At startup and every ten minutes workers sweep old temporary media. A directory from the same
+database endpoint is eligible after the job lock or finish time has been stale for ten minutes, or
+after its claim was superseded for ten minutes; directories must also be older than the configured
+lock duration plus ten minutes. The marker hashes the configured database host, port and database
+name, not credentials: different connection aliases can leave old directories behind, and sharing
+the same endpoint and database name between unrelated instances is not supported. A missing job is
+eligible only with a matching instance marker; unknown markers are retained. Unmarked legacy folders
+are eligible after 24 hours, so upgrade processes sharing a temporary directory together.
+
+Cleanup follows queue lock ownership: a worker paused beyond its lock expiry is not protected,
+even if its process remains alive. Graceful shutdown waits up to eight seconds for a running job to
+clean up before handing it back; on timeout it keeps the lock and attempts to refund the attempt,
+guarded by the claim number. If that refund cannot be written, the timeout counts as an attempt.
+For an in-process worker under `next start`, set `NEXT_MANUAL_SIG_HANDLE=true` so the worker can
+handle SIGTERM; the supplied web image sets it automatically.
+Worker downloads and multipart uploads are cancelled after two minutes without transfer progress;
+the job follows its normal retry policy. Progress includes bytes read from disk or completed upload
+parts, so very slow storage may need attention if transfers repeatedly time out.

@@ -57,7 +57,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=whisper /out/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=whisper /out/*.bin /opt/whisper/
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 TAPRY_VERSION=${TAPRY_VERSION} \
+ENV NODE_ENV=production NEXT_MANUAL_SIG_HANDLE=true NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 TAPRY_VERSION=${TAPRY_VERSION} \
     FFMPEG_PATH=ffmpeg FFPROBE_PATH=ffprobe \
     WHISPER_PATH=/usr/local/bin/whisper-cli \
     WHISPER_MODEL=/opt/whisper/ggml-${WHISPER_MODEL}.bin \
