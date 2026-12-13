@@ -49,8 +49,8 @@ export function createHttpTransport(opts: HttpTransportOptions): ChunkTransport 
       if (res.status === 410) throw new TrackGoneError(`Track deleted on the server (${url})`);
       if (res.status === 413) {
         // The API also uses 413 for requests that are permanently too large.
-        const body = await res.json().catch(() => null) as { error?: unknown } | null;
-        const code = typeof body?.error === "string" ? body.error : undefined;
+        const errorBody = await res.json().catch(() => null) as { error?: unknown } | null;
+        const code = typeof errorBody?.error === "string" ? errorBody.error : undefined;
         throw new HttpError(res.status, url, code, retryAfterMs(res.headers.get("retry-after")));
       }
       if (!res.ok) throw new HttpError(res.status, url);

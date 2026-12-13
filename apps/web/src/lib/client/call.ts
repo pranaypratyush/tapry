@@ -277,12 +277,12 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     };
   }, [ticket, stream, enabled]);
 
-  // Publish replacement inputs and filter changes in the existing room.
-  useEffect(() => {
+  const syncCurrentInputs = useCallback((retryCamera = false) => {
     const r = room.current;
     if (r?.state !== ConnectionState.Connected) return;
     const tracks = local.current;
-    void syncInputs(r, tracks, stream, () => wanted.current, noteRef.current)
+    if (retryCamera) tracks.cameraSource = undefined;
+    return syncInputs(r, tracks, stream, () => wanted.current, noteRef.current)
       .then(() => {
         if (local.current === tracks) {
           const cameraUnavailable = tracks.cameraUnavailable ?? false;
@@ -291,7 +291,12 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       })
       .catch(reportInputError)
       .finally(() => { if (local.current !== tracks) releaseTracks(tracks); });
-  }, [capture, filters, stream]);
+  }, [stream]);
+
+  // Publish replacement inputs and filter changes in the existing room.
+  useEffect(() => {
+    void syncCurrentInputs();
+  }, [capture, filters, syncCurrentInputs]);
 
   const startAudio = useCallback(() => void room.current?.startAudio(), []);
 
@@ -315,8 +320,9 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
       if (video) await (off ? video.mute() : video.unmute());
       // With picture filters the call sends the canvas, not the camera copy: keep the copy in step.
       if (tracks.picture && tracks.cam) tracks.cam.enabled = !off;
+      if (!off && tracks.cameraUnavailable) await syncCurrentInputs(true);
     },
-    [stream],
+    [stream, syncCurrentInputs],
   );
 
   /**

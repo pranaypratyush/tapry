@@ -168,7 +168,7 @@ export const fr: Messages = {
   "room.call.connected": "Appel : connecté",
   "room.call.reconnecting": "Appel : reconnexion… (l'enregistrement continue)",
   "room.call.failed": "Appel indisponible (l'enregistrement continue)",
-  "room.call.cameraUnavailable": "La caméra est indisponible dans l’appel. Votre micro reste connecté.",
+  "room.call.cameraUnavailable": "La caméra est indisponible dans l'appel. Votre micro reste connecté.",
   "room.up.behind": "Enregistrement sur cet appareil. L'envoi a {seconds} s de retard ; il va rattraper.",
   "room.up.recording": "Enregistrement sur cet appareil et envoi au fur et à mesure ({sent} envoyés).",
   "room.up.finishing": "Fin de l'enregistrement sur cet appareil. Gardez cet onglet ouvert.",

@@ -359,7 +359,9 @@ export class UploadService {
     const elapsedS = Math.max(0, (track.stopped_at ?? this.now()) - track.started_at) / 1000;
     const allowance = this.bytesPerSecond * (elapsedS + QUOTA_SLACK_S);
     if (Number(used) + bytes > allowance) {
-      throw new ApiError(413, "upload_quota", "This person has uploaded more than a recording of this length can hold");
+      // The allowance is fixed after Stop, so the upload queue can park this refusal.
+      const code = track.stopped_at === null ? "upload_quota" : "upload_quota_stopped";
+      throw new ApiError(413, code, "This person has uploaded more than a recording of this length can hold");
     }
   }
 

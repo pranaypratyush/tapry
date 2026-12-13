@@ -322,7 +322,7 @@ export class UploadQueue {
           const retry = this.backoff(job);
           const delay = refusal?.status === 413 ? refusal.retryAfterMs : undefined;
           const serverNotBefore = typeof delay === "number" && Number.isFinite(delay) && delay > 0
-            ? this.now() + delay : undefined;
+            ? this.now() + Math.min(delay, this.retryMaxMs) : undefined;
           retry.serverNotBefore = serverNotBefore;
           retry.notBefore = Math.max(retry.notBefore, serverNotBefore ?? 0);
           this.waiting.set(key, retry);
