@@ -113,13 +113,13 @@ describe("recording processing", () => {
     } finally { space.mockRestore(); download.mockRestore(); }
   });
 
-  it("reserves a margin above the sampled four-camera scratch peak", async () => {
+  it("reserves at least 25 percent above the sampled four-camera scratch peak", async () => {
     const trackId = await uploadTrack([Buffer.from("media")], { kind: "video" });
     await t.db.query("UPDATE chunks SET bytes = 1326777468 WHERE track_id = $1", [trackId]);
     t.tick(1_800_000);
     await stop();
-    // Measured peak plus the existing reserve is below the four-times estimate.
-    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(5 * 1024 ** 3 + 4_845_746_327);
+    // A quarter above the sampled peak still leaves no extra margin.
+    const space = vi.spyOn(workerInfo, "freeBytes").mockResolvedValue(5 * 1024 ** 3 + Math.ceil(4_845_746_327 * 1.25));
     const download = vi.spyOn(storage, "downloadTo").mockRejectedValueOnce(new Error("unexpected download"));
     try {
       await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused" }).drain();
