@@ -77,20 +77,42 @@ export class TrackRecorder {
       throw err;
     }
 
-    const recorder = new MR(stream, {
-      mimeType: this.mimeType,
-      videoBitsPerSecond: this.opts.videoBitsPerSecond,
-      audioBitsPerSecond: this.opts.audioBitsPerSecond,
-    });
-    this.recorder = recorder;
-    recorder.addEventListener("dataavailable", (e) => this.onData(e.data));
-    recorder.addEventListener("error", (e) => this.opts.onError?.(e));
-    this.finished = new Promise((resolve) =>
-      recorder.addEventListener("stop", () => resolve(this.finalize()), { once: true }),
-    );
-
-    this.lastTs = startedAt;
-    recorder.start(this.opts.timesliceMs ?? 4000);
+    let failed = false;
+    try {
+      const recorder = new MR(stream, {
+        mimeType: this.mimeType,
+        videoBitsPerSecond: this.opts.videoBitsPerSecond,
+        audioBitsPerSecond: this.opts.audioBitsPerSecond,
+      });
+      this.recorder = recorder;
+      recorder.addEventListener("dataavailable", (e) => {
+        if (!failed) this.onData(e.data);
+      });
+      recorder.addEventListener("error", (e) => {
+        if (!failed) this.opts.onError?.(e);
+      });
+      this.finished = new Promise((resolve) =>
+        recorder.addEventListener("stop", () => {
+          if (!failed) resolve(this.finalize());
+        }, { once: true }),
+      );
+      this.lastTs = startedAt;
+      recorder.start(this.opts.timesliceMs ?? 4000);
+    } catch (err) {
+      failed = true;
+      this.finished = undefined;
+      this.state = "stopped";
+      try {
+        if (this.recorder && this.recorder.state !== "inactive") {
+          try { this.recorder.stop(); } catch (stopError) { this.opts.onError?.(stopError); }
+        }
+        await this.writes;
+        if (this.seq === 0) await store.deleteTrack(sessionId, trackId).catch(() => {});
+      } finally {
+        this.releaseLock();
+      }
+      throw err;
+    }
     this.state = "recording";
     this.lastDataAt = this.now();
     const stallMs = this.opts.stallMs ?? 15_000;
