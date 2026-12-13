@@ -119,8 +119,7 @@ export class UploadQueue {
   /** Queue a chunk already in the store, or pass `memoryData` if storing it failed. */
   enqueue(meta: ChunkMeta, memoryData?: ArrayBuffer, volatileBytes = 0, volatileKind: TrackKind = "video") {
     const key = chunkKey(meta);
-    if (this.waiting.has(key) || this.uploading.has(key)) return;
-    if (this.gone.has(trackKey(meta.sessionId, meta.trackId))) return;
+    if (this.waiting.has(key) || this.uploading.has(key) || this.gone.has(trackKey(meta.sessionId, meta.trackId))) { this.releaseCapture(volatileBytes, volatileKind); return; }
     this.waiting.set(key, { meta, attempts: 0, notBefore: 0, memoryData, volatileBytes, volatileKind });
     this.pump();
   }
@@ -307,8 +306,9 @@ export class UploadQueue {
       this.uploading.delete(key);
     } catch (err) {
       this.uploading.delete(key);
-      if (isTrackGone(err)) await this.dropTrack(sessionId, trackId);
-      else if (!this.gone.has(trackKey(sessionId, trackId))) {
+      if (isTrackGone(err)) { this.releaseCapture(job.volatileBytes ?? 0, job.volatileKind); await this.dropTrack(sessionId, trackId); }
+      else if (this.gone.has(trackKey(sessionId, trackId))) this.releaseCapture(job.volatileBytes ?? 0, job.volatileKind);
+      else {
         this.lastError = err;
         // An answer that says no (a status code), as opposed to no answer at all (offline).
         if (isRefusal(err)) this.refusedSince ??= this.now();
