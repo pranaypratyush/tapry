@@ -80,7 +80,7 @@ describe("raw upload retention", () => {
         [t.recordingId, mix, data.length],
       );
     }
-    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, processed_at = clock_timestamp(), processing_started_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1, published_media_version = media_version, processed_at = clock_timestamp(), processing_started_at = clock_timestamp() WHERE id = $1", [t.recordingId]);
     if (schedule) await t.db.query("INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId]);
     return key;
   }
@@ -249,6 +249,16 @@ describe("raw upload retention", () => {
     await runner().drain();
     expect((await rec()).raw_deleted_at).toBeNull();
     expect(storage.objects.get(key)?.data.toString()).toBe(late);
+  });
+
+  it("keeps originals when newer media is not in a ready revision", async () => {
+    const trackId = await uploadTrack(["first"]);
+    await processed();
+    await t.db.query("UPDATE recordings SET media_version = published_media_version + 1, processing_error = NULL, processing_started_at = clock_timestamp() + interval '1 second' WHERE id = $1", [t.recordingId]);
+    await runner().drain();
+    expect((await rec()).raw_deleted_at).toBeNull();
+    expect(storage.objects.has(chunkStorageKey(t.sessionId, trackId, 0))).toBe(true);
+    expect(await t.db.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: "kept: not fully processed" }]);
   });
 
   it("resumes an interrupted deletion after the originals marker was committed", async () => {
