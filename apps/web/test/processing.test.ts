@@ -594,6 +594,46 @@ exec ${quote(ffmpeg)} "$@"
         expect(await track.chunks()).toEqual([]);
       });
 
+      it("rejects a stale worker after another attempt publishes", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const original = await published();
+        expect(original).toHaveLength(2);
+        const first = await t.hostBrowser.get(`/studios/${t.studio.id}/recordings/${t.recordingId}/outputs/${(await t.db.query<{ id: string }>("SELECT id FROM outputs WHERE recording_id = $1 LIMIT 1", [t.recordingId]))[0]!.id}`);
+        expect(first.status).toBe(302);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        let release!: () => void;
+        let reached!: () => void;
+        const blocked = new Promise<void>(resolve => { reached = resolve; });
+        const resume = new Promise<void>(resolve => { release = resolve; });
+        const upload = storage.uploadFrom.bind(storage);
+        let pause = true;
+        const spy = vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, type) => {
+          const result = await upload(key, path, type);
+          if (pause) { pause = false; reached(); await resume; }
+          return result;
+        });
+        const stale = runner().drain();
+        try {
+          await blocked;
+          expect(await published()).toEqual(original);
+          for (const output of original) expect(storage.objects.has(output.storage_key)).toBe(true);
+          await t.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE recording_id = $1 AND status = 'running'", [t.recordingId]);
+          await runner().drain();
+          const replacement = await published();
+          expect(replacement).toHaveLength(2);
+          expect(replacement).not.toEqual(original);
+          release();
+          await stale;
+          expect(await published()).toEqual(replacement);
+          expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+          for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+          expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        } finally { release(); await stale; spy.mockRestore(); }
+      }, 30000);
+
       it("keeps the previous revision on failure and replaces it when a retry succeeds", async () => {
         const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { audioOnly: true, audioFormat: "flac" } });
         expect(settings.status).toBe(200);
