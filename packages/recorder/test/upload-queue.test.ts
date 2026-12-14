@@ -123,6 +123,24 @@ describe("UploadQueue", () => {
     }
   });
 
+  it("recovers every journaled chunk after a mid-take outage", async () => {
+    await store.putTrack(track);
+    const metas = await putChunks(store, 3);
+    transport.failAll = true;
+    for (const meta of metas) queue.enqueue(meta);
+    queue.finishTrack({ ...track, stoppedAt: 12000, lastSeq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await store.listChunks("s1", "t1")).toEqual(metas);
+    expect(transport.completed).toEqual([]);
+    transport.failAll = false;
+    queue.retryNow();
+    await queue.drain();
+    expect([...transport.uploaded.keys()].sort()).toEqual(["t1/0", "t1/1", "t1/2"]);
+    for (const meta of metas) expect(transport.uploaded.get(`t1/${meta.seq}`)!.data).toEqual(bytes(`chunk-${meta.seq}`));
+    expect(transport.uploadCalls).toBe(6);
+    expect(transport.completed).toEqual([{ ...track, stoppedAt: 12000, lastSeq: 2 }]);
+  });
+
   it("never deletes local chunks while the server is unreachable", async () => {
     transport.failAll = true;
     for (const m of await putChunks(store, 5)) queue.enqueue(m);
@@ -269,6 +287,61 @@ describe("UploadQueue", () => {
     queue.retryNow();
     await queue.drain();
     expect(queue.progress()).toMatchObject({ pendingChunks: 0, uploadedChunks: 3, oldestPendingTs: null, idle: true });
+  });
+
+  it("replays a body whose upload response was lost on restart", async () => {
+    const finished = { ...track, stoppedAt: 4000, lastSeq: 0 };
+    await store.putTrack(finished);
+    const [meta] = await putChunks(store, 1);
+    let received!: () => void;
+    const bodyReceived = new Promise<void>(resolve => { received = resolve; });
+    const bodies: ArrayBuffer[] = [];
+    transport.uploadChunk = async chunk => {
+      bodies.push(chunk.data);
+      received();
+      await new Promise<void>(() => {}); // process disappears before response
+    };
+    queue.enqueue(meta!);
+    queue.finishTrack(finished);
+    await bodyReceived;
+    expect(await store.listChunks("s1", "t1")).toEqual([meta]);
+    expect(transport.completed).toEqual([]);
+    queue.close();
+    const replay = new FakeTransport();
+    queue = new UploadQueue({ store, transport: replay });
+    await queue.resume();
+    await queue.drain();
+    expect(bodies).toEqual([bytes("chunk-0")]);
+    expect([...replay.uploaded.keys()]).toEqual(["t1/0"]);
+    expect(replay.uploaded.get("t1/0")!.data).toEqual(bodies[0]);
+    expect([...replay.uploaded.entries()].map(([key, chunk]) => [key, chunk.data])).toEqual([["t1/0", bytes("chunk-0")]]);
+    expect(transport.uploaded.size).toBe(0);
+    expect(replay.uploadCalls).toBe(1);
+    expect(replay.completed).toEqual([finished]);
+  });
+
+  it("finalizes an interrupted track and a rejoined track in the same session", async () => {
+    await store.putTrack(track);
+    const oldChunks = await putChunks(store, 2);
+    queue.close();
+    queue = new UploadQueue({ store, transport });
+    await queue.resume();
+    await queue.drain();
+    const rejoined = { ...track, trackId: "t2" };
+    const data = bytes("new session bytes");
+    const meta = { sessionId: "s1", trackId: "t2", seq: 0, startTs: 0, endTs: 4000, bytes: data.byteLength };
+    await store.putTrack(rejoined);
+    await store.putChunk(meta, data);
+    queue.enqueue(meta);
+    queue.finishTrack({ ...rejoined, stoppedAt: 4000, lastSeq: 0 });
+    await queue.drain();
+    expect([...transport.uploaded.keys()].sort()).toEqual(["t1/0", "t1/1", "t2/0"]);
+    for (const chunk of oldChunks) expect(transport.uploaded.get(`t1/${chunk.seq}`)!.data).toEqual(bytes(`chunk-${chunk.seq}`));
+    expect(transport.uploaded.get("t2/0")!.data).toEqual(data);
+    expect(transport.completed).toEqual([
+      { ...track, stoppedAt: 8000, lastSeq: null, interrupted: true },
+      { ...rejoined, stoppedAt: 4000, lastSeq: 0 },
+    ]);
   });
 
   describe("resume", () => {

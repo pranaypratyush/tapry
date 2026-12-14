@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { migrate } from "../src/server/db";
+import { migrate, type Db, type Queryable } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
 import * as workerInfo from "../src/server/worker-info";
 import { MIGRATIONS } from "../src/server/migrations";
@@ -593,6 +593,151 @@ exec ${quote(ffmpeg)} "$@"
         expect(storage.objects.has(track.key)).toBe(false);
         expect(await track.chunks()).toEqual([]);
       });
+
+      // Both publication fences are redundant: the negative control removes both.
+      it("rejects a stale worker after another attempt publishes", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const original = await published();
+        expect(original).toHaveLength(2);
+        const first = await t.hostBrowser.get(`/studios/${t.studio.id}/recordings/${t.recordingId}/outputs/${(await t.db.query<{ id: string }>("SELECT id FROM outputs WHERE recording_id = $1 LIMIT 1", [t.recordingId]))[0]!.id}`);
+        expect(first.status).toBe(302);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        let release!: () => void;
+        let reached!: () => void;
+        const blocked = new Promise<void>(resolve => { reached = resolve; });
+        const resume = new Promise<void>(resolve => { release = resolve; });
+        const upload = storage.uploadFrom.bind(storage);
+        let pause = true;
+        const spy = vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, type) => {
+          const result = await upload(key, path, type);
+          if (pause) { pause = false; reached(); await resume; }
+          return result;
+        });
+        const stale = runner().drain();
+        try {
+          await blocked;
+          expect(await published()).toEqual(original);
+          for (const output of original) expect(storage.objects.has(output.storage_key)).toBe(true);
+          await t.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE recording_id = $1 AND status = 'running'", [t.recordingId]);
+          await runner().drain();
+          const replacement = await published();
+          expect(replacement).toHaveLength(2);
+          expect(replacement).not.toEqual(original);
+          release();
+          await stale;
+          expect(await published()).toEqual(replacement);
+          expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+          for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+          expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        } finally { release(); await stale; spy.mockRestore(); }
+      }, 30000);
+
+      it("cleans scratch and retries after a render write runs out of space", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        const marker = join(dir, "failed-output-path");
+        const bin = join(dir, "enospc-ffmpeg");
+        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+        writeFileSync(bin, `#!/bin/bash
+case "\${!#}" in
+  */combined.wav) printf '%s' "\${!#}" > ${quote(marker)}; printf 'partial' > "\${!#}"; echo 'No space left on device' >&2; exit 28 ;;
+esac
+exec ${quote(ffmpeg)} "$@"
+`, { mode: 0o700 });
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        await new JobRunner(t.db, storage, { ffmpeg: bin, ffprobe, maxAttempts: 2 }).drain();
+        expect(existsSync(marker)).toBe(true);
+        expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
+        expect(await published()).toEqual(old);
+        for (const output of old) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        const [retry] = await t.db.query<{ id: string; status: string; error: string }>("SELECT id, status, error FROM jobs WHERE recording_id = $1 AND attempts = 1 AND status = 'queued'", [t.recordingId]);
+        expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("No space left on device") });
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
+        await runner().drain();
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        expect(await published()).not.toEqual(old);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+      }, 30000);
+
+      it("does not publish a partial revision after an output PUT fails", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        const upload = storage.uploadFrom.bind(storage);
+        let attempts = 0;
+        const spy = vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, type) => {
+          expect(key.startsWith("outputs/")).toBe(true);
+          if (++attempts === 2) throw new Error("test output PUT failed");
+          return upload(key, path, type);
+        });
+        try { await new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts: 2 }).drain(); }
+        finally { spy.mockRestore(); }
+        expect(attempts).toBe(2);
+        expect((await snapshot())[0]).toMatchObject({ processing: "queued", revision: 1 });
+        expect(await published()).toEqual(old);
+        for (const output of old) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        const [retry] = await t.db.query<{ id: string; status: string; error: string }>("SELECT id, status, error FROM jobs WHERE recording_id = $1 AND attempts = 1 AND status = 'queued'", [t.recordingId]);
+        expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("test output PUT failed") });
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
+        await runner().drain();
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        const replacement = await published();
+        expect(replacement).toHaveLength(2);
+        expect(replacement).not.toEqual(old);
+        for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+      }, 30000);
+
+      it("surfaces a claim failure and completes the still-claimable job", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        let interrupted = false;
+        const db: Db = {
+          ...t.db,
+          transaction: <T,>(fn: (tx: Queryable) => Promise<T>) => t.db.transaction(tx => fn({
+            query: async <R,>(sql: string, params?: unknown[]) => {
+              const result = await tx.query<R>(sql, params);
+              if (!interrupted && sql.includes("attempts = attempts + 1")) {
+                interrupted = true;
+                throw new Error("test database connection interrupted before commit");
+              }
+              return result;
+            },
+          })),
+        };
+        const worker = new JobRunner(db, storage, { ffmpeg, ffprobe });
+        await expect(worker.drain()).rejects.toThrow("test database connection interrupted before commit");
+        expect(interrupted).toBe(true);
+        expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND status = 'queued'", [t.recordingId])).toEqual([{ status: "queued", attempts: 0 }]);
+        expect(await published()).toEqual(old);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        await worker.drain();
+        expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 ORDER BY created_at", [t.recordingId])).toEqual([{ status: "done", attempts: 1 }, { status: "done", attempts: 1 }]);
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        const replacement = await published();
+        expect(replacement).toHaveLength(2);
+        expect(replacement).not.toEqual(old);
+        for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+      }, 30000);
 
       it("keeps the previous revision on failure and replaces it when a retry succeeds", async () => {
         const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { audioOnly: true, audioFormat: "flac" } });

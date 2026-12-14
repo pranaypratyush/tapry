@@ -3,6 +3,7 @@ import type { CompletedTrack, TrackInfo } from "@tapry/recorder";
 import type { SessionTicket } from "@tapry/shared";
 import { asMediaRecorder, FakeMediaRecorder, text } from "../../../packages/recorder/test/fakes";
 import { getPipeline, RecordingController } from "../src/lib/client/recording";
+import { estimateClock } from "../src/lib/client/clock";
 
 vi.mock("../src/lib/client/api", () => ({ loadTicket: () => null }));
 vi.mock("../src/lib/client/filters", () => ({
@@ -161,4 +162,39 @@ it("records and uploads a replacement mic piece while the camera stays live", as
   expect(server.completed).toEqual(expect.arrayContaining([
     expect.objectContaining({ trackId: audio[1]?.trackId, lastSeq: 0 }),
   ]));
+});
+
+
+it("uses server time for rejoined audio and video despite a guest wall-clock jump", async () => {
+  let elapsed = 0;
+  let serverTime = 1_000_000;
+  let wall = 1_800_000;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  vi.spyOn(Date, "now").mockImplementation(() => wall);
+  const server = trackServer();
+  const { store, queue, maskQueue } = await getPipeline();
+  queue.close(); maskQueue.close();
+  async function start() {
+    const clock = await estimateClock(async () => serverTime, { samples: 1 });
+    const controller = new RecordingController({ ticket, clockOffsetMs: clock.offsetMs, onError: err => { throw err; },
+      stream: new Stream([new Input("audio", "mic"), new Input("video", "cam")]) as unknown as MediaStream });
+    await controller.sync("take");
+    return { controller, audio: FakeMediaRecorder.instances.at(-2)!, video: FakeMediaRecorder.instances.at(-1)! };
+  }
+  const first = await start();
+  elapsed = 1000; serverTime += 1000; wall -= 60_000;
+  first.audio.emit("a1"); first.video.emit("v1");
+  await first.controller.stop();
+  elapsed = 2000; serverTime += 1000; wall += 1000;
+  const second = await start();
+  elapsed = 3000; serverTime += 1000; wall += 1000;
+  second.audio.emit("a2"); second.video.emit("v2");
+  await second.controller.stop();
+  for (const kind of ["audio", "video"] as const) {
+    const [before, after] = server.registered.filter(t => t.kind === kind);
+    expect(before!.trackId).not.toBe(after!.trackId);
+    const oldChunk = (await store.listChunks(ticket.sessionId, before!.trackId))[0]!;
+    const newChunk = (await store.listChunks(ticket.sessionId, after!.trackId))[0]!;
+    expect([oldChunk.startTs, oldChunk.endTs, newChunk.startTs, newChunk.endTs]).toEqual([1_000_000, 1_001_000, 1_002_000, 1_003_000]);
+  }
 });
