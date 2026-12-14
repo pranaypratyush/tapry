@@ -48,6 +48,29 @@ export interface TrackInput {
   masks?: MaskInput[];
 }
 
+/** Pre-render settings: validation and fallback may still remove an effect or mask. */
+export type EffectiveEffects =
+  | { mode: "legacy"; filters: TrackFilters | undefined; mask: MaskInput | undefined }
+  | { mode: "timeline"; spans: FilterSpan[]; masks: MaskInput[] | undefined };
+
+export function effectiveEffects(track: Pick<TrackInput, "filters" | "filterSpans" | "mask" | "masks">): EffectiveEffects {
+  return track.filterSpans?.length
+    ? { mode: "timeline", spans: track.filterSpans, masks: track.masks }
+    : { mode: "legacy", filters: track.filters, mask: track.mask };
+}
+
+/** A planned per-person file; unreadable pieces may still be skipped during rendering. */
+export interface OutputRecipe {
+  participantId: string;
+  kind: TrackInput["kind"];
+  pieces: TrackInput[];
+}
+
+export function buildOutputRecipes(tracks: TrackInput[]): OutputRecipe[] {
+  return groupBy(tracks, (track) => `${track.participantId}\u0000${track.kind}`)
+    .map((pieces) => ({ participantId: pieces[0]!.participantId, kind: pieces[0]!.kind, pieces }));
+}
+
 /** A person's mask track: a small black-and-white video, white where the person is. */
 export interface MaskInput {
   /** Its chunks concatenated in seq order, like a track's `rawPath`. */
@@ -717,7 +740,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     opts.onFilterFailed?.({ participantId: t.participantId, name: t.participantName, kind: t.kind === "audio" ? "audio" : "video" });
   };
   const shared = { opts, encoder, duration, timeoutMs, filterFailed };
-  const groups = groupBy(tracks, (t) => `${t.participantId}\u0000${t.kind}`);
+  const groups = buildOutputRecipes(tracks).map((recipe) => recipe.pieces);
   const byGroup = new Map<TrackInput[], OutputFile[]>();
   let firstFailure: FfmpegError | undefined;
   const skip = (t: TrackInput, err: FfmpegError) => {
@@ -913,7 +936,8 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   // start or the gap between pieces has to stay black (brightness would turn it grey, and
   // merging pieces relies on it). Noise removal: on the aligned sound, like the person's WAV.
   // Filters that changed during the recording apply stretch by stretch; one choice, to the whole file.
-  const spans = track.filterSpans?.length ? track.filterSpans : null;
+  const effects = effectiveEffects(track);
+  const spans = effects.mode === "timeline" ? effects.spans : null;
   const look = spans ? timedLookFilters(spans, track.offsetMs) : videoLookFilters(track.filters);
   const h = ctx.videoHeight ?? videoTier(opts.videoQuality).height;
   const wide = even((h * 16) / 9);
