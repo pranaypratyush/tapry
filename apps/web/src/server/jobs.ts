@@ -1267,7 +1267,7 @@ export class JobRunner {
       }
       // The studio's own rule: deleted this many days after the files are ready. It can only
       // bring the date forward, never past what a plan allows, and processing again doesn't move it later.
-      const deleteAfterDays = settings.deleteAfterDays;
+      const deleteAfterDays = studioSettings.parse(rec.settings).deleteAfterDays;
       if (deleteAfterDays && !rerun) {
         await tx.query(
           "UPDATE recordings SET keep_until = LEAST(coalesce(keep_until, 'infinity'::timestamptz), now() + make_interval(days => $2)) WHERE id = $1",

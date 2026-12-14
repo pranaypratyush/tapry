@@ -583,16 +583,20 @@ export class ProcessingService {
     const [rec] = await this.db.query<{
       processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
       revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
+      published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
     }>(
-      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks FROM recordings r
+      `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks,
+              r.published_guest_video_recipe FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
        WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
       [recordingId, studioId, owner.accountId],
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
     if (rec.processing !== "ready") throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
-    const files = await this.db.query<{ file_name: string; bytes: number; storage_key: string; created_at: Date }>(
-      `SELECT o.file_name, o.bytes, o.storage_key, o.created_at
+    const files = await this.db.query<{
+      file_name: string; bytes: number; storage_key: string; created_at: Date; kind: string; participant_id: string | null;
+    }>(
+      `SELECT o.file_name, o.bytes, o.storage_key, o.created_at, o.kind, o.participant_id
        FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = $1
        ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
@@ -623,6 +627,15 @@ export class ProcessingService {
       ...gaps.map((g) => ({ name: g.display_name, kind: g.kind, why: "one or more recorded chunks are missing" })),
       ...rec.skipped_tracks.map((k) => ({ name: k.name, kind: k.kind, why: "it couldn't be read" })),
     ];
+    const recipe = rec.published_guest_video_recipe;
+    const videoIds = new Set(files.filter((file) => file.kind === "video").map((file) => file.participant_id));
+    const omittedGuests = recipe?.selection.mode === "combined-first"
+      ? (recipe.deferredGuestIds ?? []).filter((id) => !videoIds.has(id))
+      : [];
+    const omitted = omittedGuests.length ? await this.db.query<{ display_name: string }>(
+      "SELECT display_name FROM participants WHERE id = ANY($1::text[]) ORDER BY created_at, id",
+      [omittedGuests],
+    ) : [];
     const revision = Math.max(1, rec.revision);
     const started = new Date(rec.started_at).toISOString(); // 2026-10-30T19:59:…Z
     const who = [...new Set(missing.map((m) => m.name))];
@@ -633,8 +646,9 @@ export class ProcessingService {
       `Revision ${revision}${rec.processed_at ? `, made ${new Date(rec.processed_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}`,
       "",
       `In these files: ${included.length ? included.map((p) => p.display_name).join(", ") : "nobody's own files"}`,
-      missing.length ? "Missing from these files:" : "Missing from these files: nothing. Every recording that was made is in them.",
-      ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`),
+      ...(!missing.length && !omitted.length ? ["Missing from these files: nothing. Every recording that was made is in them."] : []),
+      ...(missing.length ? ["Missing from these files:", ...missing.map((m) => `- ${m.name}'s ${m.kind}: ${m.why}`)] : []),
+      ...(omitted.length ? [`Separate guest videos omitted for ${omitted.map((p) => p.display_name).join(", ")}.`] : []),
       ...(waiting.length ? ["", "When a missing recording arrives, the files are made again and get the next revision number."] : []),
       "",
       "A revision is one set of finished files. They are made again, with the next number, when a late upload arrives or the recording is processed again: a higher number is newer.",
