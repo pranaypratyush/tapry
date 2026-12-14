@@ -168,10 +168,12 @@ export class ProcessingService {
     return notify !== null;
   }
 
-  /** Internal registration for a future deferred renderer. No HTTP route calls this. */
+  /** Register work against the host's published revision. */
   async enqueueDeferredGuestVideo(owner: User, studioId: string, recordingId: string, expectedRevision: number, guestId: string) {
-    if (owner.viewer || owner.apiKey) throw new ApiError(403, "forbidden", "Only studio hosts can request guest videos");
-    return this.db.transaction(async (tx) => {
+    if (owner.viewer || owner.apiKey || owner.id !== owner.accountId) {
+      throw new ApiError(403, "forbidden", "Only the studio owner can request guest videos");
+    }
+    const work = await this.db.transaction(async (tx) => {
       // Raw purge and revision publication take this same lock.
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const [recording] = await tx.query<{
@@ -217,6 +219,8 @@ export class ProcessingService {
       );
       return work!;
     });
+    if (work.state === "queued") this.onEnqueue();
+    return work;
   }
 
   private async endMaskWait(tx: Queryable, recordingId: string) {

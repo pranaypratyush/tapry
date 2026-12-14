@@ -48,6 +48,7 @@ export function getServices(): Promise<Services> {
     const mailer = config.mail && new SmtpMailer(config.mail.smtp);
     const svc = createServices(db, storage, {
       auth: { allowSignup: config.allowSignup, setupToken: config.setupToken },
+      deferredGuestVideo: config.worker.deferredGuestVideo,
       hub: (shared.hub ??= new LiveHub()),
       call: config.call,
       guestPromoUrl: config.guestPromoUrl,

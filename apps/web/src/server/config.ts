@@ -43,6 +43,7 @@ const env = z.object({
    * away). The processed files stay. Unset (default): keep the originals.
    */
   RAW_RETENTION_DAYS: unsetIfEmpty(z.coerce.number().min(0).max(3650)),
+  DEFERRED_GUEST_VIDEO: bool("false"),
   FFMPEG_PATH: z.string().default("ffmpeg"),
   FFPROBE_PATH: z.string().default("ffprobe"),
   VIDEO_ENCODER: z.enum(["libx264", "h264_nvenc"]).default("libx264"),
@@ -152,6 +153,7 @@ function plan(value: string, name: string): PlanId {
 }
 
 export interface WorkerConfig {
+  deferredGuestVideo?: boolean;
   ffmpeg: string;
   ffprobe: string;
   videoEncoder?: VideoEncoder;
@@ -231,6 +233,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
       forcePathStyle: cfg.S3_FORCE_PATH_STYLE,
     },
     worker: {
+      deferredGuestVideo: cfg.DEFERRED_GUEST_VIDEO,
       inProcess: cfg.WORKER === "inprocess",
       ffmpeg: cfg.FFMPEG_PATH,
       ffprobe: cfg.FFPROBE_PATH,

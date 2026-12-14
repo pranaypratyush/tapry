@@ -68,6 +68,7 @@ type Handler = (req: Request, params: Params) => Promise<Response>;
 export const SESSION_COOKIE = "ot_session";
 const SESSION_MAX_AGE_S = 30 * 24 * 60 * 60;
 const SSE_PING_MS = 15_000;
+const deferredGuestVideoBody = z.strictObject({ revision: z.number().int().min(1).max(2_147_483_647) });
 
 /**
  * Every API endpoint as a plain (Request, params) → Response function.
@@ -93,8 +94,9 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
    * A signed-in person. A viewer (a member who may only look, listen, download and comment) is
    * refused everything that isn't a GET, unless the handler says viewers may (`viewers: true`).
    */
-  const asUser = (fn: (svc: Services, user: User, req: Request, params: Params) => Promise<Response>, opts: { viewers?: boolean; /** An API key may do this too. */ keys?: boolean; /** What this does, for the account's activity log ("Deleted a studio"). */ log?: string } = {}) =>
+  const asUser = (fn: (svc: Services, user: User, req: Request, params: Params) => Promise<Response>, opts: { enabled?: (svc: Services) => boolean; viewers?: boolean; /** An API key may do this too. */ keys?: boolean; /** What this does, for the account's activity log ("Deleted a studio"). */ log?: string } = {}) =>
     handler(async (svc, req, params) => {
+      if (opts.enabled && !opts.enabled(svc)) throw new ApiError(404, "not_found", "Not found");
       if (req.method !== "GET") checkOrigin(req);
       // An API key instead of a log-in: it reads what a member can read, and changes only what a handler opens to keys.
       const key = bearerToken(req);
@@ -233,6 +235,11 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       await svc.processing.processNow(user, params.studioId!, params.recordingId!, { filters });
       return json(202, { queued: true });
     }, { log: "Processed a recording again", keys: true }),
+    requestDeferredGuestVideo: asUser(async (svc, user, req, params) => {
+      const { revision } = await parseBody(req, deferredGuestVideoBody);
+      const work = await svc.processing.enqueueDeferredGuestVideo(user, params.studioId!, params.recordingId!, revision, params.guestId!);
+      return json(202, { revision: work.expected_revision, guestId: work.guest_id, state: work.state });
+    }, { enabled: (svc) => svc.deferredGuestVideo }),
     /** Stop making this recording's files or transcript. The uploads stay; it can be processed again. */
     cancelProcessing: asUser(async (svc, user, _req, params) => {
       await svc.processing.cancelProcessing(user, params.studioId!, params.recordingId!);
