@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { chunkStorageKey } from "@tapry/shared";
 import type { User } from "../src/server/auth";
 import { JobRunner } from "../src/server/jobs";
@@ -14,12 +15,11 @@ describe("deferred guest video", () => {
   });
   afterEach(() => t?.db.close());
 
-  async function published() {
+  async function published(media: string | Buffer = "original video") {
     const mimeType = "video/webm;codecs=vp8";
     const { trackId } = (await expectOk(t.call(`/sessions/${t.sessionId}/tracks`, {
       recordingId: t.recordingId, kind: "video", mimeType, startedAt: t.now(),
     }))).body;
-    const media = "original video";
     const rawKey = chunkStorageKey(t.sessionId, trackId, 0);
     const meta = { bytes: media.length, sha256: sha256(media) };
     const chunk = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/0`;
@@ -151,5 +151,36 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([]);
     expect(await rawRemoved()).not.toBeNull();
     expect(storage.objects.has(rawKey)).toBe(false);
+  });
+
+  it("marks active work stale when a new revision publishes", async () => {
+    const media = execFileSync("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=12:d=1",
+      "-c:v", "libvpx", "-f", "webm", "pipe:1",
+    ]);
+    await published(media);
+    const host = await owner();
+    await enqueue(host);
+    await t.db.query("UPDATE deferred_guest_video_work SET state = 'running' WHERE recording_id = $1", [t.recordingId]);
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+
+    await runner().drain();
+
+    expect(await t.db.query("SELECT revision FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ revision: 2 }]);
+    expect(await work()).toEqual([expect.objectContaining({ expected_revision: 1, state: "stale" })]);
+    await expect(enqueue(host)).rejects.toMatchObject({ status: 409, code: "revision_changed" });
+    await expect(enqueue(host, 2)).resolves.toMatchObject({ expected_revision: 2, state: "queued" });
+  });
+
+  it("marks a mismatched work record stale and refuses its publication callback", async () => {
+    await published();
+    await enqueue(await owner());
+    await t.db.query("UPDATE deferred_guest_video_work SET state = 'running' WHERE recording_id = $1", [t.recordingId]);
+    await t.db.query("UPDATE recordings SET revision = 2 WHERE id = $1", [t.recordingId]);
+    const publish = vi.fn(async () => {});
+
+    expect(await runner().publishDeferredGuestVideo(t.recordingId, 1, t.guest.participantId, publish)).toBe(false);
+    expect(publish).not.toHaveBeenCalled();
+    expect(await work()).toEqual([expect.objectContaining({ expected_revision: 1, state: "stale" })]);
   });
 });
