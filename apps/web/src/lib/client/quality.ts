@@ -184,6 +184,8 @@ export interface QualityInputs {
   micMuted: boolean;
   headphones: boolean;
   recorderError: string | null;
+  /** This guest chose to join the call without recording. */
+  recordingUnavailable?: boolean;
   /** The camera is on but sends a black picture (black-camera.ts). */
   cameraBlack?: boolean;
   clockOffsetMs: number;
@@ -294,8 +296,11 @@ export function useQualityAlerts(q: QualityInputs) {
       if (document.visibilityState === "hidden") list.push("tab_hidden");
       if (cur.recorderError) list.push("recorder_error");
       if (cur.cameraBlack) list.push("camera_black");
+      if (cur.recordingUnavailable) list.push("recording_unavailable");
       if (!cur.headphones && cur.stream.getAudioTracks().length > 0) list.push("no_headphones");
       list.sort();
+      // Preserve the call-only signal even if many other conditions are present.
+      while (list.length > 10) list.splice(list.findIndex(a => a !== "recording_unavailable"), 1);
       setAlerts((prev) => (prev.join() === list.join() ? prev : list));
       const shownBehind = behind !== null && behind >= UPLOAD_BEHIND_AFTER_S ? behind : null;
       setBehindS(shownBehind);
@@ -360,6 +365,8 @@ export function alertLabel(a: QualityAlert, behindS: number | null): string {
       return "Tab in background";
     case "recorder_error":
       return "Recording problem";
+    case "recording_unavailable":
+      return "Recording unavailable";
     case "camera_black":
       return "Camera sending black";
     case "no_headphones":

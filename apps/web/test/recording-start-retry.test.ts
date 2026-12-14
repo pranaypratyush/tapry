@@ -51,3 +51,29 @@ it("starts each recording kind with its sampled MIME type", async () => {
   expect(state.mimes).toEqual([["audio", "audio/mp4"], ["video", "video/mp4"]]);
   await controller.stop();
 });
+
+
+it("never starts recording for a guest who joined call-only", async () => {
+  const audio = { kind: "audio", readyState: "live", getSettings: () => ({}) };
+  class Stream { constructor(private tracks: unknown[]) {} getTracks() { return this.tracks; } getAudioTracks() { return this.tracks; } getVideoTracks() { return []; } }
+  vi.stubGlobal("MediaStream", Stream);
+  const controller = new RecordingController({ ticket: { sessionId: "s", participantId: "p", token: "t", studio: { settings: { videoQuality: "720p" } } } as never,
+    stream: new Stream([audio]) as unknown as MediaStream, clockOffsetMs: 0, callOnly: true, onError: e => { throw e; } });
+  await controller.sync("r");
+  expect(state.started).toEqual([]);
+  expect(controller.recordingId).toBeNull();
+});
+
+it("does not start a camera recorder without a sampled video format", async () => {
+  const audio = { kind: "audio", readyState: "live", getSettings: () => ({}) };
+  const video = { kind: "video", readyState: "live", getSettings: () => ({ height: 720 }) };
+  class Stream { constructor(private tracks: unknown[]) {} getTracks() { return this.tracks; } getAudioTracks() { return this.tracks.filter(t => t === audio); } getVideoTracks() { return this.tracks.filter(t => t === video); } }
+  vi.stubGlobal("MediaStream", Stream);
+  const errors: unknown[] = [];
+  const controller = new RecordingController({ ticket: { sessionId: "s", participantId: "p", token: "t", studio: { settings: { videoQuality: "720p" } } } as never,
+    stream: new Stream([audio, video]) as unknown as MediaStream, clockOffsetMs: 0, recordingMimes: { audio: "audio/mp4" }, onError: e => errors.push(e) });
+  await controller.sync("r");
+  expect(state.started).toEqual(["audio"]);
+  expect(errors).toEqual([expect.objectContaining({ message: expect.stringContaining("camera recording has not been checked") })]);
+  await controller.stop();
+});

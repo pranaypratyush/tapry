@@ -109,3 +109,15 @@ it("samples audio independently and also samples the video recorder when a camer
   expect(await pending).toEqual({ audio: "audio/webm;codecs=opus", video: "video/webm;codecs=vp9,opus" });
   expect(paths).toEqual(["0:audio/webm;codecs=opus", "1:video/webm;codecs=vp9,opus"]);
 });
+
+it("offers a guest call-only participation after a failed recording check", async () => {
+  const { callOnlyAvailability } = await import("../src/lib/media/recording-preflight");
+  const base = { role: "guest", sample: "failed", status: "live", hasStream: true, hasClock: true, joining: false, checks: [] } as const;
+  expect(callOnlyAvailability(base)).toEqual({ offered: true, allowed: true });
+  expect(callOnlyAvailability({ ...base, hasStream: false })).toEqual({ offered: true, allowed: false });
+  expect(callOnlyAvailability({ ...base, hasClock: false })).toEqual({ offered: true, allowed: false });
+  expect(callOnlyAvailability({ ...base, role: "host" })).toEqual({ offered: false, allowed: false });
+  expect(callOnlyAvailability({ ...base, sample: "ready" })).toEqual({ offered: false, allowed: false });
+  expect(callOnlyAvailability({ ...base, sample: "ready", checks: [{ id: "storage-api", tone: "danger" }] })).toEqual({ offered: true, allowed: true });
+  expect(callOnlyAvailability({ ...base, checks: [{ id: "https", tone: "danger" }] })).toEqual({ offered: true, allowed: false });
+});

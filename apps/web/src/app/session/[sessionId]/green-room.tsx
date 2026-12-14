@@ -11,7 +11,7 @@ import { useFilterPrefs } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { useDevices, useLocalMedia, useMicLevel, useStoredState, type Devices } from "@/lib/media/hooks";
 import { sampleCameraCadence, type CameraCadence } from "@/lib/media/capture-cadence";
-import { sampleRecordingPaths } from "@/lib/media/recording-preflight";
+import { callOnlyAvailability, sampleRecordingPaths } from "@/lib/media/recording-preflight";
 import { isAppleWebKit } from "@/lib/client/diag";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
@@ -36,6 +36,7 @@ export interface ReadyToJoin {
   /** A host who joins without being recorded: in the call and at the controls only. */
   producer?: boolean;
   recordingMimes?: { audio: string; video?: string };
+  callOnly?: boolean;
 }
 
 /**
@@ -134,8 +135,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const sampleReady = recordingSample === "ready" && sampledStream.current === stream && !!recordingMimes;
   const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining && (sampleReady || (ticket.role === "host" && producer));
 
-  async function join() {
-    if (!stream) return;
+  const { offered: callOnlyOffered, allowed: callOnlyAllowed } = callOnlyAvailability({
+    role: ticket.role, sample: recordingSample, status, hasStream: !!stream, hasClock: !!clock, joining, checks,
+  });
+
+  async function join(callOnly = false) {
+    if (!stream || (callOnly ? !callOnlyAllowed : !canJoin)) return;
     setJoining(true);
     // Ask the browser not to evict the local backup under disk pressure. Never wait for the
     // answer: Firefox shows a prompt and the promise stays pending until the guest responds,
@@ -154,7 +159,8 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer, ...(sampleReady && recordingMimes ? { recordingMimes } : {}) });
+    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer,
+      ...(callOnly ? { callOnly: true } : sampleReady && recordingMimes ? { recordingMimes } : {}) });
   }
 
   return (
@@ -244,10 +250,13 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
 
         <CheckList checks={checks} pending={measuring ? [t("gr.checking")] : []} />
 
-        <Button variant="record" className="w-full" disabled={!canJoin} onClick={join}>
+        <Button variant="record" className="w-full" disabled={!canJoin} onClick={() => void join()}>
           <RecDot />
           {ticket.role === "host" ? t("gr.enter") : t("gr.join")}
         </Button>
+        {callOnlyOffered && (
+          <Button variant="secondary" className="w-full" disabled={!callOnlyAllowed} onClick={() => void join(true)}>{t("gr.joinCallOnly")}</Button>
+        )}
         {!clock ? (
           measuring ? (
             <p className="-mt-1.5 text-center text-xs text-muted">{t("gr.checkingConnection")}</p>

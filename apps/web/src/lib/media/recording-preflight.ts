@@ -76,3 +76,15 @@ export async function sampleRecordingPaths(stream: MediaStream, opts: { signal?:
     return { audio: audio.mimeType, video: video.mimeType };
   } catch { return null; }
 }
+
+/** Call-only is an explicit guest choice when recording checks fail, not a fallback for other blockers. */
+export function callOnlyAvailability(input: {
+  role: string; sample: string; status: string; hasStream: boolean; hasClock: boolean; joining: boolean;
+  checks: readonly { id: string; tone: string }[];
+}): { offered: boolean; allowed: boolean } {
+  const recordingFailure = input.sample === "failed" || input.checks.some(c => c.tone === "danger" && (c.id === "recorder" || c.id === "storage-api"));
+  const offered = input.role === "guest" && recordingFailure;
+  const allowed = offered && input.status === "live" && input.hasStream && input.hasClock && !input.joining
+    && !input.checks.some(c => c.tone === "danger" && c.id !== "recorder" && c.id !== "storage-api");
+  return { offered, allowed };
+}

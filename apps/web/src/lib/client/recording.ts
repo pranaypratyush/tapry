@@ -205,6 +205,8 @@ export interface RecordingOptions {
   clockOffsetMs: number;
   /** MIME types actually exercised by the local preflight. */
   recordingMimes?: { audio: string; video?: string };
+  /** A guest can participate in the call without starting local recording. */
+  callOnly?: boolean;
   onError: (err: unknown) => void;
   /** The problem reported through onError is over: chunks flow again, or a new track took over. */
   onRecovered?: () => void;
@@ -245,6 +247,11 @@ interface PlannedTrack {
   videoBitsPerSecond?: number;
 }
 
+/** The camera was added after an audio-only check; do not claim its codec was tested. */
+export class RecordingFormatUncheckedError extends Error {
+  constructor() { super("The camera recording has not been checked. Rejoin to check it."); }
+}
+
 /** Starts and stops this participant's local recorders as the host presses Record and Stop. */
 export class RecordingController {
   private active: { recordingId: string; recorders: Map<TrackKind, TrackRecorder>; restarts: number; hasVideo: boolean; plans: PlannedTrack[]; startAttempts: Map<TrackKind, number>; startTimers: Map<TrackKind, ReturnType<typeof setTimeout>>; mask?: TrackRecorder; maskOf?: MediaStream; screen?: TrackRecorder; screenOf?: MediaStream } | null = null;
@@ -262,6 +269,7 @@ export class RecordingController {
 
   /** Follow the session's recording state. Calls are serialized; repeats are no-ops. */
   sync(recordingId: string | null) {
+    if (this.opts.callOnly) recordingId = null;
     this.chain = this.chain
       .then(async () => {
         if (this.active?.recordingId === recordingId) {
@@ -500,6 +508,7 @@ export class RecordingController {
   private note: Note | null = null;
 
   private async startTrack(active: NonNullable<RecordingController["active"]>, p: PlannedTrack) {
+    if (this.opts.recordingMimes && !this.opts.recordingMimes[p.kind]) throw new RecordingFormatUncheckedError();
     const { ticket, clockOffsetMs } = this.opts;
     const { store, queue } = await getPipeline();
     const trackId = newTrackId();
