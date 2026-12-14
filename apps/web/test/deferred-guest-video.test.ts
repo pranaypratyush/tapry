@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { probeStreams, renderRecording } from "@tapry/worker";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { currentCancelSignal, probeStreams, renderRecording } from "@tapry/worker";
 import { execFileSync } from "node:child_process";
 import { chunkStorageKey } from "@tapry/shared";
 import type { DeferredGuestVideoWork } from "../src/server/processing";
 import type { User } from "../src/server/auth";
-import { JobRunner, type JobRunnerOptions } from "../src/server/jobs";
+import { JobRunner, scratchInstance, temporaryClaimRemovable, type JobRunnerOptions } from "../src/server/jobs";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 vi.mock("@tapry/worker", async (importOriginal) => {
@@ -662,5 +662,199 @@ describe("deferred guest video", () => {
     expect(inFlight).toEqual([{ state: "running", attempts: 1, staged_key: candidateKey }]);
     expect(await stage()).toEqual([{ state: "done", attempts: 1, staged_key: null }]);
     expect(storage.objects.has(candidateKey!)).toBe(true);
+  });
+
+  it("never claims or renders queued work with the worker flag off", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    const download = vi.spyOn(storage, "downloadTo");
+    stagedRender();
+
+    await runner().drain();
+
+    expect(await t.db.query("SELECT state, attempts FROM deferred_guest_video_work WHERE recording_id = $1",
+      [t.recordingId])).toEqual([{ state: "queued", attempts: 0 }]);
+    expect(download).not.toHaveBeenCalled();
+    expect(renderRecording).not.toHaveBeenCalled();
+  });
+
+  async function expiredStage(key: string) {
+    await enqueue(await owner());
+    await t.db.query(
+      `UPDATE deferred_guest_video_work SET state = 'running', attempts = 1, staged_key = $2,
+         locked_until = now() - interval '1 minute' WHERE recording_id = $1`,
+      [t.recordingId, key],
+    );
+  }
+
+  it("sweeps an expired stage after flag-off raw purge and retains published exports", async () => {
+    const raw = await published();
+    const prior = await outputs();
+    const key = `outputs/${t.sessionId}/${t.recordingId}/out_retired.mp4`;
+    await expiredStage(key);
+    storage.put(key, "staged before the flag was off");
+    await schedulePurge();
+
+    await runner().drain();
+
+    expect(await rawRemoved()).not.toBeNull();
+    expect(storage.objects.has(raw)).toBe(false);
+    expect(storage.objects.has(key)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+    expect(await outputs()).toEqual(prior);
+    expect(prior.every((file) => storage.objects.has(file.storage_key))).toBe(true);
+  });
+
+  it("tracks an absent superseded stage until the crashed runner's upload lands late", async () => {
+    await published("original video", false);
+    const key = `outputs/${t.sessionId}/${t.recordingId}/out_late.mp4`;
+    await expiredStage(key);
+    stagedRender();
+
+    await deferredRunner().drain();
+
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+    expect(storage.objects.has(key)).toBe(false);
+    const outstanding = () => t.db.query("SELECT storage_key FROM deferred_guest_video_cleanup WHERE recording_id = $1",
+      [t.recordingId]);
+    expect(await outstanding()).toEqual([{ storage_key: key }]);
+    // The original runner has crashed. Only the storage backend completes its earlier write.
+    storage.put(key, "late payload");
+    await t.db.query("UPDATE deferred_guest_video_cleanup SET run_after = now() WHERE storage_key = $1", [key]);
+    await runner().drain();
+
+    expect(storage.objects.has(key)).toBe(false);
+    expect(await outstanding()).toEqual([]);
+    expect((await outputs()).every((file) => storage.objects.has(file.storage_key))).toBe(true);
+  });
+
+  it("hands back a gracefully interrupted guest render without charging an attempt", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    let entered!: () => void;
+    const rendering = new Promise<void>((resolve) => { entered = resolve; });
+    vi.mocked(renderRecording).mockImplementationOnce(async () => {
+      const signal = currentCancelSignal()!;
+      entered();
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    const worker = deferredRunner({ maxAttempts: 1 });
+    const draining = worker.drain();
+    await Promise.race([rendering, draining.then(() => { throw new Error("No render was started"); })]);
+    await worker.shutdown();
+    await draining;
+
+    expect(await t.db.query("SELECT state, attempts, locked_until FROM deferred_guest_video_work WHERE recording_id = $1",
+      [t.recordingId])).toEqual([{ state: "queued", attempts: 0, locked_until: null }]);
+    stagedRender();
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+  });
+
+  it("marks scratch with its live deferred claim and makes it reclaimable after expiry", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    const databaseUrl = "pglite:///tmp/tapry-deferred-scratch-test-marker";
+    let marker: { jobId: string; claimedAt: string; attempts: number; instance: string } | undefined;
+    let markerError: unknown;
+    let removableWhileRunning: boolean | undefined;
+    vi.mocked(renderRecording).mockImplementationOnce(async (_tracks, opts) => {
+      try {
+        marker = JSON.parse(await readFile(join(dirname(opts.workDir), ".tapry-owner"), "utf8"));
+        removableWhileRunning = await temporaryClaimRemovable(t.db, marker!);
+      } catch (err) {
+        markerError = err;
+      }
+      throw new Error("simulated media failure");
+    });
+
+    await deferredRunner({ databaseUrl, maxAttempts: 1 }).drain();
+
+    expect(markerError).toBeUndefined();
+    expect(marker).toMatchObject({ instance: scratchInstance(databaseUrl), attempts: 1, claimedAt: expect.any(String) });
+    expect(removableWhileRunning).toBe(false);
+    await t.db.query("UPDATE deferred_guest_video_work SET locked_until = now() - interval '20 minutes' WHERE recording_id = $1",
+      [t.recordingId]);
+    expect(await temporaryClaimRemovable(t.db, marker!)).toBe(true);
+  });
+
+  it("still handles recording expiry when a deferred claim throws out of its transaction", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    await t.db.query("UPDATE recordings SET keep_until = now() - interval '1 minute' WHERE id = $1", [t.recordingId]);
+    const transaction = t.db.transaction.bind(t.db);
+    let injected = false;
+    vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction((tx) => fn({
+      query: (sql, params) => {
+        if (!injected && sql.includes("FROM deferred_guest_video_work w JOIN recordings r")) {
+          injected = true;
+          throw new Error("deferred claim database fault");
+        }
+        return tx.query(sql, params);
+      },
+    })));
+
+    const failure = await deferredRunner({ cloud: true }).drain().catch((err: unknown) => err);
+
+    expect(injected).toBe(true);
+    expect(failure).toBeUndefined();
+    expect(await t.db.query("SELECT deleted_at FROM recordings WHERE id = $1", [t.recordingId]))
+      .toEqual([{ deleted_at: expect.any(Date) }]);
+  });
+
+  it("keeps a staged object when publication committed before the connection reported failure", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    stagedRender();
+    const transaction = t.db.transaction.bind(t.db);
+    let lostReply = false;
+    vi.spyOn(t.db, "transaction").mockImplementation(async (fn) => {
+      const result = await transaction(fn);
+      if (!lostReply && result === true) {
+        lostReply = true;
+        throw new Error("commit reply lost");
+      }
+      return result;
+    });
+
+    await deferredRunner().drain();
+
+    expect(lostReply).toBe(true);
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+    const guest = (await outputs()).find((file) => file.kind === "video");
+    expect(guest).toBeDefined();
+    expect(storage.objects.get(guest!.storage_key)?.data.toString()).toBe(candidate);
+  });
+
+  it("aborts rendering when a lease renewal reports lost ownership", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    let aborted: boolean | undefined;
+    vi.mocked(renderRecording).mockImplementationOnce(async () => {
+      const signal = currentCancelSignal()!;
+      await t.db.query("UPDATE deferred_guest_video_work SET state = 'stale' WHERE recording_id = $1", [t.recordingId]);
+      aborted = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 1500);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(true); }, { once: true });
+      });
+      throw new Error("end simulated media work");
+    });
+
+    await deferredRunner({ lockMs: 1000 }).drain();
+
+    expect(aborted).toBe(true);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+    expect((await outputs()).map((file) => file.kind)).toEqual(["combined"]);
+  });
+
+  it("refuses deferred guest work for the host's own camera", async () => {
+    await uploadSource("video", "host camera source", t.host.token);
+    await published("original video", false);
+    await expect(t.services.processing.enqueueDeferredGuestVideo(
+      await owner(), t.studio.id, t.recordingId, 1, t.host.participantId,
+    )).rejects.toMatchObject({ status: 404, code: "guest_video_not_found" });
+    expect(await work()).toEqual([]);
   });
 });
