@@ -643,4 +643,13 @@ CREATE TABLE deferred_guest_video_work (
   PRIMARY KEY (recording_id, expected_revision, guest_id)
 );
 `,
+  `
+ALTER TABLE deferred_guest_video_work
+  ADD COLUMN attempts integer NOT NULL DEFAULT 0,
+  ADD COLUMN locked_until timestamptz,
+  ADD COLUMN run_after timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN staged_key text;
+CREATE INDEX deferred_guest_video_claim_idx ON deferred_guest_video_work (run_after)
+  WHERE state IN ('queued', 'running') OR staged_key IS NOT NULL;
+`,
 ];

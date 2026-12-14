@@ -1,8 +1,8 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-import { ffmpegFrameRate, filterTimeline, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
+import { ffmpegFrameRate, filterTimeline, parseExportSelection, studioSettings, trackFilters, type ClipShape, type TrackFilters } from "@tapry/shared";
 import {
   cleanupTemporaryDirectories,
   makeTemporaryDirectory,
@@ -12,6 +12,7 @@ import {
   FfmpegError,
   mergeSpeakers,
   PODCAST_LOUDNESS,
+  probeStreams,
   renderRecording,
   run as runFfmpeg,
   type FilterFailure,
@@ -43,7 +44,7 @@ import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
 import { NOTES_ERROR_TEXT, NOTES_FILE, NOTES_MAX_CHARS, NotesError, notesModelFor, notesModels, queueNotes, type NotesConfig, type NotesModel } from "./notes";
-import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type RecordingProgress } from "./processing";
+import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type RecordingProgress } from "./processing";
 import { sendDueRecaps, sweepRecaps, type RecapMail } from "./recap";
 import { probeStorage } from "./storage-probe";
 import { APP_VERSION, freeBytes, gatherWorkerInfo, type WorkerInfo } from "./worker-info";
@@ -65,6 +66,7 @@ import { UPLOAD_URL_TTL_S, type Storage } from "./storage";
 export interface JobRunnerOptions {
   ffmpeg: string;
   ffprobe: string;
+  deferredGuestVideo?: boolean;
   /** Connection URL used only to scope temporary-file ownership. */
   databaseUrl?: string;
   videoEncoder?: VideoEncoder;
@@ -155,6 +157,14 @@ interface RecordingRow {
   stopped_at: number | null;
   settings: unknown;
 }
+
+type DeferredGuestVideoJob = DeferredGuestVideoWork & Omit<RecordingRow, "settings"> & {
+  attempts: number;
+  staged_key: string | null;
+};
+
+const DEFERRED_WORK_KEY = "recording_id = $1 AND expected_revision = $2 AND guest_id = $3";
+const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND locked_until > clock_timestamp()`;
 
 interface RenderChunk {
   track_id: string;
@@ -289,14 +299,15 @@ export class JobRunner {
       if (!claimed) return null;
     }
     const job = this.current ?? this.abandoned;
-    if (!job) return null;
     const active = this.active;
+    if (!job && !active) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finished = await Promise.race([
       (active ?? Promise.resolve()).then(() => true, () => true),
       new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
     ]);
     clearTimeout(timer);
+    if (!job) return null;
     if (!finished) {
       // Keep the lock, but don't charge a graceful stop against the crash ceiling.
       await this.db.query(
@@ -338,7 +349,20 @@ export class JobRunner {
           this.pendingClaim = this.claim();
           const job = await this.pendingClaim;
           this.pendingClaim = null;
-          if (!job) break;
+          if (!job) {
+            if (!this.opts.deferredGuestVideo || this.stopped) break;
+            this.abort = new AbortController();
+            let worked = false;
+            try {
+              this.active = withCancel(this.abort.signal, async () => { worked = await this.processDeferredGuestVideo(); });
+              await this.active;
+            } finally {
+              this.active = null;
+              this.abort = null;
+            }
+            if (!worked) break;
+            continue;
+          }
           if (this.stopped) {
             this.abandoned = job;
             break;
@@ -710,29 +734,175 @@ export class JobRunner {
     }
   }
 
+  private async claimDeferredGuestVideo() {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.query<DeferredGuestVideoJob & { obsolete: boolean; already_published: boolean }>(
+        `SELECT w.expected_revision, w.guest_id, w.recipe, w.state, w.attempts, w.staged_key,
+                r.id, r.session_id, r.started_at, r.stopped_at,
+                (r.revision <> w.expected_revision OR r.deleted_at IS NOT NULL OR r.raw_deleted_at IS NOT NULL
+                  OR r.media_version <> r.published_media_version) AS obsolete,
+                EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = r.id AND o.participant_id = w.guest_id
+                        AND o.kind = 'video') AS already_published
+         FROM deferred_guest_video_work w JOIN recordings r ON r.id = w.recording_id
+         WHERE (w.state = 'running' AND coalesce(w.locked_until, '-infinity') <= clock_timestamp())
+            OR (w.state <> 'running' AND w.run_after <= now()
+                AND (w.state = 'queued' OR w.staged_key IS NOT NULL))
+         ORDER BY w.run_after LIMIT 1 FOR UPDATE OF r, w SKIP LOCKED`,
+      );
+      if (!row) return null;
+      const key = [row.id, row.expected_revision, row.guest_id];
+      if (row.state !== "queued" && row.state !== "running") return { job: row };
+
+      const terminal = row.obsolete ? "stale" : row.already_published ? "done" :
+        row.attempts >= (this.opts.maxAttempts ?? 3) ? "failed" : null;
+      if (terminal) {
+        await tx.query(`UPDATE deferred_guest_video_work SET state = $4, locked_until = NULL WHERE ${DEFERRED_WORK_KEY}`, [...key, terminal]);
+        return { job: row };
+      }
+      await tx.query(
+        `UPDATE deferred_guest_video_work SET state = 'running', attempts = attempts + 1,
+           locked_until = clock_timestamp() + make_interval(secs => $4) WHERE ${DEFERRED_WORK_KEY}`,
+        [...key, this.lockSeconds()],
+      );
+      const source = await this.readRenderInputs(tx, row.id, { id: row.guest_id, applyFilters: row.recipe.applyFilters });
+      return { job: { ...row, attempts: row.attempts + 1 }, source };
+    });
+  }
+
+  private async processDeferredGuestVideo(): Promise<boolean> {
+    const claimed = await this.claimDeferredGuestVideo();
+    if (!claimed) return false;
+    const { job, source } = claimed;
+    const key = [job.id, job.expected_revision, job.guest_id, job.attempts];
+    if (!source) {
+      if (job.staged_key) await this.cleanupDeferredStage(job, job.staged_key);
+      return true;
+    }
+
+    const renew = setInterval(() => {
+      void this.db.query(
+        `UPDATE deferred_guest_video_work SET locked_until = clock_timestamp() + make_interval(secs => $5)
+         WHERE ${DEFERRED_WORK_CLAIM}`,
+        [...key, this.lockSeconds()],
+      ).catch((err) => console.error("[worker] deferred video lease renewal failed:", String(err)));
+    }, Math.min(60_000, this.lockSeconds() * 1000 / 3));
+    let dir: string | undefined;
+    let staged: string | undefined;
+    try {
+      if (job.staged_key && !await this.cleanupDeferredStage(job, job.staged_key)) throw new Error("Previous stage is still present");
+      throwIfCancelled();
+      parseExportSelection(job.recipe.selection);
+      dir = await makeTemporaryDirectory("job");
+      const { inputs, lastEnd } = await this.collectRenderInputs(job, dir, source, false);
+      let skippedVideo = false;
+      const files = await renderRecording(inputs, {
+        ffmpeg: this.opts.ffmpeg,
+        ffprobe: this.opts.ffprobe,
+        videoEncoder: this.opts.videoEncoder,
+        workDir: join(dir, "out"),
+        durationMs: Math.max(1000, (job.stopped_at ?? lastEnd) - job.started_at),
+        videoQuality: job.recipe.videoQuality,
+        frameRate: job.recipe.frameRate,
+        loudness: job.recipe.levelLoudness ? PODCAST_LOUDNESS : null,
+        guestVideoOnly: true,
+        onSkipped: (track) => { if (track.kind === "video") skippedVideo = true; },
+      });
+      const [file] = files;
+      if (skippedVideo || files.length !== 1 || !file || file.kind !== "video" ||
+          file.participantId !== job.guest_id || file.contentType !== "video/mp4" ||
+          !file.durationMs || !Number.isFinite(file.durationMs) || file.durationMs < 0 ||
+          !source.tracks.some((track) => track.id === file.trackId && track.kind === "video")) {
+        throw new Error("Missing or invalid deferred guest video");
+      }
+      const bytes = (await stat(file.path)).size;
+      if (bytes <= 0 || !(await probeStreams(this.opts.ffprobe, file.path, "mov,mp4,m4a,3gp,3g2,mj2")).includes("video")) {
+        throw new Error("Deferred guest output has no video");
+      }
+      const id = newId("out");
+      const object = `outputs/${job.session_id}/${job.id}/${id}.mp4`;
+      const [owned] = await this.db.query(
+        `UPDATE deferred_guest_video_work SET staged_key = $5
+         WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
+        [...key, object],
+      );
+      if (!owned) return true;
+
+      staged = object;
+      const stored = await this.storage.uploadFrom(object, file.path, file.contentType, currentCancelSignal());
+      if (stored !== bytes || !await this.verifyPublishedExports([{ storage_key: object, bytes }])) {
+        throw new Error("Staged guest video is missing or incomplete");
+      }
+      throwIfCancelled();
+      const committed = await this.publishDeferredGuestVideo(job.id, job.expected_revision, job.guest_id, (tx) => {
+        throwIfCancelled();
+        return insertOutput(tx, job.id, { ...file, id, key: object, bytes });
+      }, job.attempts);
+      if (committed) {
+        staged = undefined;
+        this.opts.onChange?.(job.session_id);
+      }
+    } catch (err) {
+      const state = job.attempts < (this.opts.maxAttempts ?? 3) ? "queued" : "failed";
+      console.error(`[worker] deferred guest video attempt ${job.attempts} failed:`, err instanceof Error ? err.name : "unknown");
+      await this.db.query(
+        `UPDATE deferred_guest_video_work SET state = $5, locked_until = NULL,
+           run_after = now() + make_interval(secs => $6) WHERE ${DEFERRED_WORK_CLAIM}`,
+        [...key, state, 30 * job.attempts],
+      );
+    } finally {
+      clearInterval(renew);
+      if (staged) await this.cleanupDeferredStage(job, staged);
+      if (dir) await rm(dir, { recursive: true, force: true });
+    }
+    return true;
+  }
+
+  private async cleanupDeferredStage(job: DeferredGuestVideoJob, key: string): Promise<boolean> {
+    // A database commit may succeed even when its caller sees a connection error.
+    // Only a key still absent from the published manifest can be discarded.
+    const params = [job.id, job.expected_revision, job.guest_id, key];
+    try {
+      const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [job.id, key]);
+      if (!published) await this.storage.delete([key]);
+      await this.db.query(
+        `UPDATE deferred_guest_video_work SET staged_key = NULL WHERE ${DEFERRED_WORK_KEY} AND staged_key = $4`,
+        params,
+      );
+      return true;
+    } catch (err) {
+      console.error("[worker] could not remove staged guest video:", String(err));
+      await this.db.query(
+        `UPDATE deferred_guest_video_work SET run_after = GREATEST(run_after, now() + interval '1 minute')
+         WHERE ${DEFERRED_WORK_KEY} AND staged_key = $4`,
+        params,
+      );
+      return false;
+    }
+  }
+
   /** Commit metadata for an already validated guest video under the publication lock. */
   async publishDeferredGuestVideo(
-    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>,
+    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>, attempt: number,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const [recording] = await tx.query<{ revision: number; deleted_at: Date | null; raw_deleted_at: Date | null }>(
-        "SELECT revision, deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
+      const [recording] = await tx.query<{ revision: number; unavailable: boolean }>(
+        `SELECT revision, (deleted_at IS NOT NULL OR raw_deleted_at IS NOT NULL OR media_version <> published_media_version) AS unavailable
+         FROM recordings WHERE id = $1 FOR UPDATE`, [recordingId],
       );
       if (!recording) return false;
       const key = [recordingId, expectedRevision, guestId];
-      if (recording.revision !== expectedRevision) {
+      if (recording.revision !== expectedRevision || recording.unavailable) {
         await tx.query(
-          `UPDATE deferred_guest_video_work SET state = 'stale'
-           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state IN ('queued', 'running', 'failed')`,
+          `UPDATE deferred_guest_video_work SET state = 'stale', locked_until = NULL
+           WHERE ${DEFERRED_WORK_KEY} AND state IN ('queued', 'running', 'failed')`,
           key,
         );
         return false;
       }
-      if (recording.deleted_at || recording.raw_deleted_at) return false;
       const [finished] = await tx.query(
-        `UPDATE deferred_guest_video_work SET state = 'done'
-         WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state = 'running' RETURNING guest_id`,
-        key,
+        `UPDATE deferred_guest_video_work SET state = 'done', locked_until = NULL, staged_key = NULL
+         WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
+        [...key, attempt],
       );
       if (!finished) return false;
       await publish(tx);
@@ -910,7 +1080,7 @@ export class JobRunner {
         [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
       );
       await tx.query(
-        `UPDATE deferred_guest_video_work SET state = 'stale'
+        `UPDATE deferred_guest_video_work SET state = 'stale', locked_until = NULL
          WHERE recording_id = $1 AND expected_revision <> $2 AND state IN ('queued', 'running', 'failed')`,
         [rec.id, published!.revision],
       );
@@ -1283,7 +1453,7 @@ export class JobRunner {
   }
 
   /** What the job is doing now, for the host's timeline. Best effort: progress never fails a job. */
-  private async progress(rec: RecordingRow, p: RecordingProgress) {
+  private async progress(rec: Pick<RecordingRow, "id" | "session_id">, p: RecordingProgress) {
     await this.db
       .query("UPDATE recordings SET progress = $2 WHERE id = $1", [rec.id, JSON.stringify(p)])
       .catch((err) => console.error("[worker] could not save progress:", String(err)));
@@ -1296,22 +1466,26 @@ export class JobRunner {
     await this.storage.delete(keys).catch((err) => console.error("[worker] could not remove replaced files:", String(err)));
   }
 
-  private async readRenderInputs(tx: Queryable, recordingId: string) {
+  private async readRenderInputs(tx: Queryable, recordingId: string, guest?: { id: string; applyFilters: boolean }) {
+    const params = [recordingId, guest?.id ?? null, guest?.applyFilters ?? null];
     const tracks = await tx.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown; missing_count: number }>(
       `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count,
-              CASE WHEN r.apply_filters THEN t.filters END AS filters
+              CASE WHEN coalesce($3::boolean, r.apply_filters) THEN t.filters END AS filters
        FROM tracks t JOIN recordings r ON r.id = t.recording_id JOIN participants p ON p.id = t.participant_id
-       WHERE t.recording_id = $1 AND t.kind <> 'mask' AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)
+       WHERE t.recording_id = $1 AND t.kind <> 'mask'
+         AND ($2::text IS NULL OR (t.participant_id = $2 AND t.kind IN ('audio', 'video')))
+         AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)
        ORDER BY p.created_at, t.kind`,
-      [recordingId],
+      params,
     );
     // Masks (background blur): only whole ones are any use. One still uploading, cut short or
     // missing a chunk is left out, and the pipeline then makes that video without the blur and says so.
     const masks = await tx.query<{ id: string; participant_id: string; started_at: number }>(
       `SELECT t.id, t.participant_id, t.started_at FROM tracks t
        WHERE t.recording_id = $1 AND t.kind = 'mask' AND t.status = 'complete' AND coalesce(cardinality(t.missing_seqs), 0) = 0
+         AND ($2::text IS NULL OR t.participant_id = $2)
          AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)`,
-      [recordingId],
+      params.slice(0, 2),
     );
 
     // Each person's filters over the recording, from their choices and when they made them.
@@ -1320,8 +1494,9 @@ export class JobRunner {
     // and their tracks' own filters apply whole.
     const changes = await tx.query<{ participant_id: string; at_ms: number; filters: unknown }>(
       `SELECT f.participant_id, f.at_ms, f.filters FROM filter_changes f JOIN recordings r ON r.id = f.recording_id
-       WHERE f.recording_id = $1 AND r.apply_filters ORDER BY f.at_ms, f.id`,
-      [recordingId],
+       WHERE f.recording_id = $1 AND ($2::text IS NULL OR f.participant_id = $2)
+         AND coalesce($3::boolean, r.apply_filters) ORDER BY f.at_ms, f.id`,
+      params,
     );
     const chunks = new Map<string, RenderChunk[]>();
     if (tracks.length > 0) {
@@ -1338,10 +1513,11 @@ export class JobRunner {
     return { tracks, masks, changes, chunks };
   }
 
-  private async render(
-    rec: RecordingRow,
+  private async collectRenderInputs(
+    rec: Omit<RecordingRow, "settings">,
     work: string,
     { tracks, masks, changes, chunks }: Awaited<ReturnType<JobRunner["readRenderInputs"]>>,
+    reportProgress: boolean,
   ) {
     if (tracks.length === 0) throw new Error("No uploaded media for this recording");
     // Provisional estimate, not a reservation: 5x compressed inputs exceeds the
@@ -1416,7 +1592,7 @@ export class JobRunner {
       return found;
     };
     for (const [i, t] of tracks.entries()) {
-      await this.progress(rec, { stage: "collecting", done: i, total: tracks.length, current: t.display_name });
+      if (reportProgress) await this.progress(rec, { stage: "collecting", done: i, total: tracks.length, current: t.display_name });
       const { rawPath, hasGaps, endTs } = await collect(t.id);
       lastEnd = Math.max(lastEnd, endTs);
       // A shared screen is kept as it was: a person's look is for their camera.
@@ -1442,6 +1618,12 @@ export class JobRunner {
       });
     }
 
+    return { inputs, lastEnd, collectedMasks };
+  }
+
+  private async render(rec: RecordingRow, work: string, source: Awaited<ReturnType<JobRunner["readRenderInputs"]>>) {
+    const { inputs, lastEnd, collectedMasks } = await this.collectRenderInputs(rec, work, source, true);
+    const { tracks } = source;
     const settings = studioSettings.parse(rec.settings);
     const skipped: Array<{ name: string; kind: "audio" | "video" | "screen" }> = [];
     // A camera or microphone track that was started and finished with nothing in it (a recorder

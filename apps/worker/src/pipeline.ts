@@ -147,6 +147,8 @@ export interface PipelineOptions {
   logoPath?: string;
   /** Level every person's audio, and the combined mix, to this target. Unset or null: left as recorded. */
   loudness?: LoudnessTarget | null;
+  /** For one guest's audio and camera inputs, return only their camera file. */
+  guestVideoOnly?: boolean;
   /** Audio files as WAV (default) or FLAC (lossless, about half the size). */
   audioFormat?: "wav" | "flac";
   /** Told before each file is rendered: how many are done, of how many, and which one is next. */
@@ -856,6 +858,8 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   const outputs = groups.flatMap((g) => byGroup.get(g) ?? []);
   // Nothing readable at all: more likely the machine than the media, so the job fails and retries.
   if (outputs.length === 0) throw firstFailure ?? new Error("No tracks to render");
+
+  if (opts.guestVideoOnly) return outputs.filter((o) => o.kind === "video");
 
   const hasVideo = outputs.some((o) => o.kind === "video" || o.kind === "screen");
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });

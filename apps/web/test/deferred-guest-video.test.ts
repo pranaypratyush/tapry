@@ -224,7 +224,7 @@ describe("deferred guest video", () => {
     await t.db.query("UPDATE recordings SET revision = 2 WHERE id = $1", [t.recordingId]);
     const publish = vi.fn(async () => {});
 
-    expect(await runner().publishDeferredGuestVideo(t.recordingId, 1, t.guest.participantId, publish)).toBe(false);
+    expect(await runner().publishDeferredGuestVideo(t.recordingId, 1, t.guest.participantId, publish, 0)).toBe(false);
     expect(publish).not.toHaveBeenCalled();
     expect(await work()).toEqual([expect.objectContaining({ expected_revision: 1, state: "stale" })]);
   });

@@ -17,7 +17,7 @@ export type ScheduleProcessing = (recordingId: string, tx: Queryable) => Promise
 
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
 
-interface DeferredGuestVideoWork {
+export interface DeferredGuestVideoWork {
   expected_revision: number;
   guest_id: string;
   recipe: Pick<StudioSettings, "videoQuality" | "frameRate" | "levelLoudness"> & {
