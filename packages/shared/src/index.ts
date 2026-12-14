@@ -221,6 +221,18 @@ const settingsFields = {
   consentText: z.string().trim().max(4000),
 };
 
+/** Versioned export policy; a missing legacy selection means the existing full output set. */
+export const exportSelection = z.strictObject({
+  version: z.literal(1),
+  mode: z.enum(["full", "combined-first"]),
+});
+export type ExportSelection = z.infer<typeof exportSelection>;
+
+/** Validate stored or requested selections without silently accepting a future recipe version. */
+export function parseExportSelection(value: unknown): ExportSelection {
+  return exportSelection.parse(value === undefined ? { version: 1, mode: "full" } : value);
+}
+
 /** Full settings, with defaults filled in. */
 export const studioSettings = z.object({
   videoQuality: settingsFields.videoQuality.default("1080p"),
