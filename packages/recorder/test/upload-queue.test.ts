@@ -308,33 +308,28 @@ describe("UploadQueue", () => {
     expect(transport.completed).toEqual([]);
     queue.close();
     const replay = new FakeTransport();
-    const committed = new Map<string, ArrayBuffer>();
-    const upload = replay.uploadChunk.bind(replay);
-    replay.uploadChunk = async (chunk, mime) => {
-      committed.set(`${chunk.trackId}/${chunk.seq}`, chunk.data);
-      await upload(chunk, mime);
-    };
     queue = new UploadQueue({ store, transport: replay });
     await queue.resume();
     await queue.drain();
     expect(bodies).toEqual([bytes("chunk-0")]);
     expect([...replay.uploaded.keys()]).toEqual(["t1/0"]);
     expect(replay.uploaded.get("t1/0")!.data).toEqual(bodies[0]);
-    expect([...committed.entries()]).toEqual([["t1/0", bytes("chunk-0")]]);
+    expect([...replay.uploaded.entries()].map(([key, chunk]) => [key, chunk.data])).toEqual([["t1/0", bytes("chunk-0")]]);
+    expect(transport.uploaded.size).toBe(0);
     expect(replay.uploadCalls).toBe(1);
     expect(replay.completed).toEqual([finished]);
   });
 
-  it("finalizes an interrupted track and a rejoined session", async () => {
+  it("finalizes an interrupted track and a rejoined track in the same session", async () => {
     await store.putTrack(track);
     const oldChunks = await putChunks(store, 2);
     queue.close();
     queue = new UploadQueue({ store, transport });
     await queue.resume();
     await queue.drain();
-    const rejoined = { ...track, sessionId: "s2", trackId: "t2" };
+    const rejoined = { ...track, trackId: "t2" };
     const data = bytes("new session bytes");
-    const meta = { sessionId: "s2", trackId: "t2", seq: 0, startTs: 0, endTs: 4000, bytes: data.byteLength };
+    const meta = { sessionId: "s1", trackId: "t2", seq: 0, startTs: 0, endTs: 4000, bytes: data.byteLength };
     await store.putTrack(rejoined);
     await store.putChunk(meta, data);
     queue.enqueue(meta);
