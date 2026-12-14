@@ -118,7 +118,7 @@ it("emits closed speaker and share ranges around the moving-fixture cues", async
   expect(graph).toContain("scale=352:198:force_original_aspect_ratio=decrease,pad=352:198:(ow-iw)/2:(oh-ih)/2:color=0x202020,setsar=1[p0]");
   expect(graph).toContain("[cs0][p0]overlay=x=1540:y=854:shortest=0:enable='between(t,12,28)'[cp0]");
   expect(command.slice(command.indexOf("-map"), command.indexOf("-c:v"))).toEqual([
-    "-map", "[cp0]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k", "-t", "40.000",
+    "-map", "[cp0]", "-map", "[a]", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k", "-t", "40.000",
   ]);
 
   // Independent controls use the same captured graph. Alter only the share end or the share's layer.
