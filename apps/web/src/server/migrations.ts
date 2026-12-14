@@ -664,4 +664,5 @@ CREATE INDEX deferred_guest_video_cleanup_due ON deferred_guest_video_cleanup (r
 `,
   // Distinguishes leases even when a graceful stop refunds the attempt counter.
   `ALTER TABLE deferred_guest_video_work ADD COLUMN claimed_at timestamptz;`,
+  `ALTER TABLE deferred_guest_video_cleanup ADD COLUMN retired_at timestamptz NOT NULL DEFAULT now();`,
 ];

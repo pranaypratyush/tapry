@@ -926,13 +926,17 @@ export class JobRunner {
   private async retireDeferredStage(
     tx: Queryable, job: Pick<DeferredGuestVideoJob, "id" | "expected_revision" | "guest_id">, key: string,
   ) {
-    await tx.query(
-      "INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-      [key, job.id],
-    );
+    // Match the claim and publication lock order, including when the
+    // failed-upload owner calls this with no locks held.
+    const [recording] = await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.id]);
+    if (!recording) return;
     await tx.query(
       `UPDATE deferred_guest_video_work SET staged_key = NULL WHERE ${DEFERRED_WORK_KEY} AND staged_key = $4`,
       [job.id, job.expected_revision, job.guest_id, key],
+    );
+    await tx.query(
+      "INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+      [key, job.id],
     );
   }
 
@@ -947,22 +951,35 @@ export class JobRunner {
          ORDER BY w.run_after LIMIT 50 FOR UPDATE OF r, w SKIP LOCKED`,
       );
       for (const job of retired) await this.retireDeferredStage(tx, job, job.staged_key);
-      return tx.query<{ storage_key: string; recording_id: string }>(
+      return tx.query<{ storage_key: string; recording_id: string; expired: boolean }>(
         `UPDATE deferred_guest_video_cleanup SET run_after = now() + interval '1 hour'
          WHERE storage_key IN (
            SELECT storage_key FROM deferred_guest_video_cleanup WHERE run_after <= now()
            ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED
-         ) RETURNING storage_key, recording_id`,
+         ) RETURNING storage_key, recording_id, retired_at + interval '24 hours' <= now() AS expired`,
       );
     });
-    for (const { storage_key: key, recording_id: recordingId } of stages) {
+    if (stages.length === 0) return;
+    // Share one verification deadline across the batch so a slow store cannot
+    // use the full budget again for every pending key.
+    const signal = AbortSignal.timeout(Math.min(PURGE_VERIFY_TIMEOUT_MS, this.lockSeconds() * 500));
+    const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    for (const { storage_key: key, recording_id: recordingId, expired } of stages) {
+      if (signal.aborted) break;
       try {
         const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [recordingId, key]);
         if (!published) {
-          // An absent object can still arrive from the old attempt. Keep its key
-          // scheduled until the backend shows a committed object to remove.
-          if (!await this.storage.head(key, AbortSignal.timeout(PURGE_VERIFY_TIMEOUT_MS))) continue;
-          await this.storage.delete([key]);
+          signal.throwIfAborted();
+          const object = await Promise.race([this.storage.head(key, signal), aborted]);
+          signal.throwIfAborted();
+          if (object) {
+            await Promise.race([this.storage.delete([key], signal), aborted]);
+            signal.throwIfAborted();
+          } else if (!expired) {
+            // A late upload can still arrive. Use the same 24-hour grace as
+            // abandoned scratch, and expire only a confirmed absence.
+            continue;
+          }
         }
         await this.db.query("DELETE FROM deferred_guest_video_cleanup WHERE storage_key = $1", [key]);
       } catch (err) {

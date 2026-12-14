@@ -198,13 +198,17 @@ export class RoutedStorage implements Storage {
   async presignGet(key: string, opts: { fileName: string; contentType: string; ttlSeconds?: number }) {
     return (await this.of(key)).presignGet(key, opts);
   }
-  async delete(keys: string[]) {
+  async delete(keys: string[], signal?: AbortSignal) {
     const groups = new Map<Storage, string[]>();
     for (const key of keys) {
+      signal?.throwIfAborted();
       const storage = await this.of(key);
       groups.set(storage, [...(groups.get(storage) ?? []), key]);
     }
-    for (const [storage, list] of groups) await storage.delete(list);
+    for (const [storage, list] of groups) {
+      signal?.throwIfAborted();
+      await storage.delete(list, signal);
+    }
   }
   async deletePrefix(prefix: string) {
     return (await this.of(prefix)).deletePrefix(prefix);

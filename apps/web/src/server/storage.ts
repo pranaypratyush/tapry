@@ -40,7 +40,7 @@ export interface Storage {
   /** Short-lived download link that saves under `fileName`. */
   presignGet(key: string, opts: { fileName: string; contentType: string; ttlSeconds?: number }): Promise<string>;
   /** Delete these objects. Missing ones are fine. */
-  delete(keys: string[]): Promise<void>;
+  delete(keys: string[], signal?: AbortSignal): Promise<void>;
   /** Delete every object whose key starts with `prefix`; returns how many there were. */
   deletePrefix(prefix: string): Promise<number>;
 }
@@ -208,14 +208,16 @@ export class S3Storage implements Storage {
     return getSignedUrl(this.signer, command, { expiresIn: opts.ttlSeconds ?? 10 * 60 });
   }
 
-  async delete(keys: string[]) {
+  async delete(keys: string[], signal?: AbortSignal) {
     // DeleteObjects takes at most 1000 keys per request.
     for (let i = 0; i < keys.length; i += 1000) {
+      signal?.throwIfAborted();
       const res = await this.client.send(
         new DeleteObjectsCommand({
           Bucket: this.config.bucket,
           Delete: { Objects: keys.slice(i, i + 1000).map((Key) => ({ Key })), Quiet: true },
         }),
+        { abortSignal: signal },
       );
       const failed = res.Errors?.filter((e) => e.Code !== "NoSuchKey") ?? [];
       if (failed.length) throw new Error(`Could not delete ${failed.length} object(s): ${failed[0]!.Code} ${failed[0]!.Message ?? ""}`);
