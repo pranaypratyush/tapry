@@ -113,6 +113,7 @@ export const pt: Messages = {
   "gr.sampleTesting": "A testar uma gravação curta neste dispositivo…",
   "gr.sampleReady": "Foi criada e lida uma gravação curta neste dispositivo. A reprodução não foi testada.",
   "gr.sampleFailed": "Não foi possível ler a amostra da gravação. Tente novamente ou mude de dispositivo.",
+  "recording.captureSlow": "A câmara fornece menos imagens do que o solicitado. Verifique a câmara e a carga do dispositivo.",
   "gr.cameraMeasured": "Amostra da câmara: {width} × {height}, {fps} fps (solicitados {requested} fps). Isto não testa a gravação.",
   "gr.cameraBelow": "Abaixo da taxa solicitada.",
   "gr.cameraUnknown": "Não foi possível medir a taxa de imagens da câmara. A gravação não foi testada.",

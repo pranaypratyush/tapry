@@ -119,6 +119,7 @@ export const en = {
   "gr.sampleTesting": "Testing a short recording on this device…",
   "gr.sampleReady": "A short recording was created and read on this device. Playback was not tested.",
   "gr.sampleFailed": "The recording sample could not be read. Try again or change devices.",
+  "recording.captureSlow": "The camera is delivering fewer frames than requested. Check the camera and device load.",
   "gr.cameraMeasured": "Camera sample: {width} × {height}, {fps} fps (requested {requested} fps). This does not test recording.",
   "gr.cameraBelow": "Below the requested rate.",
   "gr.cameraUnknown": "Camera frame rate could not be measured. Recording has not been tested.",

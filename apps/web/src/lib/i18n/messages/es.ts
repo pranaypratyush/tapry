@@ -113,6 +113,7 @@ export const es: Messages = {
   "gr.sampleTesting": "Probando una grabación corta en este dispositivo…",
   "gr.sampleReady": "Se creó y leyó una grabación corta en este dispositivo. No se probó la reproducción.",
   "gr.sampleFailed": "No se pudo leer la muestra de grabación. Vuelve a intentarlo o cambia de dispositivo.",
+  "recording.captureSlow": "La cámara entrega menos fotogramas de los solicitados. Comprueba la cámara y la carga del dispositivo.",
   "gr.cameraMeasured": "Muestra de cámara: {width} × {height}, {fps} fps (solicitados {requested} fps). Esto no comprueba la grabación.",
   "gr.cameraBelow": "Por debajo de la velocidad solicitada.",
   "gr.cameraUnknown": "No se pudo medir la velocidad de la cámara. No se ha comprobado la grabación.",

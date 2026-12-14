@@ -17,6 +17,7 @@ import { apiFetch } from "./api";
 import { deviceLine, diagFor, errorLine, isAppleWebKit, receivedVideoLine, sentFrames, sentVideoLine, type Note } from "./diag";
 import { startFilteredTrack, type FilteredTrack } from "./filter-picture";
 import { getPersonMask } from "./person-mask";
+import { setCallSenderLoad } from "./capture-health";
 
 export type CallStatus = "off" | "connecting" | "connected" | "reconnecting" | "failed";
 
@@ -88,6 +89,17 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
   const sharing = useRef<MediaStreamTrack | null>(null);
   /** The running call's diagnostics, for the camera and mic switches too. */
   const noteRef = useRef<Note>(() => {});
+  const captureLoad = useRef<0 | 1 | 2>(0);
+  const loadQueue = useRef<Promise<void>>(Promise.resolve());
+  const setCaptureLoad = useCallback((level: 0 | 1 | 2) => {
+    captureLoad.current = level;
+    const update = loadQueue.current.then(async () => {
+      const sender = local.current.video?.sender;
+      return sender ? setCallSenderLoad(sender, captureLoad.current) : false;
+    });
+    loadQueue.current = update.then(() => {}, () => {});
+    return update;
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -236,11 +248,17 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
         note("call.connected");
         await syncInputs(r, tracks, stream, () => wanted.current, note);
         if (!isCurrent()) return;
+        if (captureLoad.current) await setCaptureLoad(captureLoad.current);
+        if (!isCurrent()) return;
         // Device recovery can happen while LiveKit is reconnecting on its own.
         r.on(RoomEvent.Reconnected, () => {
           if (!isCurrent()) return;
           void syncInputs(r, tracks, stream, () => wanted.current, note)
-            .then(() => snapshot(r))
+            .then(async () => {
+              if (!isCurrent()) return;
+              if (captureLoad.current) await setCaptureLoad(captureLoad.current);
+              if (isCurrent()) snapshot(r);
+            })
             .catch(reportInputError)
             .finally(() => { if (!isCurrent()) releaseTracks(tracks); });
         });
@@ -283,8 +301,10 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     const tracks = local.current;
     if (retryCamera) tracks.cameraSource = undefined;
     return syncInputs(r, tracks, stream, () => wanted.current, noteRef.current)
-      .then(() => {
+      .then(async () => {
         if (local.current === tracks) {
+          if (captureLoad.current) await setCaptureLoad(captureLoad.current);
+          if (local.current !== tracks) return;
           const cameraUnavailable = tracks.cameraUnavailable ?? false;
           setState((s) => s.cameraUnavailable === cameraUnavailable ? s : { ...s, cameraUnavailable });
         }
@@ -335,7 +355,7 @@ export function useCall(ticket: SessionTicket, stream: MediaStream, enabled: boo
     if (r?.state === ConnectionState.Connected) await publishScreen(r, local.current, track).catch((err) => console.warn("[call] screen", err));
   }, []);
 
-  return { ...state, startAudio, setMicMuted, setCameraOff, setScreen };
+  return { ...state, startAudio, setMicMuted, setCameraOff, setScreen, setCaptureLoad };
 }
 
 /** What the call sends of a shared screen: readable text matters more than motion. */

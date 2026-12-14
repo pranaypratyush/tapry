@@ -113,6 +113,7 @@ export const de: Messages = {
   "gr.sampleTesting": "Eine kurze Aufnahme auf diesem Gerät wird getestet…",
   "gr.sampleReady": "Eine kurze Aufnahme wurde auf diesem Gerät erstellt und eingelesen. Die Wiedergabe wurde nicht geprüft.",
   "gr.sampleFailed": "Die Aufnahmeprobe konnte nicht gelesen werden. Erneut versuchen oder Geräte wechseln.",
+  "recording.captureSlow": "Die Kamera liefert weniger Bilder als angefordert. Kamera und Geräteauslastung prüfen.",
   "gr.cameraMeasured": "Kameramessung: {width} × {height}, {fps} Bilder/s (angefordert: {requested} Bilder/s). Die Aufnahme wurde nicht geprüft.",
   "gr.cameraBelow": "Unter der angeforderten Bildrate.",
   "gr.cameraUnknown": "Die Bildrate der Kamera konnte nicht gemessen werden. Die Aufnahme wurde nicht geprüft.",

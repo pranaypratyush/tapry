@@ -113,6 +113,7 @@ export const fr: Messages = {
   "gr.sampleTesting": "Test d’un court enregistrement sur cet appareil…",
   "gr.sampleReady": "Un court enregistrement a été créé et lu sur cet appareil. La lecture audio ou vidéo n’a pas été testée.",
   "gr.sampleFailed": "Impossible de lire les données du test. Réessayez ou changez de périphérique.",
+  "recording.captureSlow": "La caméra fournit moins d’images que demandé. Vérifiez la caméra et la charge de l’appareil.",
   "gr.cameraMeasured": "Échantillon caméra : {width} × {height}, {fps} i/s ({requested} i/s demandées). Cet essai ne vérifie pas l’enregistrement.",
   "gr.cameraBelow": "En dessous de la cadence demandée.",
   "gr.cameraUnknown": "La cadence de la caméra n’a pas pu être mesurée. L’enregistrement n’a pas été testé.",
