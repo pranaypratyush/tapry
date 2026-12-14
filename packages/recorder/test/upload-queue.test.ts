@@ -325,6 +325,30 @@ describe("UploadQueue", () => {
     expect(replay.completed).toEqual([finished]);
   });
 
+  it("finalizes an interrupted track and a rejoined session", async () => {
+    await store.putTrack(track);
+    const oldChunks = await putChunks(store, 2);
+    queue.close();
+    queue = new UploadQueue({ store, transport });
+    await queue.resume();
+    await queue.drain();
+    const rejoined = { ...track, sessionId: "s2", trackId: "t2" };
+    const data = bytes("new session bytes");
+    const meta = { sessionId: "s2", trackId: "t2", seq: 0, startTs: 0, endTs: 4000, bytes: data.byteLength };
+    await store.putTrack(rejoined);
+    await store.putChunk(meta, data);
+    queue.enqueue(meta);
+    queue.finishTrack({ ...rejoined, stoppedAt: 4000, lastSeq: 0 });
+    await queue.drain();
+    expect([...transport.uploaded.keys()].sort()).toEqual(["t1/0", "t1/1", "t2/0"]);
+    for (const chunk of oldChunks) expect(transport.uploaded.get(`t1/${chunk.seq}`)!.data).toEqual(bytes(`chunk-${chunk.seq}`));
+    expect(transport.uploaded.get("t2/0")!.data).toEqual(data);
+    expect(transport.completed).toEqual([
+      { ...track, stoppedAt: 8000, lastSeq: null, interrupted: true },
+      { ...rejoined, stoppedAt: 4000, lastSeq: 0 },
+    ]);
+  });
+
   describe("resume", () => {
     it("uploads leftovers of a stopped track and completes it", async () => {
       await store.putTrack({ ...track, stoppedAt: 20_000, lastSeq: 4 });
