@@ -10,6 +10,7 @@ import { recordingLabel } from "@/components/quality-options";
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/client/api";
 import { formatBytes, formatClock } from "@/lib/format";
+import type { GuestVideoPolicy } from "@/server/services";
 import type { RecordingSummary } from "@/server/processing";
 import type { Studio, TechCheck } from "@/server/studios";
 import { RecordingList, settled } from "./recording-list";
@@ -29,6 +30,7 @@ export function StudioView({
   guide,
   solo,
   can4k = true,
+  exportPolicy = null,
   brand,
 }: {
   studio: Studio;
@@ -39,6 +41,7 @@ export function StudioView({
   solo: { code: string | null; prompt: string };
   /** This account's studios may record in 4K. */
   can4k?: boolean;
+  exportPolicy?: GuestVideoPolicy | null;
   brand?: BrandSettings;
   recordings: RecordingSummary[];
   checks: TechCheck[];
@@ -134,6 +137,7 @@ export function StudioView({
             recordings={recordings}
             now={now}
             levelLoudness={studio.settings.levelLoudness}
+            exportPolicy={exportPolicy}
             onChange={setRecordings}
           />
         </>
@@ -141,7 +145,7 @@ export function StudioView({
 
       {tab === "settings" && (
         <>
-          <StudioSettingsForm studioId={studio.id} name={studio.name} settings={studio.settings} hostName={hostName} can4k={can4k} />
+          <StudioSettingsForm studioId={studio.id} name={studio.name} settings={studio.settings} hostName={hostName} can4k={can4k} exportPolicy={exportPolicy} />
           <GuideEditor studioId={studio.id} initial={guide} />
           <SoloLink studioId={studio.id} initial={solo} />
           {brand && <BrandEditor studioId={studio.id} studioName={studio.name} initial={brand} />}

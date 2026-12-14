@@ -11,6 +11,7 @@ import { PlanPanel } from "@/components/plan-panel";
 import { LogOutButton } from "@/components/studio-forms";
 import { ListCard, PageTitle } from "@/components/ui-extra";
 import { getServices } from "@/server/context";
+import { guestVideoPolicy } from "@/server/services";
 import { requireUser } from "@/server/page-auth";
 import { SettingsTabs } from "./tabs";
 
@@ -100,6 +101,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
         studioId={studio ?? null}
         hostName={user.name}
         can4k={await services.billing.allows4k(user.accountId)}
+        exportPolicy={guestVideoPolicy(services, user)}
         members={members}
         plan={plan}
         workspace={workspace}

@@ -5,6 +5,8 @@ import { useState } from "react";
 import { apiFetch, ApiRequestError } from "@/lib/client/api";
 import { formatBytes, formatClock, formatDuration, formatWhen } from "@/lib/format";
 import type { RecordingSummary } from "@/server/processing";
+import type { GuestVideoPolicy } from "@/server/services";
+import { DeferredGuestVideos } from "./deferred-guest-videos";
 import { ConfirmAction } from "./confirm-action";
 import { RecordingFilters } from "./recording-filters";
 import { describeOutput, phase, STATUS } from "./recordings";
@@ -16,7 +18,8 @@ type Recording = RecordingSummary;
 
 /** Nothing more will change without someone acting: no polling needed. */
 export const settled = (e: Recording) =>
-  (e.processing === "ready" || e.processing === "failed") && e.transcript !== "queued" && e.transcript !== "processing";
+  (e.processing === "ready" || e.processing === "failed") && e.transcript !== "queued" && e.transcript !== "processing" &&
+  !e.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running");
 
 /** A studio's recordings, newest first. The newest is open; click a row to open or close it. */
 export function RecordingList({
@@ -24,12 +27,14 @@ export function RecordingList({
   recordings,
   now,
   levelLoudness,
+  exportPolicy = null,
   onChange,
 }: {
   studioId: string;
   recordings: Recording[];
   now: number;
   levelLoudness: boolean;
+  exportPolicy?: GuestVideoPolicy | null;
   onChange: (update: (list: Recording[]) => Recording[]) => void;
 }) {
   const router = useRouter();
@@ -87,6 +92,7 @@ export function RecordingList({
               now={now}
               open={open === e.id}
               levelLoudness={levelLoudness}
+              exportPolicy={exportPolicy}
               onToggle={() => setOpen(open === e.id ? null : e.id)}
               onProcessNow={() => processNow(e)}
               onStopProcessing={() => stopProcessing(e)}
@@ -108,6 +114,7 @@ function RecordingRow({
   now,
   open,
   levelLoudness,
+  exportPolicy,
   onToggle,
   onProcessNow,
   onStopProcessing,
@@ -119,6 +126,7 @@ function RecordingRow({
   now: number;
   open: boolean;
   levelLoudness: boolean;
+  exportPolicy: GuestVideoPolicy | null;
   onToggle: () => void;
   onProcessNow: () => void;
   onStopProcessing: () => Promise<void>;
@@ -217,6 +225,7 @@ function RecordingRow({
           {e.processing === "pending" && e.people.length > 0 && <PeopleProgress recording={e} />}
 
           {e.processing === "ready" && <Downloads studioId={studioId} recording={e} />}
+          <DeferredGuestVideos studioId={studioId} recording={e} policy={exportPolicy} />
 
           {e.processing === "ready" && e.hasFilters && (
             <RecordingFilters studioId={studioId} recordingId={e.id} applyFilters={e.applyFilters} filtersFailed={e.filtersFailed} rawDeleted={e.rawDeleted} onQueued={onFiltersQueued} />

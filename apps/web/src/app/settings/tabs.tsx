@@ -4,6 +4,7 @@ import type { StudioSettings } from "@tapry/shared";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Fragment, useState, type ReactNode } from "react";
 import { StudioSettingsForm } from "@/components/studio-forms";
+import type { GuestVideoPolicy } from "@/server/services";
 import { cn } from "@/components/ui";
 
 type Tab = "recording" | "guests" | "members" | "plan" | "workspace" | "account";
@@ -19,6 +20,7 @@ export function SettingsTabs({
   studioId,
   hostName,
   can4k,
+  exportPolicy,
   members,
   plan,
   workspace,
@@ -29,6 +31,7 @@ export function SettingsTabs({
   studioId: string | null;
   /** This account's studios may record in 4K. */
   can4k: boolean;
+  exportPolicy: GuestVideoPolicy | null;
   hostName: string;
   /** The people in this account. */
   members: ReactNode;
@@ -107,7 +110,7 @@ export function SettingsTabs({
                   <span className="text-[14px] text-muted">Each studio has its own settings.</span>
                 </label>
               )}
-              <StudioSettingsForm key={studio.id} studioId={studio.id} name={studio.name} settings={studio.settings} hostName={hostName} can4k={can4k} section={tab as "recording" | "guests"} />
+              <StudioSettingsForm key={studio.id} studioId={studio.id} name={studio.name} settings={studio.settings} hostName={hostName} can4k={can4k} exportPolicy={exportPolicy} section={tab as "recording" | "guests"} />
             </>
           ) : (
             <p className="text-muted">

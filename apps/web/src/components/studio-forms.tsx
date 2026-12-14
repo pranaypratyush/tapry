@@ -4,10 +4,12 @@
 // delete, and logging out. Creating a studio has its own page (new-studio-form.tsx).
 import { SELECTED_CARD, UNSELECTED_CARD } from "./quality-options";
 import { qualityOptions, type QualityChoice } from "./quality-options";
-import { defaultConsentText, MAX_GUESTS, type SessionTicket, type StudioSettings, FRAME_RATES, type FrameRate } from "@tapry/shared";
+import { defaultConsentText, MAX_GUESTS, type SessionTicket, type StudioSettings, type ExportSelection, FRAME_RATES, type FrameRate } from "@tapry/shared";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from "react";
 import { apiFetch, ApiRequestError, saveTicket } from "@/lib/client/api";
+import type { GuestVideoPolicy } from "@/server/services";
+import { guestVideoAvailability } from "./deferred-guest-videos";
 import { ConfirmAction } from "./confirm-action";
 import { Icon, ListCard, Spinner } from "./ui-extra";
 import { Button, cn, Input, Notice, Select, Textarea } from "./ui";
@@ -94,11 +96,13 @@ export function StudioSettingsForm({
   settings,
   hostName,
   section,
+  exportPolicy = null,
   can4k = true,
 }: {
   studioId: string;
   name: string;
   settings: StudioSettings;
+  exportPolicy?: GuestVideoPolicy | null;
   hostName: string;
   /** This account's studios may record in 4K (its plan, on Tapry Cloud; always on a self-hosted server). */
   can4k?: boolean;
@@ -134,6 +138,9 @@ export function StudioSettingsForm({
             guestDownloads: f.get("guestDownloads") === "on",
             consentText: String(f.get("consentText") ?? ""),
             audioFormat: f.get("audioFormat") === "flac" ? "flac" : "wav",
+            ...(exportPolicy && section !== "guests" && {
+              exportSelection: { version: 1, mode: f.get("exportMode") === "combined-first" ? "combined-first" : "full" },
+            }),
             deleteAfterDays: Number(f.get("deleteAfterDays")) > 0 ? Number(f.get("deleteAfterDays")) : null,
             frameRate: (FRAME_RATES as readonly string[]).includes(String(f.get("frameRate"))) ? (String(f.get("frameRate")) as FrameRate) : settings.frameRate,
           },
@@ -213,6 +220,7 @@ export function StudioSettingsForm({
               <option value="speaker">Follows the speaker (beta)</option>
             </Select>
           </Row>
+          {section !== "guests" && <ExportModeField policy={exportPolicy} selection={settings.exportSelection} />}
           <SwitchRow
             name="nameLabels"
             defaultChecked={settings.nameLabels}
@@ -290,6 +298,21 @@ export function StudioSettingsForm({
         {status && <span className={cn("text-sm", status.tone === "ok" ? "text-ok-strong" : "text-danger")}>{status.text}</span>}
       </div>
     </form>
+  );
+}
+
+export function ExportModeField({ policy, selection }: { policy: GuestVideoPolicy | null; selection?: ExportSelection }) {
+  if (!policy) return null;
+  const help = policy.immediate
+    ? `Combined-first is unavailable. ${guestVideoAvailability(policy)}`
+    : `Combined-first makes the combined file and audio available first. Make separate guest videos from the recording. ${guestVideoAvailability(policy)}`;
+  return (
+    <Row label={<label htmlFor="export-mode">Exports</label>} help={help}>
+      <Select id="export-mode" name="exportMode" defaultValue={policy.immediate ? "full" : selection?.mode ?? "full"} className="sm:w-[280px]">
+        <option value="full">All files</option>
+        <option value="combined-first" disabled={policy.immediate}>Combined-first</option>
+      </Select>
+    </Row>
   );
 }
 

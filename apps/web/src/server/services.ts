@@ -12,7 +12,7 @@ import { WaitlistService } from "./waitlist";
 import { HealthService, type HealthOptions } from "./health";
 import { SpeedTestLimiter } from "./speed-test";
 import { AccountService } from "./account";
-import { AuthService, type AuthOptions } from "./auth";
+import { AuthService, type AuthOptions, type User } from "./auth";
 import { BillingService, type BillingOptions } from "./billing";
 import type { WebhookConfig } from "./billing-webhooks";
 import { CallService, type CallConfig } from "./call";
@@ -93,6 +93,17 @@ export interface Services {
   billingWebhook: WebhookConfig | null;
   /** Paddle: verified webhooks into the mirror, and the customer portal. Null without Paddle. */
   paddle: PaddleBilling | null;
+}
+
+export interface GuestVideoPolicy {
+  immediate: boolean;
+  rawRetentionDays: number | null;
+}
+
+export function guestVideoPolicy(services: Services, user: User): GuestVideoPolicy | null {
+  if (!services.deferredGuestVideo || user.id !== user.accountId || user.viewer || user.apiKey) return null;
+  const raw = services.rawRetentionMs;
+  return { immediate: raw === 0, rawRetentionDays: services.billing.cloud || raw === undefined ? null : raw / 86_400_000 };
 }
 
 export function createServices(

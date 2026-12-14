@@ -6,6 +6,7 @@ import { NotesCard } from "@/components/notes-card";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { DashboardShell } from "@/components/dashboard-shell";
+import { DeferredGuestVideos } from "@/components/deferred-guest-videos";
 import { RecordingFilters } from "@/components/recording-filters";
 import { RecordingTimeline } from "@/components/recording-timeline";
 import { RefreshWhile } from "@/components/refresh-while";
@@ -14,6 +15,7 @@ import { Icon, PageTitle, Spinner } from "@/components/ui-extra";
 import { Avatar, cn } from "@/components/ui";
 import { formatBytes, shortClock } from "@/lib/format";
 import { getServices } from "@/server/context";
+import { guestVideoPolicy } from "@/server/services";
 import { isApiError } from "@/server/errors";
 import { requireUser } from "@/server/page-auth";
 import { RecordingPlayer } from "./player";
@@ -142,6 +144,9 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
         {r.rawDeleted && (
           <p className="text-[14px] text-muted">The original uploads were removed after this server&apos;s retention period. These files are what&apos;s kept.</p>
         )}
+
+        <DeferredGuestVideos studioId={r.studioId} recording={r} policy={guestVideoPolicy(services, user)} />
+        <RefreshWhile active={r.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running") ?? false} />
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))] items-start gap-4">
           <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">

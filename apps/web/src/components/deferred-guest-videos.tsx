@@ -1,0 +1,106 @@
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState, useTransition } from "react";
+import { apiFetch, ApiRequestError } from "@/lib/client/api";
+import type { DeferredGuestVideoSummary, RecordingSummary } from "@/server/processing";
+import type { GuestVideoPolicy } from "@/server/services";
+import { outputUrl } from "./recordings";
+import { Button, Notice } from "./ui";
+
+export function guestVideoAvailability(policy: GuestVideoPolicy) {
+  if (policy.immediate) return "Original uploads can be removed immediately after processing.";
+  const days = policy.rawRetentionDays;
+  return days === null
+    ? "Guest videos are available while the original uploads are kept."
+    : `This server schedules original upload removal ${days} ${days === 1 ? "day" : "days"} after processing.`;
+}
+
+const statusLabel = {
+  available: "",
+  queued: "Queued",
+  running: "Making video",
+  ready: "Ready",
+  failed: "Failed",
+  stale: "Superseded",
+} satisfies Record<DeferredGuestVideoSummary["state"], string>;
+
+export function GuestVideoRows({
+  studioId, recordingId, guests, rawDeleted, sourceCurrent, policy, onRequest, busy = false,
+}: {
+  studioId: string;
+  recordingId: string;
+  guests: DeferredGuestVideoSummary[];
+  rawDeleted: boolean;
+  sourceCurrent: boolean;
+  policy: GuestVideoPolicy;
+  onRequest: (guestId: string, retry: boolean) => void;
+  busy?: boolean;
+}) {
+  const availability = rawDeleted ? "The original uploads were removed."
+    : !sourceCurrent ? "Guest videos will be available after the newer uploads are processed."
+      : guestVideoAvailability(policy);
+  return (
+    <>
+      <p className="pb-2 text-sm text-muted">{availability}</p>
+      <ul>
+        {guests.map((guest) => (
+          <li key={guest.guestId} className="flex flex-wrap items-center justify-between gap-2 border-t border-divider py-2.5">
+            <span className="min-w-0 break-words text-sm">{guest.name}</span>
+            <span className="flex items-center gap-2 text-sm text-muted">
+              <span role="status">{statusLabel[guest.state]}</span>
+              {guest.outputId && (
+                <a className="underline underline-offset-3" href={outputUrl(studioId, recordingId, guest.outputId)} aria-label={`Download video for ${guest.name}`}>
+                  Download
+                </a>
+              )}
+              {!rawDeleted && sourceCurrent && (guest.state === "available" || guest.state === "failed") && (
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => onRequest(guest.guestId, guest.state === "failed")}
+                  aria-label={`${guest.state === "failed" ? "Retry video for" : "Make video for"} ${guest.name}`}>
+                  {guest.state === "failed" ? "Retry" : "Make video"}
+                </Button>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+export function DeferredGuestVideos({ studioId, recording, policy }: {
+  studioId: string;
+  recording: RecordingSummary;
+  policy: GuestVideoPolicy | null;
+}) {
+  const router = useRouter();
+  const [submitting, setSubmitting] = useState(false);
+  const [refreshing, startTransition] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+  if (!policy || !recording.deferredGuestVideos?.length) return null;
+
+  async function request(guestId: string, retry: boolean) {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await apiFetch(`/studios/${studioId}/recordings/${recording.id}/guests/${guestId}/video`, {
+        body: { revision: recording.revision, retry },
+      });
+    } catch (err) {
+      setError(err instanceof ApiRequestError ? err.message : "Couldn't make the guest video. Try again.");
+    } finally {
+      startTransition(() => router.refresh());
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">
+      <h2 className="pt-3 pb-1 font-medium">Guest videos</h2>
+      {error && <Notice tone="danger">{error}</Notice>}
+      <GuestVideoRows studioId={studioId} recordingId={recording.id} guests={recording.deferredGuestVideos}
+        rawDeleted={recording.rawDeleted} sourceCurrent={recording.guestVideoSourceCurrent === true}
+        policy={policy} busy={submitting || refreshing} onRequest={(guestId, retry) => void request(guestId, retry)} />
+    </section>
+  );
+}

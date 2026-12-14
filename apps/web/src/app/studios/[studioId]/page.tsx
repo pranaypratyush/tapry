@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { DashboardShell } from "@/components/dashboard-shell";
 import { StudioView } from "@/components/studio-view";
 import { getServices } from "@/server/context";
+import { guestVideoPolicy } from "@/server/services";
 import { isApiError } from "@/server/errors";
 import { requireUser } from "@/server/page-auth";
 
@@ -43,6 +44,7 @@ export default async function StudioPage({ params }: { params: Promise<{ studioI
         solo={solo}
         brand={brand}
         can4k={can4k}
+        exportPolicy={guestVideoPolicy(services, user)}
         studios={studios.map((s) => ({ id: s.id, name: s.name, bytes: s.bytes }))}
       />
     </DashboardShell>
