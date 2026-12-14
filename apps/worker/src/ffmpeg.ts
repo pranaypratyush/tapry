@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { rm } from "node:fs/promises";
 
 export class FfmpegError extends Error {
   constructor(
@@ -50,15 +51,36 @@ export function withCancel<T>(signal: AbortSignal, work: () => Promise<T>): Prom
 export function run(
   bin: string,
   args: string[],
-  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean; watchProgress?: boolean } = {},
+  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean; watchProgress?: boolean; outputPaths?: readonly string[] } = {},
 ): Promise<string> {
   const cancel = cancelScope.getStore();
   return new Promise((resolve, reject) => {
-    if (cancel?.aborted) return reject(new CancelledError());
+    // Declared paths identify output boundaries and must be disposable files owned by this run.
+    const paths = opts.outputPaths;
+    const indices = paths?.map((path) => args.indexOf(path));
+    if (indices && (indices.length === 0 || indices.some((index, i) =>
+      index < 0 || args.lastIndexOf(paths![i]!) !== index || (i > 0 && index <= indices[i - 1]!)
+    ))) return reject(new Error("Output paths must occur once in argument order"));
+    let settled = false;
+    const rejectAfterCleanup = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      void Promise.allSettled((paths ?? []).map((path) => rm(path, { force: true }))).then((results) => {
+        const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        reject(errors.length ? new AggregateError([error, ...errors], "FFmpeg failed and output cleanup failed") : error);
+      });
+    };
+    if (cancel?.aborted) return rejectAfterCleanup(new CancelledError());
     const detached = process.platform !== "win32";
-    // Watched encodes have one output. Keep the input and decode options in their original order.
-    const commandArgs = opts.watchProgress ? [...args.slice(0, -1), "-nostats", "-progress", "pipe:2", ...args.slice(-1)] : args;
-    const child = spawn(bin, commandArgs, { detached, stdio: ["ignore", "pipe", "pipe"] });
+    const firstOutput = indices?.[0] ?? args.length - 1;
+    const commandArgs = opts.watchProgress ? [...args.slice(0, firstOutput), "-nostats", "-progress", "pipe:2", ...args.slice(firstOutput)] : args;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(bin, commandArgs, { detached, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      rejectAfterCleanup(new FfmpegError(`Could not run ${bin}: ${String(err)}`, ""));
+      return;
+    }
     const stop = () => {
       if (!detached || child.pid === undefined) {
         child.kill("SIGKILL");
@@ -81,7 +103,7 @@ export function run(
       failure = message;
       stop();
     };
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout!.on("data", (d: Buffer) => {
       if (failure || cancel?.aborted) return;
       stdoutBytes += d.length;
       if (opts.maxOutputBytes !== undefined && stdoutBytes > opts.maxOutputBytes) {
@@ -96,7 +118,7 @@ export function run(
     let latestOutputTime = 0;
     // FFmpeg is chatty and only the last lines explain a failure.
     const keepStderr = (chunk: string) => { stderr = (stderr + chunk).slice(-8000); };
-    child.stderr.on("data", (d: Buffer) => {
+    child.stderr!.on("data", (d: Buffer) => {
       const chunk = d.toString();
       if (stallMs === undefined) return keepStderr(chunk);
       const lines = (pendingLine + chunk).split("\n");
@@ -128,16 +150,17 @@ export function run(
     };
     child.on("error", (err) => {
       cleanup();
-      reject(new FfmpegError(`Could not run ${bin}: ${err.message}`, ""));
+      rejectAfterCleanup(new FfmpegError(`Could not run ${bin}: ${err.message}`, ""));
     });
     child.on("close", (code, signal) => {
       cleanup();
       if (!PROGRESS_LINE.test(pendingLine)) keepStderr(pendingLine);
       // Killed because the work was cancelled: said as that, so nothing treats it as a bad file.
-      if (cancel?.aborted) return reject(new CancelledError());
-      if (failure) return reject(new FfmpegError(failure, stderr.slice(-2000)));
-      if (code === 0) resolve(opts.stderr ? stderr : stdout);
-      else reject(new FfmpegError(`${bin} exited with ${signal ?? code}`, stderr.slice(-2000)));
+      if (cancel?.aborted) return rejectAfterCleanup(new CancelledError());
+      if (failure) return rejectAfterCleanup(new FfmpegError(failure, stderr.slice(-2000)));
+      if (code === 0) {
+        if (!settled) { settled = true; resolve(opts.stderr ? stderr : stdout); }
+      } else rejectAfterCleanup(new FfmpegError(`${bin} exited with ${signal ?? code}`, stderr.slice(-2000)));
     });
   });
 }
