@@ -221,10 +221,12 @@ describe("recording processing", () => {
 
     it("upgrades legacy pending and rendered recordings without losing track of late media", async () => {
       const trackId = await uploadTrack([Buffer.from("a")]);
+      const mediaVersionMigration = MIGRATIONS.findIndex((sql) => sql.startsWith("ALTER TABLE recordings ADD COLUMN media_version ")) + 1;
+      expect(mediaVersionMigration).toBeGreaterThan(0);
       await t.db.transaction(async (tx) => {
-        // Recreate the preceding schema on this disposable database, then seed legacy rows.
+        // Recreate the preceding media-version schema on this disposable database, then seed legacy rows.
         await tx.query("ALTER TABLE recordings DROP COLUMN media_version, DROP COLUMN scheduled_media_version, DROP COLUMN published_media_version");
-        await tx.query("DELETE FROM schema_migrations WHERE version = $1", [MIGRATIONS.length]);
+        await tx.query("DELETE FROM schema_migrations WHERE version = $1", [mediaVersionMigration]);
         await tx.query(
           `INSERT INTO recordings (id, session_id, status, processing, started_at, stopped_at, number, revision, processing_started_at, processed_at)
            SELECT legacy.id, session_id, 'stopped', 'ready', started_at, started_at + 1000, number + extra, 1,

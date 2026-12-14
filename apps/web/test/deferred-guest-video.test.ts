@@ -111,9 +111,9 @@ describe("deferred guest video", () => {
     const host = await owner();
     await schedulePurge();
     const head = storage.head.bind(storage);
-    vi.spyOn(storage, "head").mockImplementationOnce(async (key, signal) => {
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
       await enqueue(host);
-      return head(key, signal);
+      return head(key);
     });
 
     await runner().drain();
