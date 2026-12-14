@@ -175,14 +175,16 @@ export class ProcessingService {
       // Raw purge and revision publication take this same lock.
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const [recording] = await tx.query<{
-        revision: number; processed_at: Date | null; apply_filters: boolean; settings: { exportSelection?: unknown };
+        revision: number; processed_at: Date | null; raw_deleted_at: Date | null;
+        apply_filters: boolean; settings: { exportSelection?: unknown };
       }>(
-        `SELECT r.revision, r.processed_at, r.apply_filters, st.settings
+        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.apply_filters, st.settings
          FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
          WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
         [recordingId, studioId, owner.accountId],
       );
       if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
+      if (recording.raw_deleted_at) throw originalsRemoved();
       if (!recording.processed_at || recording.revision === 0 || recording.revision !== expectedRevision) {
         throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
       }

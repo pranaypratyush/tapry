@@ -731,7 +731,8 @@ export class JobRunner {
       const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
         `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 r.processing_started_at::text AS started,
-                EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running')) AS busy
+                (EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running'))
+                 OR EXISTS (SELECT 1 FROM deferred_guest_video_work w WHERE w.recording_id = r.id AND w.state IN ('queued', 'running'))) AS busy
          FROM recordings r WHERE r.id = $1`,
         [job.recording_id],
       );
