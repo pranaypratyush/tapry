@@ -177,7 +177,8 @@ type DeferredGuestVideoJob = DeferredGuestVideoWork & Omit<RecordingRow, "settin
 type DeferredGuestVideoClaim = DeferredGuestVideoJob & { claimed_at: string };
 
 const DEFERRED_WORK_KEY = "recording_id = $1 AND expected_revision = $2 AND guest_id = $3";
-const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND claimed_at = $5::timestamptz AND locked_until > clock_timestamp()`;
+const DEFERRED_WORK_OWNER = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND claimed_at = $5::timestamptz`;
+const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_OWNER} AND locked_until > clock_timestamp()`;
 
 interface RenderChunk {
   track_id: string;
@@ -917,7 +918,7 @@ export class JobRunner {
          state = CASE WHEN $6 THEN 'queued' ELSE state END,
          locked_until = CASE WHEN $6 THEN NULL ELSE locked_until END,
          run_after = CASE WHEN $6 THEN now() ELSE run_after END
-       WHERE ${DEFERRED_WORK_CLAIM}`,
+       WHERE ${DEFERRED_WORK_OWNER}`,
       [job.id, job.expected_revision, job.guest_id, job.attempts, job.claimed_at, requeue],
     );
   }
