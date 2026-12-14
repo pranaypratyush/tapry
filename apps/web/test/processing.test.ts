@@ -594,6 +594,7 @@ exec ${quote(ffmpeg)} "$@"
         expect(await track.chunks()).toEqual([]);
       });
 
+      // Both publication fences are redundant: the negative control removes both.
       it("rejects a stale worker after another attempt publishes", async () => {
         const trackId = await uploadTrack([media]);
         t.tick(2000);
@@ -677,6 +678,7 @@ exec ${quote(ffmpeg)} "$@"
         const upload = storage.uploadFrom.bind(storage);
         let attempts = 0;
         const spy = vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, type) => {
+          expect(key.startsWith("outputs/")).toBe(true);
           if (++attempts === 2) throw new Error("test output PUT failed");
           return upload(key, path, type);
         });
@@ -699,7 +701,7 @@ exec ${quote(ffmpeg)} "$@"
         expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
       }, 30000);
 
-      it("rolls back a claim interrupted before commit and completes on retry", async () => {
+      it("surfaces a claim failure and completes the still-claimable job", async () => {
         const trackId = await uploadTrack([media]);
         t.tick(2000);
         await stop();
