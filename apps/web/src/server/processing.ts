@@ -1,4 +1,4 @@
-import { studioSettings, type OwnRecordings } from "@tapry/shared";
+import { parseExportSelection, studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
 import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
 import { ApiError } from "./errors";
@@ -16,6 +16,16 @@ export const MASK_GRACE_MS = 15_000;
 export type ScheduleProcessing = (recordingId: string, tx: Queryable) => Promise<(() => void) | undefined>;
 
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
+
+interface DeferredGuestVideoWork {
+  expected_revision: number;
+  guest_id: string;
+  recipe: Pick<StudioSettings, "videoQuality" | "frameRate" | "levelLoudness"> & {
+    selection: ExportSelection;
+    applyFilters: boolean;
+  };
+  state: "queued" | "running" | "done" | "failed" | "stale";
+}
 
 const originalsRemoved = () => new ApiError(409, "originals_removed", "The original uploads were removed after the retention period, so this recording can't be processed again");
 
@@ -156,6 +166,55 @@ export class ProcessingService {
     });
     notify?.();
     return notify !== null;
+  }
+
+  /** Internal registration for a future deferred renderer. No HTTP route calls this. */
+  async enqueueDeferredGuestVideo(owner: User, studioId: string, recordingId: string, expectedRevision: number, guestId: string) {
+    if (owner.viewer || owner.apiKey) throw new ApiError(403, "forbidden", "Only studio hosts can request guest videos");
+    return this.db.transaction(async (tx) => {
+      // Raw purge and revision publication take this same lock.
+      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
+      const [recording] = await tx.query<{
+        revision: number; processed_at: Date | null; apply_filters: boolean; settings: { exportSelection?: unknown };
+      }>(
+        `SELECT r.revision, r.processed_at, r.apply_filters, st.settings
+         FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
+         WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
+        [recordingId, studioId, owner.accountId],
+      );
+      if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
+      if (!recording.processed_at || recording.revision === 0 || recording.revision !== expectedRevision) {
+        throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
+      }
+
+      const key = [recordingId, expectedRevision, guestId];
+      const [existing] = await tx.query<DeferredGuestVideoWork>(
+        `SELECT expected_revision, guest_id, recipe, state FROM deferred_guest_video_work
+         WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3`,
+        key,
+      );
+      if (existing) return existing;
+
+      const [guest] = await tx.query(
+        `SELECT 1 FROM tracks t JOIN participants p ON p.id = t.participant_id
+         WHERE t.recording_id = $1 AND t.participant_id = $2 AND t.kind = 'video' AND p.role = 'guest' LIMIT 1`,
+        [recordingId, guestId],
+      );
+      if (!guest) throw new ApiError(404, "guest_video_not_found", "Guest video not found");
+
+      const { videoQuality, frameRate, levelLoudness } = studioSettings.parse(recording.settings);
+      const recipe = {
+        selection: parseExportSelection(recording.settings.exportSelection),
+        videoQuality, frameRate, levelLoudness,
+        applyFilters: recording.apply_filters,
+      };
+      const [work] = await tx.query<DeferredGuestVideoWork>(
+        `INSERT INTO deferred_guest_video_work (recording_id, expected_revision, guest_id, recipe)
+         VALUES ($1, $2, $3, $4) RETURNING expected_revision, guest_id, recipe, state`,
+        [...key, recipe],
+      );
+      return work!;
+    });
   }
 
   private async endMaskWait(tx: Queryable, recordingId: string) {
