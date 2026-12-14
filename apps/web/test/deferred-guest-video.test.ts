@@ -753,6 +753,41 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
   });
 
+  it("refunds a graceful stop that times out without handing out a live lease", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    let entered!: () => void;
+    let release!: () => void;
+    const rendering = new Promise<void>((resolve) => { entered = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(renderRecording).mockImplementationOnce(async () => {
+      entered();
+      await blocked;
+      throw new Error("end uncooperative media work");
+    });
+    const worker = deferredRunner({ maxAttempts: 1 });
+    const draining = worker.drain();
+    await Promise.race([rendering, draining.then(() => { throw new Error("No render was started"); })]);
+
+    try {
+      await worker.shutdown();
+      expect(await t.db.query(
+        `SELECT state, attempts, locked_until > now() AS live FROM deferred_guest_video_work WHERE recording_id = $1`,
+        [t.recordingId],
+      )).toEqual([{ state: "running", attempts: 0, live: true }]);
+      await deferredRunner({ maxAttempts: 1 }).drain();
+      expect(renderRecording).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await draining;
+    }
+    await t.db.query("UPDATE deferred_guest_video_work SET locked_until = now() - interval '1 second' WHERE recording_id = $1",
+      [t.recordingId]);
+    stagedRender();
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+  });
+
   it("marks scratch with its live deferred claim and makes it reclaimable after expiry", async () => {
     await published("original video", false);
     await enqueue(await owner());
