@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
@@ -632,6 +632,38 @@ exec ${quote(ffmpeg)} "$@"
           for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
           expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
         } finally { release(); await stale; spy.mockRestore(); }
+      }, 30000);
+
+      it("cleans scratch and retries after a render write runs out of space", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        const marker = join(dir, "failed-output-path");
+        const bin = join(dir, "enospc-ffmpeg");
+        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+        writeFileSync(bin, `#!/bin/bash
+case "\${!#}" in
+  */combined.wav) printf '%s' "\${!#}" > ${quote(marker)}; printf 'partial' > "\${!#}"; echo 'No space left on device' >&2; exit 28 ;;
+esac
+exec ${quote(ffmpeg)} "$@"
+`, { mode: 0o700 });
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        await new JobRunner(t.db, storage, { ffmpeg: bin, ffprobe, maxAttempts: 2 }).drain();
+        expect(existsSync(marker)).toBe(true);
+        expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
+        expect(await published()).toEqual(old);
+        for (const output of old) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        const [retry] = await t.db.query<{ id: string; status: string; error: string }>("SELECT id, status, error FROM jobs WHERE recording_id = $1 AND attempts = 1 AND status = 'queued'", [t.recordingId]);
+        expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("No space left on device") });
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
+        await runner().drain();
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        expect(await published()).not.toEqual(old);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
       }, 30000);
 
       it("keeps the previous revision on failure and replaces it when a retry succeeds", async () => {
