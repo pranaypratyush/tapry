@@ -53,7 +53,7 @@ describe.skipIf(!endpoint)("upload API against real S3 storage", () => {
       recordingId: t.recordingId,
       kind: "video",
       mimeType: MIME,
-      startedAt: 0,
+      startedAt: t.now(),
     });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.trackId).toEqual(expect.any(String));
@@ -75,8 +75,8 @@ describe.skipIf(!endpoint)("upload API against real S3 storage", () => {
     t.call(`/sessions/${t.sessionId}/tracks/${trackId}/chunks/${seq}/commit`, {
       bytes: data.length,
       sha256: sha256(data),
-      startTs: 0,
-      endTs: 1,
+      startTs: t.now(),
+      endTs: t.now() + 1,
     });
 
   it("uploads a recording through the real recorder queue, byte for byte", async () => {
@@ -90,19 +90,29 @@ describe.skipIf(!endpoint)("upload API against real S3 storage", () => {
         headers: () => ({ authorization: `Bearer ${t.guest.token}` }),
       }),
     });
-    const track = { sessionId: t.sessionId, trackId, kind: "video" as const, mimeType: MIME, startedAt: 0 };
-    await store.putTrack(track);
-
+    const start = t.now();
+    const track = { sessionId: t.sessionId, trackId, kind: "video" as const, mimeType: MIME, startedAt: start };
     const originals = [randomBytes(3 * 1024 * 1024), randomBytes(1024 * 1024), randomBytes(17)];
-    for (const [seq, data] of originals.entries()) {
-      const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.length) as ArrayBuffer;
-      const meta: ChunkMeta = { sessionId: t.sessionId, trackId, seq, startTs: seq * 4000, endTs: (seq + 1) * 4000, bytes: data.length };
-      await store.putChunk(meta, buf);
-      queue.enqueue(meta);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await store.putTrack(track);
+      for (const [seq, data] of originals.entries()) {
+        const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.length) as ArrayBuffer;
+        const meta: ChunkMeta = { sessionId: t.sessionId, trackId, seq, startTs: start + seq * 4000, endTs: start + (seq + 1) * 4000, bytes: data.length };
+        await store.putChunk(meta, buf);
+        queue.enqueue(meta);
+      }
+      queue.finishTrack({ ...track, stoppedAt: start + 12_000, lastSeq: 2 });
+      await Promise.race([
+        queue.drain(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Upload queue did not drain: ${String(queue.progress().lastError)}`)), 15_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      queue.close();
     }
-    queue.finishTrack({ ...track, stoppedAt: 12_000, lastSeq: 2 });
-    await queue.drain();
-    queue.close();
 
     expect(queue.progress().lastError).toBeNull();
     for (const [seq, data] of originals.entries()) {
