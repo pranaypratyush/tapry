@@ -633,4 +633,14 @@ WHERE r.processing_started_at IS NOT NULL AND EXISTS (
   WHERE t.recording_id = r.id AND c.committed_at >= r.processing_started_at
 );
 `,
+  `
+CREATE TABLE deferred_guest_video_work (
+  recording_id text NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+  expected_revision integer NOT NULL CHECK (expected_revision > 0),
+  guest_id text NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+  recipe jsonb NOT NULL,
+  state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed', 'stale')),
+  PRIMARY KEY (recording_id, expected_revision, guest_id)
+);
+`,
 ];
