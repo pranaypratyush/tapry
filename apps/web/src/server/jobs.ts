@@ -940,10 +940,11 @@ export class JobRunner {
     const stages = await this.db.transaction(async (tx) => {
       // Cleanup remains available with deferred rendering disabled.
       const retired = await tx.query<Pick<DeferredGuestVideoJob, "id" | "expected_revision" | "guest_id"> & { staged_key: string }>(
-        `SELECT recording_id AS id, expected_revision, guest_id, staged_key FROM deferred_guest_video_work
-         WHERE state IN ('stale', 'failed', 'done') AND staged_key IS NOT NULL
-           AND coalesce(locked_until, '-infinity') <= clock_timestamp()
-         ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED`,
+        `SELECT w.recording_id AS id, w.expected_revision, w.guest_id, w.staged_key
+         FROM recordings r JOIN deferred_guest_video_work w ON w.recording_id = r.id
+         WHERE w.state IN ('stale', 'failed', 'done') AND w.staged_key IS NOT NULL
+           AND coalesce(w.locked_until, '-infinity') <= clock_timestamp()
+         ORDER BY w.run_after LIMIT 50 FOR UPDATE OF r, w SKIP LOCKED`,
       );
       for (const job of retired) await this.retireDeferredStage(tx, job, job.staged_key);
       return tx.query<{ storage_key: string; recording_id: string }>(
