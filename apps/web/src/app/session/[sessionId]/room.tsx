@@ -142,6 +142,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
       ticket,
       stream: ready.stream,
       clockOffsetMs: ready.clock?.offsetMs ?? 0,
+      recordingMimes: ready.recordingMimes,
       onError: (err) => {
         console.error("[recording]", err);
         setRecorderError(err instanceof Error ? err.message : String(err));

@@ -62,3 +62,17 @@ async function trial(stream: MediaStream, mimeType: string, opts: { signal?: Abo
     parts.length = 0;
   }
 }
+
+/** Qualify the separate microphone recorder as well as the camera recorder. */
+export async function sampleRecordingPaths(stream: MediaStream, opts: { signal?: AbortSignal; sampleMs?: number; preferMp4?: boolean } = {}): Promise<{ audio: string; video?: string } | null> {
+  const tracks = stream.getAudioTracks();
+  if (!tracks.length || opts.signal?.aborted) return null;
+  try {
+    const audio = await sampleRecording(new MediaStream(tracks), opts);
+    if (!audio || opts.signal?.aborted) return null;
+    if (!stream.getVideoTracks().length) return { audio: audio.mimeType };
+    const video = await sampleRecording(stream, opts);
+    if (!video || opts.signal?.aborted) return null;
+    return { audio: audio.mimeType, video: video.mimeType };
+  } catch { return null; }
+}

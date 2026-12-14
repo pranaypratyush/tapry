@@ -11,7 +11,7 @@ import { useFilterPrefs } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { useDevices, useLocalMedia, useMicLevel, useStoredState, type Devices } from "@/lib/media/hooks";
 import { sampleCameraCadence, type CameraCadence } from "@/lib/media/capture-cadence";
-import { sampleRecording } from "@/lib/media/recording-preflight";
+import { sampleRecordingPaths } from "@/lib/media/recording-preflight";
 import { isAppleWebKit } from "@/lib/client/diag";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
@@ -35,6 +35,7 @@ export interface ReadyToJoin {
   clock: ClockEstimate | null;
   /** A host who joins without being recorded: in the call and at the controls only. */
   producer?: boolean;
+  recordingMimes?: { audio: string; video?: string };
 }
 
 /**
@@ -77,13 +78,21 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
 
   const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed">("idle");
   const [sampleAttempt, setSampleAttempt] = useState(0);
+  const [recordingMimes, setRecordingMimes] = useState<{ audio: string; video?: string } | null>(null);
+  const sampledStream = useRef<MediaStream | null>(null);
   useEffect(() => {
+    sampledStream.current = null;
+    setRecordingMimes(null);
     if (!stream || status !== "live") { setRecordingSample("idle"); return; }
     const stop = new AbortController();
     setRecordingSample("testing");
     const apple = isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
-    void sampleRecording(stream, { signal: stop.signal, preferMp4: apple }).then(result => {
-      if (!stop.signal.aborted) setRecordingSample(result ? "ready" : "failed");
+    void sampleRecordingPaths(stream, { signal: stop.signal, preferMp4: apple }).then(result => {
+      if (!stop.signal.aborted) {
+        sampledStream.current = result ? stream : null;
+        setRecordingMimes(result);
+        setRecordingSample(result ? "ready" : "failed");
+      }
     });
     return () => stop.abort();
   }, [stream, status, sampleAttempt]);
@@ -122,7 +131,8 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const [producerProblem, setProducerProblem] = useState(false);
   const blocking = checks.some((c) => c.tone === "danger");
   // Waits for the clock estimate: without it this person's recording is placed by their own clock.
-  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining;
+  const sampleReady = recordingSample === "ready" && sampledStream.current === stream && !!recordingMimes;
+  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining && (sampleReady || (ticket.role === "host" && producer));
 
   async function join() {
     if (!stream) return;
@@ -144,7 +154,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer });
+    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer, ...(sampleReady && recordingMimes ? { recordingMimes } : {}) });
   }
 
   return (

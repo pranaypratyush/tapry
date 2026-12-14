@@ -203,6 +203,8 @@ export interface RecordingOptions {
   stream: MediaStream;
   /** Add to localNow() to get server time (from the green room's clock estimate). */
   clockOffsetMs: number;
+  /** MIME types actually exercised by the local preflight. */
+  recordingMimes?: { audio: string; video?: string };
   onError: (err: unknown) => void;
   /** The problem reported through onError is over: chunks flow again, or a new track took over. */
   onRecovered?: () => void;
@@ -238,7 +240,7 @@ const MAX_RESTARTS = 5;
 const RESTART_DELAY_MS = 1000;
 
 interface PlannedTrack {
-  kind: TrackKind;
+  kind: "audio" | "video";
   stream: MediaStream;
   videoBitsPerSecond?: number;
 }
@@ -423,7 +425,7 @@ export class RecordingController {
     const audio = stream.getAudioTracks().find((track) => track.readyState === "live");
     const video = stream.getVideoTracks().find((track) => track.readyState === "live");
     const plan: PlannedTrack[] = [];
-    const add = (kind: TrackKind, tracks: MediaStreamTrack[], videoBitsPerSecond?: number) => {
+    const add = (kind: "audio" | "video", tracks: MediaStreamTrack[], videoBitsPerSecond?: number) => {
       const old = previous.find((entry) => entry.kind === kind);
       const original = old?.stream.getTracks();
       if (old && original?.length === tracks.length && original.every((track) => tracks.includes(track))) {
@@ -508,7 +510,7 @@ export class RecordingController {
       stream: p.stream,
       store,
       queue,
-      mimeType: pickMimeType(p.kind, undefined, { preferMp4: applePictures() }),
+      mimeType: this.opts.recordingMimes?.[p.kind] ?? pickMimeType(p.kind, undefined, { preferMp4: applePictures() }),
       videoBitsPerSecond: p.videoBitsPerSecond,
       audioBitsPerSecond: AUDIO_BITRATE,
       // The same clock the offset was measured on (Date.now() can jump if the system clock is

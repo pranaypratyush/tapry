@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { sampleRecording } from "../src/lib/media/recording-preflight";
+import { sampleRecording, sampleRecordingPaths } from "../src/lib/media/recording-preflight";
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -84,4 +84,28 @@ it("times out a recorder that never finishes stopping", async () => {
   await vi.advanceTimersByTimeAsync(4000);
   expect(await pending).toBeNull();
   expect(stopped).toHaveBeenCalledOnce();
+});
+
+
+it("samples audio independently and also samples the video recorder when a camera is present", async () => {
+  vi.useFakeTimers();
+  const audio = { kind: "audio" }, video = { kind: "video" };
+  class Stream {
+    constructor(private tracks: Array<{ kind: string }>) {}
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+  }
+  const paths: string[] = [];
+  class Recorder extends EventTarget {
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus" || type === "video/webm;codecs=vp9,opus"; }
+    state = "inactive";
+    constructor(stream: Stream, opts: { mimeType: string }) { super(); paths.push(`${stream.getVideoTracks().length}:${opts.mimeType}`); }
+    start() { this.state = "recording"; }
+    stop() { this.state = "inactive"; const event = new Event("dataavailable") as Event & { data: Blob }; event.data = new Blob(["data"]); this.dispatchEvent(event); this.dispatchEvent(new Event("stop")); }
+  }
+  vi.stubGlobal("MediaStream", Stream); vi.stubGlobal("MediaRecorder", Recorder);
+  const pending = sampleRecordingPaths(new Stream([audio, video]) as unknown as MediaStream, { sampleMs: 500 });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await pending).toEqual({ audio: "audio/webm;codecs=opus", video: "video/webm;codecs=vp9,opus" });
+  expect(paths).toEqual(["0:audio/webm;codecs=opus", "1:video/webm;codecs=vp9,opus"]);
 });
