@@ -728,7 +728,7 @@ describe("deferred guest video", () => {
     expect((await outputs()).every((file) => storage.objects.has(file.storage_key))).toBe(true);
   });
 
-  it("hands back a gracefully interrupted guest render without charging an attempt", async () => {
+  it.each([false, true])("hands back a gracefully interrupted guest render without charging an attempt (expired: %s)", async (expired) => {
     await published("original video", false);
     await enqueue(await owner());
     let entered!: () => void;
@@ -743,6 +743,10 @@ describe("deferred guest video", () => {
     const worker = deferredRunner({ maxAttempts: 1 });
     const draining = worker.drain();
     await Promise.race([rendering, draining.then(() => { throw new Error("No render was started"); })]);
+    if (expired) {
+      await t.db.query("UPDATE deferred_guest_video_work SET locked_until = now() - interval '1 second' WHERE recording_id = $1",
+        [t.recordingId]);
+    }
     await worker.shutdown();
     await draining;
 
