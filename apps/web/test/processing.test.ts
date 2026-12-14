@@ -169,7 +169,7 @@ describe("recording processing", () => {
     const cookie = [...t.hostBrowser.jar].map(([k, v]) => `${k}=${v}`).join("; ");
     const zip = await t.fetchFor()(`https://app.test/api/studios/${t.studio.id}/recordings/${t.recordingId}/zip`, { headers: { host: "app.test", cookie } });
     expect(zip.status).toBe(200);
-    await zip.body?.cancel();
+    expect((await zip.arrayBuffer()).byteLength).toBeGreaterThan(0);
     expect(storage.objects.get(key)?.data.toString()).toBe("published audio");
   });
 
