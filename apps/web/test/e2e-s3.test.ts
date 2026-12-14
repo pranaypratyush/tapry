@@ -55,6 +55,9 @@ describe.skipIf(!endpoint)("upload API against real S3 storage", () => {
       mimeType: MIME,
       startedAt: 0,
     });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.trackId).toEqual(expect.any(String));
+    expect(res.body.trackId.length).toBeGreaterThan(0);
     return res.body.trackId as string;
   };
 
