@@ -327,6 +327,19 @@ describe("deferred guest video", () => {
     stagedRender();
     await deferredRunner({ maxAttempts: 1 }).drain();
     expect(await work()).toEqual([{ ...failed, state: "done" }]);
+    expect((await expectOk(t.hostBrowser.get("/activity"))).body.activity)
+      .toContainEqual(expect.objectContaining({ action: "Requested a guest video" }));
+  });
+
+  it("refuses deferred requests while newer uploads are outside the published revision", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await published("original video", false);
+    await t.db.query("UPDATE recordings SET media_version = media_version + 1 WHERE id = $1", [t.recordingId]);
+
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 }))
+      .toMatchObject({ status: 409, body: { error: "revision_changed" } });
+    expect(await work()).toEqual([]);
   });
 
   const schedulePurge = () => t.db.query(
