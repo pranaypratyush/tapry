@@ -49,6 +49,7 @@ export function getServices(): Promise<Services> {
     const svc = createServices(db, storage, {
       auth: { allowSignup: config.allowSignup, setupToken: config.setupToken },
       deferredGuestVideo: config.worker.deferredGuestVideo,
+      rawRetentionMs: config.worker.rawRetentionMs,
       hub: (shared.hub ??= new LiveHub()),
       call: config.call,
       guestPromoUrl: config.guestPromoUrl,

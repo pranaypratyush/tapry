@@ -68,7 +68,7 @@ type Handler = (req: Request, params: Params) => Promise<Response>;
 export const SESSION_COOKIE = "ot_session";
 const SESSION_MAX_AGE_S = 30 * 24 * 60 * 60;
 const SSE_PING_MS = 15_000;
-const deferredGuestVideoBody = z.strictObject({ revision: z.number().int().min(1).max(2_147_483_647) });
+const deferredGuestVideoBody = z.strictObject({ revision: z.number().int().min(1).max(2_147_483_647), retry: z.boolean().optional() });
 
 /**
  * Every API endpoint as a plain (Request, params) → Response function.
@@ -236,10 +236,10 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       return json(202, { queued: true });
     }, { log: "Processed a recording again", keys: true }),
     requestDeferredGuestVideo: asUser(async (svc, user, req, params) => {
-      const { revision } = await parseBody(req, deferredGuestVideoBody);
-      const work = await svc.processing.enqueueDeferredGuestVideo(user, params.studioId!, params.recordingId!, revision, params.guestId!);
+      const { revision, retry } = await parseBody(req, deferredGuestVideoBody);
+      const work = await svc.processing.enqueueDeferredGuestVideo(user, params.studioId!, params.recordingId!, revision, params.guestId!, retry);
       return json(202, { revision: work.expected_revision, guestId: work.guest_id, state: work.state });
-    }, { enabled: (svc) => svc.deferredGuestVideo }),
+    }, { enabled: (svc) => svc.deferredGuestVideo, log: "Requested a guest video" }),
     /** Stop making this recording's files or transcript. The uploads stay; it can be processed again. */
     cancelProcessing: asUser(async (svc, user, _req, params) => {
       await svc.processing.cancelProcessing(user, params.studioId!, params.recordingId!);

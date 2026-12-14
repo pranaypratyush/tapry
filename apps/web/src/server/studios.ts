@@ -2,6 +2,7 @@ import { avatarUrl } from "./avatars";
 import {
   consentTextFor,
   type GuestLocale,
+  type ExportSelection,
   studioSettings,
   type createStudioBody,
   type joinBody,
@@ -61,7 +62,19 @@ export class StudioService {
     private storageTargetFor: (tx: Queryable, ownerId: string) => Promise<string | null> = async () => null,
     /** Whether this account's studios may record in 4K (its plan, on Tapry Cloud). */
     private allows4k: (accountId: string) => Promise<boolean> = async () => true,
+    private exportPolicy: { enabled: boolean; rawRetentionMs?: number } = { enabled: false },
   ) {}
+
+  private checkExportSelection(owner: User, selection: ExportSelection | undefined) {
+    if (selection?.mode !== "combined-first") return;
+    if (!this.exportPolicy.enabled) throw new ApiError(409, "deferred_guest_video_disabled", "Combined-first export is off on this server.");
+    if (owner.id !== owner.accountId || owner.viewer || owner.apiKey) {
+      throw new ApiError(403, "forbidden", "Only the studio owner can choose combined-first export.");
+    }
+    if (this.exportPolicy.rawRetentionMs === 0) {
+      throw new ApiError(409, "immediate_raw_purge", "Combined-first export needs original uploads to be kept after processing.");
+    }
+  }
 
   /** Choosing 4K needs a plan that has it. Only asked when the setting is being turned on. */
   private async check4k(accountId: string, settings: StudioSettings, before?: StudioSettings) {
@@ -80,6 +93,7 @@ export class StudioService {
   }
 
   async create(owner: User, body: z.infer<typeof createStudioBody>): Promise<Studio> {
+    this.checkExportSelection(owner, body.settings?.exportSelection);
     const settings = studioSettings.parse(body.settings ?? {});
     await this.check4k(owner.accountId, settings);
     const [row] = await this.db.query<StudioRow>(
@@ -141,6 +155,7 @@ export class StudioService {
 
   async update(owner: User, studioId: string, body: z.infer<typeof updateStudioBody>): Promise<Studio> {
     const current = await this.owned(owner, studioId);
+    this.checkExportSelection(owner, body.settings?.exportSelection);
     const settings = studioSettings.parse({ ...current.settings, ...body.settings });
     await this.check4k(owner.accountId, settings, studioSettings.parse(current.settings));
     const [row] = await this.db.query<StudioRow>(

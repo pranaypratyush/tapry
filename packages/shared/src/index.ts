@@ -196,7 +196,20 @@ export const ffmpegFrameRate = (rate: FrameRate) => (rate === "29.97" ? "30000/1
 /** The most guests a studio can have besides the host. */
 export const MAX_GUESTS = 9;
 
+/** Versioned export policy; a missing legacy selection means the existing full output set. */
+export const exportSelection = z.strictObject({
+  version: z.literal(1),
+  mode: z.enum(["full", "combined-first"]),
+});
+export type ExportSelection = z.infer<typeof exportSelection>;
+
+/** Validate stored or requested selections without silently accepting a future recipe version. */
+export function parseExportSelection(value: unknown): ExportSelection {
+  return exportSelection.parse(value === undefined ? { version: 1, mode: "full" } : value);
+}
+
 const settingsFields = {
+  exportSelection,
   videoQuality: z.enum(VIDEO_QUALITIES),
   frameRate: z.enum(FRAME_RATES),
   /** Delete each recording this many days after its files are ready. Null: keep until someone deletes it. */
@@ -221,20 +234,9 @@ const settingsFields = {
   consentText: z.string().trim().max(4000),
 };
 
-/** Versioned export policy; a missing legacy selection means the existing full output set. */
-export const exportSelection = z.strictObject({
-  version: z.literal(1),
-  mode: z.enum(["full", "combined-first"]),
-});
-export type ExportSelection = z.infer<typeof exportSelection>;
-
-/** Validate stored or requested selections without silently accepting a future recipe version. */
-export function parseExportSelection(value: unknown): ExportSelection {
-  return exportSelection.parse(value === undefined ? { version: 1, mode: "full" } : value);
-}
-
 /** Full settings, with defaults filled in. */
 export const studioSettings = z.object({
+  exportSelection: exportSelection.optional(),
   videoQuality: settingsFields.videoQuality.default("1080p"),
   maxGuests: settingsFields.maxGuests.default(3),
   echoCancellation: settingsFields.echoCancellation.default(true),

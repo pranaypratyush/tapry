@@ -44,7 +44,7 @@ import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
 import { NOTES_ERROR_TEXT, NOTES_FILE, NOTES_MAX_CHARS, NotesError, notesModelFor, notesModels, queueNotes, type NotesConfig, type NotesModel } from "./notes";
-import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type RecordingProgress } from "./processing";
+import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type QueuedExportRecipe, type RecordingProgress } from "./processing";
 import { sendDueRecaps, sweepRecaps, type RecapMail } from "./recap";
 import { probeStorage } from "./storage-probe";
 import { APP_VERSION, freeBytes, gatherWorkerInfo, type WorkerInfo } from "./worker-info";
@@ -705,10 +705,12 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
       const [owned] = await tx.query("SELECT id FROM jobs WHERE id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz FOR UPDATE", [job.id, job.attempts, job.locked_until]);
       if (!owned) return null;
-      const [row] = await tx.query<{ started_at: string; media_version: number; apply_filters: boolean }>(
+      const [row] = await tx.query<{
+        started_at: string; media_version: number; apply_filters: boolean; queued_export_recipe: QueuedExportRecipe | null;
+      }>(
         `UPDATE recordings SET processing = 'processing', processing_started_at = clock_timestamp(), progress = NULL,
                                rerun_requested = false, scheduled_media_version = media_version
-         WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version, apply_filters`,
+         WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version, apply_filters, queued_export_recipe`,
         [recordingId],
       );
       if (!row) {
@@ -716,7 +718,12 @@ export class JobRunner {
         await tx.query("UPDATE recordings SET processing = CASE WHEN revision > 0 THEN 'ready' ELSE 'failed' END, progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
         return null;
       }
-      return { ...row, ...await this.readRenderInputs(tx, recordingId) };
+      const queuedRecipe = this.opts.deferredGuestVideo ? row.queued_export_recipe : null;
+      const applyFilters = queuedRecipe?.applyFilters ?? row.apply_filters;
+      return {
+        ...row, apply_filters: applyFilters, queued_export_recipe: queuedRecipe,
+        ...await this.readRenderInputs(tx, recordingId, undefined, applyFilters),
+      };
     }));
   }
 
@@ -1052,7 +1059,7 @@ export class JobRunner {
     const ownsJob = "id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz";
     const done = (db: Queryable, error: string | null = null) =>
       db.query(`UPDATE jobs SET status = 'done', finished_at = now(), error = $4 WHERE ${ownsJob}`, [...claim(), error]);
-    type TrackEvidence = { id: string; status: string; recent: boolean; output_id: string | null; storage_key: string | null; bytes: number | null };
+    type TrackEvidence = { id: string; participant_id: string; kind: string; status: string; recent: boolean; output_id: string | null; storage_key: string | null; bytes: number | null };
     const requeue = (tx: Queryable) =>
       tx.query(`UPDATE jobs SET status = 'queued', attempts = 0, locked_until = NULL, run_after = now() + interval '1 hour' WHERE ${ownsJob}`, claim());
     const readPublication = async (tx: Queryable, before?: { started: string; tracks: TrackEvidence[] }) => {
@@ -1060,9 +1067,9 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
       const [owned] = await tx.query(`SELECT id FROM jobs WHERE ${ownsJob} AND locked_until > clock_timestamp() FOR UPDATE`, claim());
       if (!owned) return;
-      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; busy: boolean }>(
+      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null; busy: boolean }>(
         `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
-                r.processing_started_at::text AS started,
+                r.processing_started_at::text AS started, r.published_guest_video_recipe,
                 (EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running'))
                  OR EXISTS (
                    SELECT 1 FROM deferred_guest_video_work w WHERE w.recording_id = r.id
@@ -1083,7 +1090,7 @@ export class JobRunner {
       if (row.processing !== "ready" || row.revision === 0 || !row.processed_at || row.processing_error || row.media_version !== row.published_media_version) return void (await done(tx, "kept: not fully processed"));
 
       const tracks = await tx.query<TrackEvidence>(
-        `SELECT t.id, t.status,
+        `SELECT t.id, t.participant_id, t.kind, t.status,
                 EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id AND c.committed_at >= $2::timestamptz) AS recent,
                 o.id AS output_id, o.storage_key, o.bytes
          FROM tracks t LEFT JOIN LATERAL (
@@ -1097,8 +1104,13 @@ export class JobRunner {
       }
       // A track the files lack exists only in its upload.
       if (row.skipped_tracks.length > 0) return void (await done(tx, "kept: some tracks couldn't be read"));
-      if (!row.started || tracks.length === 0 ||
-          tracks.some((track) => track.status === "recording" || track.recent || !track.output_id || !track.storage_key || (track.bytes ?? 0) <= 0)) {
+      const recipe = row.published_guest_video_recipe;
+      const deferred = new Set(recipe?.selection.mode === "combined-first" ? recipe.deferredGuestIds : []);
+      if (!row.started || tracks.length === 0 || tracks.some((track) => {
+        if (track.status === "recording" || track.recent) return true;
+        if (!track.output_id && track.kind === "video" && deferred.has(track.participant_id)) return false;
+        return !track.output_id || !track.storage_key || (track.bytes ?? 0) <= 0;
+      })) {
         return void (await done(tx, "kept: track inclusion is not verified"));
       }
 
@@ -1107,7 +1119,7 @@ export class JobRunner {
          WHERE recording_id = $1 AND kind IN ('audio', 'video', 'screen', 'combined') ORDER BY id`,
         [job.recording_id],
       );
-      if (!hasRequiredExports(files)) return void (await done(tx, "kept: required exports were not published"));
+      if (!hasRequiredExports(files, deferred.size > 0)) return void (await done(tx, "kept: required exports were not published"));
       return { row, files, started: row.started, tracks };
     };
     try {
@@ -1185,9 +1197,10 @@ export class JobRunner {
   }
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow, render: NonNullable<Awaited<ReturnType<JobRunner["startProcessing"]>>>) {
-    const { outputs, skipped, filtersFailed, settings } = await this.render(rec, work, render);
+    const { outputs, skipped, filtersFailed, settings, selection, deferredGuestIds } = await this.render(rec, work, render);
     const recipe: DeferredGuestVideoWork["recipe"] = {
-      selection: parseExportSelection(undefined),
+      selection,
+      ...(selection.mode === "combined-first" && { deferredGuestIds }),
       videoQuality: settings.videoQuality,
       frameRate: settings.frameRate,
       levelLoudness: settings.levelLoudness,
@@ -1615,10 +1628,12 @@ export class JobRunner {
     await this.storage.delete(keys).catch((err) => console.error("[worker] could not remove replaced files:", String(err)));
   }
 
-  private async readRenderInputs(tx: Queryable, recordingId: string, guest?: { id: string; applyFilters: boolean }) {
-    const params = [recordingId, guest?.id ?? null, guest?.applyFilters ?? null];
-    const tracks = await tx.query<{ id: string; participant_id: string; display_name: string; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown; missing_count: number }>(
-      `SELECT t.id, t.participant_id, p.display_name, t.kind, t.started_at, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count,
+  private async readRenderInputs(
+    tx: Queryable, recordingId: string, guest?: { id: string; applyFilters: boolean }, applyFilters = guest?.applyFilters,
+  ) {
+    const params = [recordingId, guest?.id ?? null, applyFilters ?? null];
+    const tracks = await tx.query<{ id: string; participant_id: string; display_name: string; role: "host" | "guest"; kind: "audio" | "video" | "screen"; started_at: number; filters: unknown; missing_count: number }>(
+      `SELECT t.id, t.participant_id, p.display_name, p.role, t.kind, t.started_at, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count,
               CASE WHEN coalesce($3::boolean, r.apply_filters) THEN t.filters END AS filters
        FROM tracks t JOIN recordings r ON r.id = t.recording_id JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask'
@@ -1770,10 +1785,15 @@ export class JobRunner {
     return { inputs, lastEnd, collectedMasks };
   }
 
-  private async render(rec: RecordingRow, work: string, source: Awaited<ReturnType<JobRunner["readRenderInputs"]>>) {
+  private async render(rec: RecordingRow, work: string, source: Awaited<ReturnType<JobRunner["readRenderInputs"]>> & {
+    queued_export_recipe: QueuedExportRecipe | null;
+  }) {
     const { inputs, lastEnd, collectedMasks } = await this.collectRenderInputs(rec, work, source, true);
     const { tracks } = source;
-    const settings = studioSettings.parse(rec.settings);
+    const settings = studioSettings.parse(source.queued_export_recipe?.settings ?? rec.settings);
+    const selection = parseExportSelection(
+      this.opts.rawRetentionMs !== 0 && source.queued_export_recipe ? settings.exportSelection : undefined,
+    );
     const skipped: Array<{ name: string; kind: "audio" | "video" | "screen" }> = [];
     // A camera or microphone track that was started and finished with nothing in it (a recorder
     // that never produced a piece: seen from Safari on a recording of a second or two). Left
@@ -1823,9 +1843,18 @@ export class JobRunner {
     await Promise.all([...new Set([...inputs.map((t) => t.rawPath), ...[...collectedMasks.values()].filter((m): m is MaskInput => m !== null).map((m) => m.rawPath)])].map((path) => rm(path, { force: true })));
 
 
+    const guestIds = new Set(tracks.filter((track) => track.role === "guest").map((track) => track.participant_id));
+    const deferredGuestIds = new Set<string>();
+    // The compositor currently needs temporary per-person camera renders. Keep those
+    // inputs in scratch and leave the published guest MP4 to the deferred worker.
+    const publish = files.filter((file) => {
+      if (selection.mode !== "combined-first" || file.kind !== "video" || !file.participantId || !guestIds.has(file.participantId)) return true;
+      deferredGuestIds.add(file.participantId);
+      return false;
+    });
     const uploaded = [];
-    for (const [i, f] of files.entries()) {
-      await this.progress(rec, { stage: "saving", done: i, total: files.length, current: null });
+    for (const [i, f] of publish.entries()) {
+      await this.progress(rec, { stage: "saving", done: i, total: publish.length, current: null });
       const id = newId("out");
       const ext = f.path.split(".").pop();
       const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
@@ -1833,21 +1862,21 @@ export class JobRunner {
       const bytes = await this.storage.uploadFrom(key, f.path, f.contentType, currentCancelSignal());
       if (bytes <= 0) throw new Error("Rendered export is empty");
       uploaded.push({ ...f, id, key, bytes });
-      if (!files.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
+      if (!publish.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
     }
     for (const kind of ["audio", "video"] as const) {
       const count = filtersFailed.filter((f) => f.kind === kind).length;
       if (count) console.error(`[worker] filters couldn't be applied in ${rec.id}: ${count} ${kind} file(s) left as recorded`);
     }
-    return { outputs: uploaded, skipped, filtersFailed, settings };
+    return { outputs: uploaded, skipped, filtersFailed, settings, selection, deferredGuestIds: [...deferredGuestIds] };
   }
 }
 
 /** The combined file follows the rendered tracks; a studio's current settings may have changed. */
-function hasRequiredExports(files: ReadonlyArray<{ kind: string; contentType: string }>): boolean {
+function hasRequiredExports(files: ReadonlyArray<{ kind: string; contentType: string }>, hasDeferredVideo = false): boolean {
   const combined = files.filter((file) => file.kind === "combined");
   if (combined.length !== 1) return false;
-  if (files.some((file) => file.kind === "video" || file.kind === "screen")) {
+  if (hasDeferredVideo || files.some((file) => file.kind === "video" || file.kind === "screen")) {
     return combined[0]!.contentType === "video/mp4";
   }
   return files.some((file) => file.kind === "audio") && ["audio/wav", "audio/flac"].includes(combined[0]!.contentType);

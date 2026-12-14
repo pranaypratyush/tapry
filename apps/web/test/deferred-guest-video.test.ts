@@ -107,9 +107,10 @@ describe("deferred guest video", () => {
   });
 
   it("returns the saved recipe when the same work is requested after settings change", async () => {
-    const savedRecipe = {
+    const savedRecipe: DeferredGuestVideoWork["recipe"] = {
       selection: { version: 1, mode: "combined-first" }, videoQuality: "720p", frameRate: "24", levelLoudness: false, applyFilters: true,
-    } as const;
+      deferredGuestIds: [t.guest.participantId],
+    };
     await published(undefined, false, savedRecipe);
     const host = await owner();
     const first = await enqueue(host);

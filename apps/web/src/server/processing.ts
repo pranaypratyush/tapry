@@ -23,8 +23,21 @@ export interface DeferredGuestVideoWork {
   recipe: Pick<StudioSettings, "videoQuality" | "frameRate" | "levelLoudness"> & {
     selection: ExportSelection;
     applyFilters: boolean;
+    deferredGuestIds?: string[];
   };
   state: "queued" | "running" | "done" | "failed" | "stale";
+}
+
+export interface QueuedExportRecipe {
+  settings: unknown;
+  applyFilters: boolean;
+}
+
+export interface DeferredGuestVideoSummary {
+  guestId: string;
+  name: string;
+  state: "available" | "queued" | "running" | "ready" | "failed" | "stale";
+  outputId?: string;
 }
 
 const originalsRemoved = () => new ApiError(409, "originals_removed", "The original uploads were removed after the retention period, so this recording can't be processed again");
@@ -50,6 +63,9 @@ export interface RecordingSummary {
   skippedTracks: Array<{ name: string; kind: "audio" | "video" | "screen" }>;
   /** Which set of files this is: 1 for the first, one more each time they are made again. 0: none yet. */
   revision: number;
+  deferredGuestVideos?: DeferredGuestVideoSummary[];
+  /** Whether the current uploads match the revision that can serve deferred work. */
+  guestVideoSourceCurrent?: boolean;
   /** off: transcription not configured on this server. */
   transcript: "off" | "queued" | "processing" | "ready" | "failed";
   /** AI notes (written from the transcript). off: none asked for, or not turned on. */
@@ -114,6 +130,7 @@ export class ProcessingService {
     private onChange: (sessionId: string) => void = () => {},
     /** How long processing waits for a mask that is still uploading once everything else is in. */
     private maskGraceMs = MASK_GRACE_MS,
+    private deferredGuestVideo = false,
   ) {}
 
   /**
@@ -162,14 +179,14 @@ export class ProcessingService {
       );
       if (!recording || recording.raw_deleted_at) return null;
       if (recording.deleted_at) return undefined;
-      return this.enqueueIn(tx, recordingId, recording.session_id, 0, opts.rerunIfRunning ?? false);
+      return this.enqueueIn(tx, recordingId, recording.session_id, 0, opts.rerunIfRunning ?? false, true);
     });
     notify?.();
     return notify !== null;
   }
 
   /** Register work against the host's published revision. */
-  async enqueueDeferredGuestVideo(owner: User, studioId: string, recordingId: string, expectedRevision: number, guestId: string) {
+  async enqueueDeferredGuestVideo(owner: User, studioId: string, recordingId: string, expectedRevision: number, guestId: string, retry = false) {
     if (owner.viewer || owner.apiKey || owner.id !== owner.accountId) {
       throw new ApiError(403, "forbidden", "Only the studio owner can request guest videos");
     }
@@ -177,17 +194,18 @@ export class ProcessingService {
       // Raw purge and revision publication take this same lock.
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const [recording] = await tx.query<{
-        revision: number; processed_at: Date | null; raw_deleted_at: Date | null;
+        revision: number; processed_at: Date | null; raw_deleted_at: Date | null; source_current: boolean;
         published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
       }>(
-        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe
+        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe,
+                r.media_version = r.published_media_version AS source_current
          FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
          WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
         [recordingId, studioId, owner.accountId],
       );
       if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
       if (recording.raw_deleted_at) throw originalsRemoved();
-      if (!recording.processed_at || recording.revision === 0 || recording.revision !== expectedRevision) {
+      if (!recording.processed_at || recording.revision === 0 || recording.revision !== expectedRevision || !recording.source_current) {
         throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
       }
 
@@ -201,14 +219,25 @@ export class ProcessingService {
          WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3`,
         key,
       );
-      if (existing) return existing;
+      if (existing) {
+        if (!retry || existing.state !== "failed") return existing;
+        const [requeued] = await tx.query<DeferredGuestVideoWork>(
+          `UPDATE deferred_guest_video_work SET state = 'queued', attempts = 0, locked_until = NULL, run_after = now()
+           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state = 'failed'
+           RETURNING expected_revision, guest_id, recipe, state`,
+          key,
+        );
+        return requeued ?? existing;
+      }
 
       const [guest] = await tx.query(
         `SELECT 1 FROM tracks t JOIN participants p ON p.id = t.participant_id
          WHERE t.recording_id = $1 AND t.participant_id = $2 AND t.kind = 'video' AND p.role = 'guest' LIMIT 1`,
         [recordingId, guestId],
       );
-      if (!guest) throw new ApiError(404, "guest_video_not_found", "Guest video not found");
+      if (!guest || (recipe.selection.mode === "combined-first" && !recipe.deferredGuestIds?.includes(guestId))) {
+        throw new ApiError(404, "guest_video_not_found", "Guest video not found");
+      }
 
       const [work] = await tx.query<DeferredGuestVideoWork>(
         `INSERT INTO deferred_guest_video_work (recording_id, expected_revision, guest_id, recipe)
@@ -230,12 +259,26 @@ export class ProcessingService {
     return rows.length > 0;
   }
 
-  private async enqueueIn(tx: Queryable, recordingId: string, sessionId: string, delayMs: number, rerunIfRunning: boolean) {
+  private async enqueueIn(tx: Queryable, recordingId: string, sessionId: string, delayMs: number, rerunIfRunning: boolean, explicit = false) {
     const inserted = await tx.query(
       `INSERT INTO jobs (id, type, recording_id, run_after) VALUES ($1, 'process_recording', $2, now() + make_interval(secs => $3))
        ON CONFLICT (recording_id, type) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id`,
       [newId("job"), recordingId, delayMs / 1000],
     );
+    if (this.deferredGuestVideo) {
+      await tx.query(
+        `UPDATE recordings r SET queued_export_recipe = jsonb_build_object(
+           'settings', CASE WHEN NOT $2 AND r.revision > 0 THEN st.settings || jsonb_build_object(
+             'exportSelection', coalesce(r.published_guest_video_recipe->'selection', '{"version":1,"mode":"full"}'::jsonb)
+           ) ELSE st.settings END,
+           'applyFilters', r.apply_filters
+         )
+         FROM sessions s JOIN studios st ON st.id = s.studio_id
+         WHERE r.id = $1 AND r.session_id = s.id AND ($2 OR r.queued_export_recipe IS NULL)
+           AND ($3 OR EXISTS (SELECT 1 FROM jobs WHERE recording_id = r.id AND type = 'process_recording' AND status = 'queued'))`,
+        [recordingId, explicit, inserted.length > 0 || rerunIfRunning],
+      );
+    }
     if (inserted.length === 0) {
       if (delayMs === 0) await this.endMaskWait(tx, recordingId);
       if (rerunIfRunning) {
@@ -361,12 +404,15 @@ export class ProcessingService {
       apply_filters: boolean;
       has_filters: boolean;
       filters_failed: RecordingSummary["filtersFailed"];
+      published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
+      source_current: boolean;
     }>(
       `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
               r.uploaded_at, r.processing_started_at, r.processed_at, r.transcribed_at, r.progress,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask') AS tracks,
               (SELECT count(*)::int FROM tracks t WHERE t.recording_id = r.id AND t.kind <> 'mask' AND t.status = 'recording') AS incomplete,
-              r.apply_filters, r.filters_failed, (EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = r.id AND t.filters IS NOT NULL)
+              r.apply_filters, r.filters_failed, r.published_guest_video_recipe,
+              r.media_version = r.published_media_version AS source_current, (EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = r.id AND t.filters IS NOT NULL)
                 OR EXISTS (SELECT 1 FROM filter_changes f WHERE f.recording_id = r.id AND f.filters IS NOT NULL)) AS has_filters,
               ${RECORDING_BYTES} AS bytes
        FROM recordings r
@@ -382,12 +428,13 @@ export class ProcessingService {
     const outputs = await this.db.query<{
       id: string;
       recording_id: string;
+      participant_id: string | null;
       kind: RecordingSummary["outputs"][number]["kind"];
       file_name: string;
       bytes: number;
       duration_ms: number | null;
     }>(
-      `SELECT o.id, o.recording_id, o.kind, o.file_name, o.bytes, o.duration_ms
+      `SELECT o.id, o.recording_id, o.participant_id, o.kind, o.file_name, o.bytes, o.duration_ms
        FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
        WHERE o.recording_id = ANY($1::text[])
        ORDER BY (o.kind = 'combined') DESC, (o.kind IN ('transcript', 'notes')), p.created_at, o.kind, ${ORIGINAL_LAST}, o.file_name`,
@@ -414,6 +461,16 @@ export class ProcessingService {
        ORDER BY (p.role = 'host') DESC, p.created_at`,
       [rows.map((r) => r.id)],
     );
+    const deferredIds = this.deferredGuestVideo && owner.id === owner.accountId && !owner.viewer && !owner.apiKey
+      ? rows.filter((r) => r.published_guest_video_recipe?.selection.mode === "combined-first" &&
+          r.published_guest_video_recipe.deferredGuestIds?.length).map((r) => r.id)
+      : [];
+    const deferredWork = deferredIds.length ? await this.db.query<{
+      recording_id: string; expected_revision: number; guest_id: string; state: DeferredGuestVideoWork["state"];
+    }>(
+      "SELECT recording_id, expected_revision, guest_id, state FROM deferred_guest_video_work WHERE recording_id = ANY($1::text[])",
+      [deferredIds],
+    ) : [];
     return rows.map((r) => ({
       id: r.id,
       studioId: r.studio_id,
@@ -441,6 +498,20 @@ export class ProcessingService {
       processingError: r.processing_error,
       skippedTracks: r.skipped_tracks,
       revision: r.revision,
+      ...(deferredIds.includes(r.id) && {
+        guestVideoSourceCurrent: r.source_current,
+        deferredGuestVideos: people
+          .filter((p) => p.recording_id === r.id && r.published_guest_video_recipe!.deferredGuestIds!.includes(p.participant_id))
+          .map((p): DeferredGuestVideoSummary => {
+            const output = outputs.find((o) => o.recording_id === r.id && o.participant_id === p.participant_id && o.kind === "video");
+            const state = deferredWork.find((w) => w.recording_id === r.id && w.expected_revision === r.revision && w.guest_id === p.participant_id)?.state;
+            return {
+              guestId: p.participant_id, name: p.display_name,
+              state: output ? "ready" : state === "done" ? "stale" : state ?? "available",
+              ...(output && { outputId: output.id }),
+            };
+          }),
+      }),
       transcript: r.transcript,
       notes: r.notes,
       notesError: r.notes_error,
