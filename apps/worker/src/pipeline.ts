@@ -1,4 +1,5 @@
-import { detectSpeech, speakerShots, type Interval } from "./speaker.js";
+import { combinedOverlays } from "./combined-visibility.js";
+import { detectSpeech, speakerShots, type Interval, type Shot } from "./speaker.js";
 import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -198,6 +199,40 @@ export async function concatChunks(chunkPaths: string[], outPath: string) {
 
 const sec = (ms: number) => (ms / 1000).toFixed(3);
 
+interface VideoAlignment {
+  fps: string;
+  end: "clone" | "black";
+  blackFromMs?: number;
+}
+
+interface SourceAlignmentPlan {
+  trimMs: number;
+  padMs: number;
+  audioClock: "samples" | "timestamps";
+  video: VideoAlignment | null;
+}
+
+/** Timing of one source on the recording timeline, before building FFmpeg filters. */
+export function planSourceAlignment(
+  track: Pick<TrackInput, "kind" | "offsetMs" | "hasGaps" | "endOffsetMs">,
+  multi: boolean,
+  fps: string,
+): SourceAlignmentPlan {
+  const { kind, offsetMs, hasGaps, endOffsetMs } = track;
+  const blackFromMs = kind === "screen" && endOffsetMs !== undefined ? Math.max(0, endOffsetMs) : undefined;
+  return {
+    trimMs: Math.max(0, Math.round(-offsetMs)),
+    padMs: Math.max(0, Math.round(offsetMs)),
+    audioClock: hasGaps ? "timestamps" : "samples",
+    video: kind === "audio" ? null : {
+      fps,
+      // Hold sparse screen frames through the last chunk's time, then black out the picture.
+      end: multi && kind !== "screen" ? "black" : "clone",
+      ...(blackFromMs !== undefined ? { blackFromMs } : {}),
+    },
+  };
+}
+
 /**
  * Filters that put a track on the recording's timeline: a late start is padded with
  * silence / black, an early start (clock error) is trimmed, the end is padded so -t can
@@ -212,28 +247,32 @@ export function alignmentFilters(
   /** Frames a second, as ffmpeg takes it. */
   fps: string = FPS,
 ): string {
-  const late = Math.max(0, Math.round(offsetMs));
-  const early = Math.max(0, Math.round(-offsetMs));
-  if (kind === "audio") {
-    return [
-      // Time audio by sample count from 0. Container timestamps can start below zero
-      // (Opus pre-skip) or jitter, which would make -t cut files a few ms short.
-      // With a chunk missing, that count would pull everything after the gap earlier, so the
-      // timestamps decide and the gap becomes silence (under 10 ms later than a whole track).
-      hasGaps ? "aresample=48000:async=1:first_pts=0" : "aresample=48000,asetpts=N/SR/TB",
-      early ? `atrim=start=${sec(early)},asetpts=PTS-STARTPTS` : "",
-      late ? `adelay=${late}:all=1` : "",
-      "apad",
-    ]
-      .filter(Boolean)
-      .join(",");
-  }
+  const plan = planSourceAlignment({ kind, offsetMs, hasGaps }, videoEnd !== "clone", fps);
+  return plan.video ? videoAlignmentFilters(plan, plan.video) : audioAlignmentFilters(plan);
+}
+
+function audioAlignmentFilters({ trimMs, padMs, audioClock }: SourceAlignmentPlan): string {
   return [
-    early ? `trim=start=${sec(early)},setpts=PTS-STARTPTS` : "",
+    // Time audio by sample count from 0. Container timestamps can start below zero
+    // (Opus pre-skip) or jitter, which would make -t cut files a few ms short.
+    // With a chunk missing, that count would pull everything after the gap earlier, so the
+    // timestamps decide and the gap becomes silence (under 10 ms later than a whole track).
+    audioClock === "timestamps" ? "aresample=48000:async=1:first_pts=0" : "aresample=48000,asetpts=N/SR/TB",
+    trimMs ? `atrim=start=${sec(trimMs)},asetpts=PTS-STARTPTS` : "",
+    padMs ? `adelay=${padMs}:all=1` : "",
+    "apad",
+  ]
+    .filter(Boolean)
+    .join(",");
+}
+
+function videoAlignmentFilters({ trimMs, padMs }: SourceAlignmentPlan, { fps, end }: VideoAlignment): string {
+  return [
+    trimMs ? `trim=start=${sec(trimMs)},setpts=PTS-STARTPTS` : "",
     // MediaRecorder writes variable frame rate; editors want constant.
     `fps=${fps}`,
-    late ? `tpad=start_duration=${sec(late)}:start_mode=add:color=black` : "",
-    videoEnd === "clone" ? "tpad=stop=-1:stop_mode=clone" : "tpad=stop=-1:stop_mode=add:color=black",
+    padMs ? `tpad=start_duration=${sec(padMs)}:start_mode=add:color=black` : "",
+    end === "clone" ? "tpad=stop=-1:stop_mode=clone" : "tpad=stop=-1:stop_mode=add:color=black",
   ]
     .filter(Boolean)
     .join(",");
@@ -857,10 +896,13 @@ async function levelWav(path: string, target: LoudnessTarget, { opts, duration, 
  */
 async function renderPiece(track: TrackInput, path: string, ctx: RenderContext & { multi: boolean }): Promise<boolean> {
   const { opts, duration, timeoutMs, multi, gainDb } = ctx;
-  if (track.kind === "audio") {
+  const plan = planSourceAlignment(track, multi, rate(opts));
+  const audioAlign = audioAlignmentFilters(plan);
+  const video = plan.video;
+  if (!video) {
     await run(
       opts.ffmpeg,
-      [...INPUT_FLAGS, "-i", track.rawPath, "-vn", "-af", alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps),
+      [...INPUT_FLAGS, "-i", track.rawPath, "-vn", "-af", audioAlign,
         "-t", duration, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", path],
       { timeoutMs },
     );
@@ -877,11 +919,9 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   const wide = even((h * 16) / 9);
   const pad = `pad=${wide}:${h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
   const frame = multi ? `scale=${wide}:${h}:force_original_aspect_ratio=decrease,${pad}` : `scale=-2:${h}`;
-  // A shared screen that stands still sends few frames, so its last one is held to the moment
-  // sharing really ended (the last chunk's time) and the picture is black from there.
   const isScreen = track.kind === "screen";
-  const shareEnd = isScreen && track.endOffsetMs !== undefined ? `,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,${sec(Math.max(0, track.endOffsetMs))})'` : "";
-  const align = alignmentFilters("video", track.offsetMs, multi && !isScreen ? "black" : "clone", false, rate(opts));
+  const shareEnd = video.blackFromMs !== undefined ? `,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,${sec(video.blackFromMs)})'` : "";
+  const align = videoAlignmentFilters(plan, video);
   // Background blur needs a mask that covers this video; without one the file is made without it.
   const wantsBlur = spans ? spans.some((f) => f.filters.background === "blur") : track.filters?.background === "blur";
   const mask = wantsBlur && !spans ? await usableMask(track, ctx) : null;
@@ -899,7 +939,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
         try {
           await run(
             opts.ffmpeg,
-            [...INPUT_FLAGS, "-i", track.rawPath, "-vn", "-af", alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps),
+            [...INPUT_FLAGS, "-i", track.rawPath, "-vn", "-af", audioAlign,
               "-t", duration, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", sound],
             { timeoutMs },
           );
@@ -914,7 +954,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
     const picture = timedBlur?.masks.length
       ? [...timedBlur.masks.flatMap((m) => [...RAW_INPUT_FLAGS, "-i", m.rawPath]),
           "-filter_complex", timedBlurGraph({
-            look, align, height: h, fps: rate(opts), mirror,
+            look, align, height: h, fps: video.fps, mirror,
             masks: timedBlur.masks.map((m) => ({ maskOffsetMs: m.offsetMs, ranges: m.ranges })),
             scale: multi ? `scale=${wide}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
@@ -923,7 +963,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
       : mask
       ? [...RAW_INPUT_FLAGS, "-i", mask.rawPath,
           "-filter_complex", backgroundBlurGraph({
-            look, align, height: h, maskOffsetMs: mask.offsetMs, fps: rate(opts), mirror,
+            look, align, height: h, maskOffsetMs: mask.offsetMs, fps: video.fps, mirror,
             // An even size before the padding, for the colour planes of the mask.
             scale: multi ? `scale=${wide}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
@@ -936,9 +976,9 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
       opts.ffmpeg,
       [...INPUT_FLAGS, "-i", track.rawPath,
         ...picture,
-        ...(hasAudio ? ["-af", [alignmentFilters("audio", track.offsetMs, "clone", track.hasGaps), clean, volumeFilter(gainDb)].filter(Boolean).join(","), ...(multi ? ["-c:a", "pcm_s16le"] : AAC_ARGS)] : ["-an"]),
+        ...(hasAudio ? ["-af", [audioAlign, clean, volumeFilter(gainDb)].filter(Boolean).join(","), ...(multi ? ["-c:a", "pcm_s16le"] : AAC_ARGS)] : ["-an"]),
         // A piece of several is an intermediate (merged next), so it stays near-lossless and uncapped.
-        "-t", duration, ...(multi ? h264Args(encoder, 16) : cappedVideo(h, encoder)), "-r", rate(opts),
+        "-t", duration, ...(multi ? h264Args(encoder, 16) : cappedVideo(h, encoder)), "-r", video.fps,
         ...(multi ? ["-f", "mov"] : ["-movflags", "+faststart"]), path],
       encoder, timeoutMs,
     );
@@ -1212,6 +1252,7 @@ async function renderCombined(
   // Follows the speaker: whoever has the floor fills the frame; the grid stays under it for the
   // rest. Worked out from each person's own audio, so it needs no transcript. If it can't be
   // worked out, the video is the grid: never a reason to fail.
+  let shots: Shot[] = [];
   if (opts.combinedLayout === "speaker" && participants.length >= 2) {
     const durationS = opts.durationMs / 1000;
     const speech = new Map<string, Interval[]>();
@@ -1221,37 +1262,24 @@ async function renderCombined(
       if (rendered.some((o) => o.participantId === pid && o.kind === "video")) withCamera.add(pid);
       speech.set(pid, audio ? await detectSpeech(opts.ffmpeg, audio.path, durationS, timeoutMs).catch(() => []) : []);
     }
-    const shots = speakerShots(speech, durationS, withCamera);
-    const full = { w: 1920, h: 1080 };
-    for (const [k, pid] of [...new Set(shots.map((s) => s.id))].entries()) {
-      const video = rendered.find((o) => o.participantId === pid && o.kind === "video")!;
-      const name = tracks.find((t) => t.participantId === pid)!.participantName;
-      const when = shots.filter((s) => s.id === pid).map((s) => `between(t,${num(s.start)},${num(s.end)})`).join("+");
-      const label = font && opts.nameLabels !== false ? await nameLabel(fontForName(name, font, wide), name, full, false, join(opts.workDir, `label-full-${k}.txt`)) : "";
-      addVideoInput(video.path);
-      filters.push(`[${input}:v]scale=${full.w}:${full.h}:force_original_aspect_ratio=decrease,pad=${full.w}:${full.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}[f${k}]`);
-      filters.push(`[${canvas}][f${k}]overlay=x=0:y=0:shortest=0:enable='${when}'[cf${k}]`);
-      canvas = `cf${k}`;
-      input++;
-    }
+    shots = speakerShots(speech, durationS, withCamera);
   }
-  // While someone shares their screen it fills the frame, with their camera small in a corner;
-  // the grid is back when they stop. (The screen's file is black outside those times.)
-  for (const [j, screen] of rendered.filter((o) => o.kind === "screen" && o.intervals?.length).entries()) {
-    const when = screen.intervals!.map(([a, b]) => `between(t,${num(a)},${num(b)})`).join("+");
-    addVideoInput(screen.path);
-    filters.push(`[${input}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[s${j}]`);
-    filters.push(`[${canvas}][s${j}]overlay=x=0:y=0:shortest=0:enable='${when}'[cs${j}]`);
-    canvas = `cs${j}`;
-    input++;
-    const camera = rendered.find((o) => o.participantId === screen.participantId && o.kind === "video");
-    if (camera) {
-      addVideoInput(camera.path);
-      filters.push(`[${input}:v]scale=${PIP.w}:${PIP.h}:force_original_aspect_ratio=decrease,pad=${PIP.w}:${PIP.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1[p${j}]`);
-      filters.push(`[${canvas}][p${j}]overlay=x=${1920 - PIP.w - PIP.margin}:y=${1080 - PIP.h - PIP.margin}:shortest=0:enable='${when}'[cp${j}]`);
-      canvas = `cp${j}`;
-      input++;
+  const prefixes = { speaker: "f", screen: "s", pip: "p" };
+  for (const { layer, slot, source, active, rect } of combinedOverlays(shots, rendered, PIP)) {
+    const { x, y, w, h } = rect;
+    const videoLabel = `${prefixes[layer]}${slot}`;
+    const when = active.map(([start, end]) => `between(t,${start},${end})`).join("+");
+    const background = layer === "screen" ? "black" : TILE_BG;
+    let label = "";
+    if (layer === "speaker" && font && opts.nameLabels !== false) {
+      const name = tracks.find((t) => t.participantId === source.participantId)!.participantName;
+      label = await nameLabel(fontForName(name, font, wide), name, rect, false, join(opts.workDir, `label-full-${slot}.txt`));
     }
+    addVideoInput(source.path);
+    filters.push(`[${input}:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=${background},setsar=1${label}[${videoLabel}]`);
+    filters.push(`[${canvas}][${videoLabel}]overlay=x=${x}:y=${y}:shortest=0:enable='${when}'[c${videoLabel}]`);
+    canvas = `c${videoLabel}`;
+    input++;
   }
   // The studio's logo, small in the top-right corner, over everything.
   if (opts.logoPath) {
