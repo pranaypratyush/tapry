@@ -652,4 +652,6 @@ ALTER TABLE deferred_guest_video_work
 CREATE INDEX deferred_guest_video_claim_idx ON deferred_guest_video_work (run_after)
   WHERE state IN ('queued', 'running') OR staged_key IS NOT NULL;
 `,
+  // The effective guest-video recipe belongs to the currently published revision.
+  `ALTER TABLE recordings ADD COLUMN published_guest_video_recipe jsonb;`,
 ];

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { probeStreams, renderRecording } from "@tapry/worker";
 import { execFileSync } from "node:child_process";
 import { chunkStorageKey } from "@tapry/shared";
+import type { DeferredGuestVideoWork } from "../src/server/processing";
 import type { User } from "../src/server/auth";
 import { JobRunner, type JobRunnerOptions } from "../src/server/jobs";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
@@ -26,7 +27,14 @@ describe("deferred guest video", () => {
     await t?.db.close();
   });
 
-  async function published(media: string | Buffer = "original video", includeGuest = true) {
+  const standardRecipe: DeferredGuestVideoWork["recipe"] = {
+    selection: { version: 1, mode: "full" }, videoQuality: "1080p", frameRate: "30", levelLoudness: true, applyFilters: true,
+  };
+
+  async function published(
+    media: string | Buffer = "original video", includeGuest = true,
+    recipe: DeferredGuestVideoWork["recipe"] | null = standardRecipe,
+  ) {
     const mimeType = "video/webm;codecs=vp8";
     const { trackId } = (await expectOk(t.call(`/sessions/${t.sessionId}/tracks`, {
       recordingId: t.recordingId, kind: "video", mimeType, startedAt: t.now(),
@@ -44,7 +52,8 @@ describe("deferred guest video", () => {
     // Seed an already published full revision. The retention tests use its persisted files.
     await t.db.query("DELETE FROM jobs WHERE recording_id = $1", [t.recordingId]);
     await t.db.query(`UPDATE recordings SET processing = 'ready', revision = 1, published_media_version = media_version,
-                        processed_at = clock_timestamp(), processing_started_at = clock_timestamp() WHERE id = $1`, [t.recordingId]);
+                        processed_at = clock_timestamp(), processing_started_at = clock_timestamp(),
+                        published_guest_video_recipe = $2 WHERE id = $1`, [t.recordingId, recipe]);
     for (const kind of includeGuest ? ["video", "combined"] : ["combined"]) {
       const key = `outputs/${t.sessionId}/${t.recordingId}/${kind}.mp4`;
       const data = `published ${kind}`;
@@ -78,7 +87,7 @@ describe("deferred guest video", () => {
     expect(await insert(2)).toEqual([{ expected_revision: 2, state: "queued" }]);
   });
 
-  it("deduplicates concurrent enqueue calls and defaults absent selection to full", async () => {
+  it("deduplicates concurrent enqueue calls for a full published revision", async () => {
     await published();
     const host = await owner();
     const first = await Promise.all([enqueue(host), enqueue(host)]);
@@ -93,16 +102,13 @@ describe("deferred guest video", () => {
   });
 
   it("returns the saved recipe when the same work is requested after settings change", async () => {
-    await published();
-    const host = await owner();
-    await t.db.query("UPDATE studios SET settings = $2 WHERE id = $1", [
-      t.studio.id,
-      { exportSelection: { version: 1, mode: "combined-first" }, videoQuality: "720p", frameRate: "24", levelLoudness: false },
-    ]);
-    const first = await enqueue(host);
-    expect(first.recipe).toEqual({
+    const savedRecipe = {
       selection: { version: 1, mode: "combined-first" }, videoQuality: "720p", frameRate: "24", levelLoudness: false, applyFilters: true,
-    });
+    } as const;
+    await published(undefined, false, savedRecipe);
+    const host = await owner();
+    const first = await enqueue(host);
+    expect(first.recipe).toEqual(savedRecipe);
 
     await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { videoQuality: "1080p", frameRate: "30" } }));
     expect(await enqueue(host)).toEqual(first);
@@ -142,7 +148,7 @@ describe("deferred guest video", () => {
   });
 
   it("fails closed for a published revision without any saved recipe", async () => {
-    await published();
+    await published(undefined, true, null);
     await expect(enqueue(await owner())).rejects.toMatchObject({ status: 409, code: "revision_recipe_unavailable" });
     expect(await work()).toEqual([]);
   });

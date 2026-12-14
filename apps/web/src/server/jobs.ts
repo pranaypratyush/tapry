@@ -681,10 +681,10 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
       const [owned] = await tx.query("SELECT id FROM jobs WHERE id = $1 AND status = 'running' AND attempts = $2 AND locked_until = $3::timestamptz FOR UPDATE", [job.id, job.attempts, job.locked_until]);
       if (!owned) return null;
-      const [row] = await tx.query<{ started_at: string; media_version: number }>(
+      const [row] = await tx.query<{ started_at: string; media_version: number; apply_filters: boolean }>(
         `UPDATE recordings SET processing = 'processing', processing_started_at = clock_timestamp(), progress = NULL,
                                rerun_requested = false, scheduled_media_version = media_version
-         WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version`,
+         WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NULL RETURNING processing_started_at::text AS started_at, media_version, apply_filters`,
         [recordingId],
       );
       if (!row) {
@@ -1072,7 +1072,14 @@ export class JobRunner {
   }
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow, render: NonNullable<Awaited<ReturnType<JobRunner["startProcessing"]>>>) {
-    const { outputs, skipped, filtersFailed } = await this.render(rec, work, render);
+    const { outputs, skipped, filtersFailed, settings } = await this.render(rec, work, render);
+    const recipe: DeferredGuestVideoWork["recipe"] = {
+      selection: parseExportSelection(undefined),
+      videoQuality: settings.videoQuality,
+      frameRate: settings.frameRate,
+      levelLoudness: settings.levelLoudness,
+      applyFilters: render.apply_filters,
+    };
     const discardUnpublished = async () => {
       if (!outputs.length) return;
       await this.storage.delete(outputs.map((o) => o.key))
@@ -1105,8 +1112,8 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       const [published] = await tx.query<{ revision: number }>(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1 RETURNING revision`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
+        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5, published_guest_video_recipe = $6 WHERE id = $1 RETURNING revision`,
+        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version, recipe],
       );
       await tx.query(
         `UPDATE deferred_guest_video_work SET state = 'stale'
@@ -1134,7 +1141,7 @@ export class JobRunner {
       }
       // The studio's own rule: deleted this many days after the files are ready. It can only
       // bring the date forward, never past what a plan allows, and processing again doesn't move it later.
-      const deleteAfterDays = studioSettings.parse(rec.settings).deleteAfterDays;
+      const deleteAfterDays = settings.deleteAfterDays;
       if (deleteAfterDays && !rerun) {
         await tx.query(
           "UPDATE recordings SET keep_until = LEAST(coalesce(keep_until, 'infinity'::timestamptz), now() + make_interval(days => $2)) WHERE id = $1",
@@ -1719,7 +1726,7 @@ export class JobRunner {
       const count = filtersFailed.filter((f) => f.kind === kind).length;
       if (count) console.error(`[worker] filters couldn't be applied in ${rec.id}: ${count} ${kind} file(s) left as recorded`);
     }
-    return { outputs: uploaded, skipped, filtersFailed };
+    return { outputs: uploaded, skipped, filtersFailed, settings };
   }
 }
 

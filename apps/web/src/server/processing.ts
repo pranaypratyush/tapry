@@ -1,4 +1,4 @@
-import { parseExportSelection, studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
+import { studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
 import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
 import { ApiError } from "./errors";
@@ -178,9 +178,9 @@ export class ProcessingService {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const [recording] = await tx.query<{
         revision: number; processed_at: Date | null; raw_deleted_at: Date | null;
-        apply_filters: boolean; settings: { exportSelection?: unknown };
+        published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
       }>(
-        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.apply_filters, st.settings
+        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe
          FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
          WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
         [recordingId, studioId, owner.accountId],
@@ -191,6 +191,10 @@ export class ProcessingService {
         throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
       }
 
+      const recipe = recording.published_guest_video_recipe;
+      if (!recipe) {
+        throw new ApiError(409, "revision_recipe_unavailable", "Process this recording again to save the guest-video recipe");
+      }
       const key = [recordingId, expectedRevision, guestId];
       const [existing] = await tx.query<DeferredGuestVideoWork>(
         `SELECT expected_revision, guest_id, recipe, state FROM deferred_guest_video_work
@@ -206,12 +210,6 @@ export class ProcessingService {
       );
       if (!guest) throw new ApiError(404, "guest_video_not_found", "Guest video not found");
 
-      const { videoQuality, frameRate, levelLoudness } = studioSettings.parse(recording.settings);
-      const recipe = {
-        selection: parseExportSelection(recording.settings.exportSelection),
-        videoQuality, frameRate, levelLoudness,
-        applyFilters: recording.apply_filters,
-      };
       const [work] = await tx.query<DeferredGuestVideoWork>(
         `INSERT INTO deferred_guest_video_work (recording_id, expected_revision, guest_id, recipe)
          VALUES ($1, $2, $3, $4) RETURNING expected_revision, guest_id, recipe, state`,
