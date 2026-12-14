@@ -149,6 +149,40 @@ describe("deferred guest video", () => {
     "SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId],
   ))[0]!.raw_deleted_at;
 
+  it("purges originals behind queued work when the worker flag is off", async () => {
+    const rawKey = await published();
+    await enqueue(await owner());
+    await schedulePurge();
+
+    await runner().drain();
+
+    expect(await rawRemoved()).not.toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+  });
+
+  it("a flag-off worker still defers purge while a deferred claim has a live lease", async () => {
+    const rawKey = await published();
+    await enqueue(await owner());
+    await t.db.query(`UPDATE deferred_guest_video_work SET state = 'running', attempts = 1,
+                         locked_until = now() + interval '1 minute' WHERE recording_id = $1`, [t.recordingId]);
+    await schedulePurge();
+
+    await runner().drain();
+
+    expect(await rawRemoved()).toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(true);
+    expect(await work()).toEqual([expect.objectContaining({ state: "running" })]);
+    await t.db.query("UPDATE deferred_guest_video_work SET locked_until = now() - interval '1 second' WHERE recording_id = $1", [t.recordingId]);
+    await t.db.query("UPDATE jobs SET run_after = now() WHERE id = 'job_raw'");
+
+    await runner().drain();
+
+    expect(await rawRemoved()).not.toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+  });
+
   it("defers raw purge if enqueue wins during published-file verification", async () => {
     const rawKey = await published();
     const host = await owner();
