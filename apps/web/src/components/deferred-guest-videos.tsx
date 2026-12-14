@@ -8,12 +8,17 @@ import type { GuestVideoPolicy } from "@/server/services";
 import { outputUrl } from "./recordings";
 import { Button, Notice } from "./ui";
 
-export function guestVideoAvailability(policy: GuestVideoPolicy) {
+const utcTime = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+
+export function guestVideoAvailability(policy: GuestVideoPolicy, processedAt: number | null = null) {
   if (policy.immediate) return "Original uploads can be removed immediately after processing.";
   const days = policy.rawRetentionDays;
-  return days === null
-    ? "Guest videos are available while the original uploads are kept."
-    : `This server schedules original upload removal ${days} ${days === 1 ? "day" : "days"} after processing.`;
+  if (days === null) return "Guest videos are available while the original uploads are kept.";
+  if (processedAt === null) {
+    return `This server schedules original upload removal ${days} ${days === 1 ? "day" : "days"} after processing.`;
+  }
+  const eligibleAt = processedAt + days * 86_400_000;
+  return `Original uploads can be removed from ${utcTime.format(eligibleAt)} UTC under the current server setting.`;
 }
 
 const statusLabel = {
@@ -26,20 +31,21 @@ const statusLabel = {
 } satisfies Record<DeferredGuestVideoSummary["state"], string>;
 
 export function GuestVideoRows({
-  studioId, recordingId, guests, rawDeleted, sourceCurrent, policy, onRequest, busy = false,
+  studioId, recordingId, guests, rawDeleted, sourceCurrent, processedAt, policy, onRequest, busy = false,
 }: {
   studioId: string;
   recordingId: string;
   guests: DeferredGuestVideoSummary[];
   rawDeleted: boolean;
   sourceCurrent: boolean;
+  processedAt: number | null;
   policy: GuestVideoPolicy;
   onRequest: (guestId: string, retry: boolean) => void;
   busy?: boolean;
 }) {
   const availability = rawDeleted ? "The original uploads were removed."
     : !sourceCurrent ? "Guest videos will be available after the newer uploads are processed."
-      : guestVideoAvailability(policy);
+      : guestVideoAvailability(policy, processedAt);
   return (
     <>
       <p className="pb-2 text-sm text-muted">{availability}</p>
@@ -99,7 +105,7 @@ export function DeferredGuestVideos({ studioId, recording, policy }: {
       <h2 className="pt-3 pb-1 font-medium">Guest videos</h2>
       {error && <Notice tone="danger">{error}</Notice>}
       <GuestVideoRows studioId={studioId} recordingId={recording.id} guests={recording.deferredGuestVideos}
-        rawDeleted={recording.rawDeleted} sourceCurrent={recording.guestVideoSourceCurrent === true}
+        rawDeleted={recording.rawDeleted} sourceCurrent={recording.guestVideoSourceCurrent === true} processedAt={recording.processedAt}
         policy={policy} busy={submitting || refreshing} onRequest={(guestId, retry) => void request(guestId, retry)} />
     </section>
   );

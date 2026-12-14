@@ -34,7 +34,7 @@ function guestRows(rawDeleted: boolean, sourceCurrent: boolean, rawRetentionDays
   return renderToStaticMarkup(React.createElement(GuestVideoRows, {
     studioId: "std_studio", recordingId: "rec_episode", guests, rawDeleted, sourceCurrent,
     policy: { immediate: false, rawRetentionDays },
-    ...{ processedAt: Date.UTC(2026, 11, 14, 12) },
+    processedAt: Date.UTC(2026, 11, 14, 12),
     onRequest() {},
   }));
 }
