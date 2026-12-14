@@ -276,7 +276,7 @@ describe("deferred guest video", () => {
       videoQuality: "720p", frameRate: "24", audioFormat: "flac",
     }));
     const summaryPath = `/recordings/${t.recordingId}`;
-    const summary = (await expectOk(t.hostBrowser.get(summaryPath))).body.recording;
+    const summary = (await expectOk(t.hostBrowser.get(summaryPath))).body;
     expect(summary.processing).toBe("ready");
     expect(summary.outputs.map((out: { fileName: string }) => out.fileName)).toEqual(["Combined.mp4", "Host - video.mp4", "Guest - audio.flac"]);
     expect(summary.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "available" }]);
@@ -287,9 +287,28 @@ describe("deferred guest video", () => {
     await deferredRunner().drain();
 
     expect(vi.mocked(renderRecording).mock.calls[1]![1]).toMatchObject({ guestVideoOnly: true, videoQuality: "720p", frameRate: "24" });
-    const ready = (await expectOk(t.hostBrowser.get(summaryPath))).body.recording;
+    const ready = (await expectOk(t.hostBrowser.get(summaryPath))).body;
     expect(ready.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "ready", outputId: expect.any(String) }]);
     expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(true);
+  });
+
+  it("applies the existing raw-retention job to a verified combined-first revision", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true, rawRetentionMs: 86_400_000 });
+    const rawKey = await published("original video", false, {
+      ...standardRecipe, selection: combinedFirst, deferredGuestIds: [t.guest.participantId],
+    });
+    const before = await outputs();
+    await schedulePurge();
+
+    await deferredRunner({ rawRetentionMs: 86_400_000 }).drain();
+
+    expect(storage.objects.has(rawKey)).toBe(false);
+    expect(await rawRemoved()).not.toBeNull();
+    expect(await outputs()).toEqual(before);
+    expect(before.every((file) => storage.objects.has(file.storage_key))).toBe(true);
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 }))
+      .toMatchObject({ status: 409, body: { error: "originals_removed" } });
   });
 
   it("retries a failed guest video against the same recipe only when asked", async () => {
