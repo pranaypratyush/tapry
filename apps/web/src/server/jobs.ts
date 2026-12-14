@@ -710,6 +710,36 @@ export class JobRunner {
     }
   }
 
+  /** Commit metadata for an already validated guest video under the publication lock. */
+  async publishDeferredGuestVideo(
+    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [recording] = await tx.query<{ revision: number; deleted_at: Date | null; raw_deleted_at: Date | null }>(
+        "SELECT revision, deleted_at, raw_deleted_at FROM recordings WHERE id = $1 FOR UPDATE", [recordingId],
+      );
+      if (!recording) return false;
+      const key = [recordingId, expectedRevision, guestId];
+      if (recording.revision !== expectedRevision) {
+        await tx.query(
+          `UPDATE deferred_guest_video_work SET state = 'stale'
+           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state IN ('queued', 'running', 'failed')`,
+          key,
+        );
+        return false;
+      }
+      if (recording.deleted_at || recording.raw_deleted_at) return false;
+      const [finished] = await tx.query(
+        `UPDATE deferred_guest_video_work SET state = 'done'
+         WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state = 'running' RETURNING guest_id`,
+        key,
+      );
+      if (!finished) return false;
+      await publish(tx);
+      return true;
+    });
+  }
+
   /**
    * RAW_RETENTION_DAYS after a recording is processed: delete its original uploads, keep the
    * processed files. Only after verifying the published exports, with no open tracks or work
@@ -874,10 +904,15 @@ export class JobRunner {
         [rec.id, mediaChanged],
       );
       for (const o of outputs) await insertOutput(tx, rec.id, o);
-      await tx.query(
+      const [published] = await tx.query<{ revision: number }>(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1`,
+        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5 WHERE id = $1 RETURNING revision`,
         [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
+      );
+      await tx.query(
+        `UPDATE deferred_guest_video_work SET state = 'stale'
+         WHERE recording_id = $1 AND expected_revision <> $2 AND state IN ('queued', 'running', 'failed')`,
+        [rec.id, published!.revision],
       );
       if (rerun) {
         await tx.query(`INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'process_recording', $2)`, [newId("job"), rec.id]);
