@@ -31,7 +31,7 @@ export interface DeferredGuestVideoWork {
 }
 
 export interface QueuedExportRecipe {
-  settings: unknown;
+  settings: Partial<StudioSettings>;
   applyFilters: boolean;
 }
 
@@ -269,13 +269,17 @@ export class ProcessingService {
       [newId("job"), recordingId, delayMs / 1000],
     );
     if (this.deferredGuestVideo) {
+      // Automatic revisions inherit the published selection. Full exports read live render settings.
       await tx.query(
-        `UPDATE recordings r SET queued_export_recipe = jsonb_build_object(
+        `UPDATE recordings r SET queued_export_recipe = CASE WHEN (
+           CASE WHEN NOT $2 AND r.revision > 0 THEN r.published_guest_video_recipe->'selection'
+                ELSE st.settings->'exportSelection' END
+         )->>'mode' = 'combined-first' THEN jsonb_build_object(
            'settings', CASE WHEN NOT $2 AND r.revision > 0 THEN st.settings || jsonb_build_object(
-             'exportSelection', coalesce(r.published_guest_video_recipe->'selection', '{"version":1,"mode":"full"}'::jsonb)
+             'exportSelection', r.published_guest_video_recipe->'selection'
            ) ELSE st.settings END,
            'applyFilters', r.apply_filters
-         )
+         ) END
          FROM sessions s JOIN studios st ON st.id = s.studio_id
          WHERE r.id = $1 AND r.session_id = s.id AND ($2 OR r.queued_export_recipe IS NULL)
            AND ($3 OR EXISTS (SELECT 1 FROM jobs WHERE recording_id = r.id AND type = 'process_recording' AND status = 'queued'))`,

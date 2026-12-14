@@ -718,7 +718,9 @@ export class JobRunner {
         await tx.query("UPDATE recordings SET processing = CASE WHEN revision > 0 THEN 'ready' ELSE 'failed' END, progress = NULL, processing_error = 'The original uploads were removed and cannot be processed again.' WHERE id = $1 AND deleted_at IS NULL AND raw_deleted_at IS NOT NULL AND processing IN ('queued', 'processing')", [recordingId]);
         return null;
       }
-      const queuedRecipe = this.opts.deferredGuestVideo ? row.queued_export_recipe : null;
+      const queuedRecipe = this.opts.deferredGuestVideo && row.queued_export_recipe?.settings.exportSelection?.mode === "combined-first"
+        ? row.queued_export_recipe
+        : null;
       const applyFilters = queuedRecipe?.applyFilters ?? row.apply_filters;
       return {
         ...row, apply_filters: applyFilters, queued_export_recipe: queuedRecipe,
@@ -1238,8 +1240,10 @@ export class JobRunner {
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       const [published] = await tx.query<{ revision: number }>(
         // The old notes went with the old files; new ones follow the new transcript.
-        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5, published_guest_video_recipe = $6 WHERE id = $1 RETURNING revision`,
-        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version, recipe],
+        `UPDATE recordings SET processing = $2, processed_at = now(), progress = NULL, processing_error = NULL, skipped_tracks = $3, filters_failed = $4, rerun_requested = false, notes = 'off', notes_error = NULL, revision = revision + 1, published_media_version = $5, published_guest_video_recipe = $6,
+          queued_export_recipe = CASE WHEN $7 AND NOT rerun_requested THEN NULL ELSE queued_export_recipe END
+         WHERE id = $1 RETURNING revision`,
+        [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version, recipe, selection.mode === "full"],
       );
       await tx.query(
         `UPDATE deferred_guest_video_work SET state = 'stale'
