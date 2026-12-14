@@ -10,10 +10,11 @@ import { join } from "node:path";
 import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { createHttpTransport, MemoryChunkStore, UploadQueue, type ChunkMeta } from "@tapry/recorder";
 import { chunkStorageKey } from "@tapry/shared";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { S3Storage } from "../src/server/storage";
-import { JobRunner } from "../src/server/jobs";
+import { JobRunner, type JobRunnerOptions } from "../src/server/jobs";
 import { expectOk, setup, sha256 } from "./harness";
+import { failGuestPublication, type InsertedGuestOutput } from "./deferred-publication";
 
 const endpoint = process.env.S3_E2E_ENDPOINT;
 const MIME = "video/webm;codecs=vp9,opus";
@@ -203,8 +204,8 @@ describe.skipIf(!endpoint || process.env.DEFERRED_GUEST_VIDEO !== "true")("defer
   beforeAll(() => storage.ensureBucket());
 
   const rawRetentionMs = 86_400_000;
-  const deferredWorker = (test: Awaited<ReturnType<typeof setup>>, deferredGuestVideo = true) =>
-    new JobRunner(test.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", deferredGuestVideo, rawRetentionMs });
+  const deferredWorker = (test: Awaited<ReturnType<typeof setup>>, opts: Partial<JobRunnerOptions> = {}) =>
+    new JobRunner(test.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", deferredGuestVideo: true, rawRetentionMs, ...opts });
 
   async function archive(test: Awaited<ReturnType<typeof setup>>, path: string, cookie: string) {
     const response = await test.fetchFor(globalThis.fetch)(`https://app.test/api${path}/zip`, { headers: { cookie } });
@@ -222,34 +223,39 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
     })) as { manifest: string; hashes: Record<string, string> };
   }
 
-  it("renders, serves and archives a guest MP4, then purges originals while keeping the exports", async () => {
+  async function publishCombinedFirst(test: Awaited<ReturnType<typeof setup>>, dir: string) {
+    await expectOk(test.hostBrowser.patch(`/studios/${test.studio.id}`, {
+      settings: { exportSelection: { version: 1, mode: "combined-first" }, videoQuality: "720p", frameRate: "24" },
+    }));
+    const source = join(dir, "camera.webm");
+    execFileSync("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=1.25",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-an", source,
+    ], { timeout: 15000 });
+    const data = await readFile(source);
+    const mimeType = "video/webm;codecs=vp9";
+    const { trackId } = (await expectOk(test.call(`/sessions/${test.sessionId}/tracks`, {
+      recordingId: test.recordingId, kind: "video", mimeType, startedAt: test.now(),
+    }))).body;
+    const track = `/sessions/${test.sessionId}/tracks/${trackId}`;
+    const meta = { bytes: data.length, sha256: sha256(data) };
+    const signed = (await expectOk(test.call(`${track}/chunks/0/upload-url`, { ...meta, mimeType }))).body;
+    const put = await fetch(signed.url, { method: "PUT", headers: signed.headers, body: new Uint8Array(data) });
+    expect(put.ok).toBe(true);
+    await expectOk(test.call(`${track}/chunks/0/commit`, { ...meta, startTs: test.now(), endTs: test.now() + 1250 }));
+    test.tick(1250);
+    await expectOk(test.call(`${track}/complete`, { stoppedAt: test.now(), lastSeq: 0 }));
+    await expectOk(test.client({ token: test.host.token }).post(`/sessions/${test.sessionId}/recordings/${test.recordingId}/stop`));
+    const worker = deferredWorker(test);
+    await worker.drain();
+    return { worker, trackId };
+  }
+
+  it("renders and archives a guest MP4, keeps exports through raw purge, then deletes the ready recording", async () => {
     const test = await setup(storage, { deferredGuestVideo: true, rawRetentionMs, allowSignup: true });
     const dir = await mkdtemp(join(tmpdir(), "tapry-deferred-s3-"));
     try {
-      await expectOk(test.hostBrowser.patch(`/studios/${test.studio.id}`, {
-        settings: { exportSelection: { version: 1, mode: "combined-first" }, videoQuality: "720p", frameRate: "24" },
-      }));
-      const source = join(dir, "camera.webm");
-      execFileSync("ffmpeg", [
-        "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=1.25",
-        "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-an", source,
-      ], { timeout: 15000 });
-      const data = await readFile(source);
-      const mimeType = "video/webm;codecs=vp9";
-      const { trackId } = (await expectOk(test.call(`/sessions/${test.sessionId}/tracks`, {
-        recordingId: test.recordingId, kind: "video", mimeType, startedAt: test.now(),
-      }))).body;
-      const track = `/sessions/${test.sessionId}/tracks/${trackId}`;
-      const meta = { bytes: data.length, sha256: sha256(data) };
-      const signed = (await expectOk(test.call(`${track}/chunks/0/upload-url`, { ...meta, mimeType }))).body;
-      const put = await fetch(signed.url, { method: "PUT", headers: signed.headers, body: new Uint8Array(data) });
-      expect(put.ok).toBe(true);
-      await expectOk(test.call(`${track}/chunks/0/commit`, { ...meta, startTs: test.now(), endTs: test.now() + 1250 }));
-      test.tick(1250);
-      await expectOk(test.call(`${track}/complete`, { stoppedAt: test.now(), lastSeq: 0 }));
-      await expectOk(test.client({ token: test.host.token }).post(`/sessions/${test.sessionId}/recordings/${test.recordingId}/stop`));
-      const worker = deferredWorker(test);
-      await worker.drain();
+      const { worker, trackId } = await publishCombinedFirst(test, dir);
 
       const summaryPath = `/recordings/${test.recordingId}`;
       const path = `/studios/${test.studio.id}${summaryPath}`;
@@ -313,6 +319,75 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
       const afterPurge = await archive(test, path, cookie);
       expect(afterPurge.hashes[guestFile]).toBe(after.hashes[guestFile]);
       expect(afterPurge.hashes["Combined.mp4"]).toBe(after.hashes["Combined.mp4"]);
+
+      const exported = await test.db.query<{ storage_key: string }>(
+        "SELECT storage_key FROM outputs WHERE recording_id = $1 ORDER BY kind", [test.recordingId],
+      );
+      expect(exported).toHaveLength(2);
+      for (const { storage_key } of exported) expect(await storage.head(storage_key)).not.toBeNull();
+      expect((await test.hostBrowser.del(path)).status).toBe(204);
+      const removedDownload = await test.hostBrowser.get(downloadPath);
+      expect(removedDownload.status).toBe(404);
+      expect(removedDownload.headers.has("location")).toBe(false);
+      expect((await test.fetchFor(globalThis.fetch)(`https://app.test/api${path}/zip`, { headers: { cookie } })).status).toBe(404);
+      await worker.drain();
+      for (const { storage_key } of exported) expect(await storage.head(storage_key)).toBeNull();
+      const formerLink = await fetch(download.headers.get("location")!);
+      expect(formerLink.status).toBe(404);
+    } finally {
+      await test.db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  it("rolls back failed guest publication and sweeps the real staged object", async () => {
+    const test = await setup(storage, { deferredGuestVideo: true, rawRetentionMs });
+    const dir = await mkdtemp(join(tmpdir(), "tapry-deferred-s3-failure-"));
+    try {
+      await publishCombinedFirst(test, dir);
+      const path = `/studios/${test.studio.id}/recordings/${test.recordingId}`;
+      const cookie = [...test.hostBrowser.jar].map(([key, value]) => `${key}=${value}`).join("; ");
+      const before = await archive(test, path, cookie);
+      expect(await test.hostBrowser.post(`${path}/guests/${test.guest.participantId}/video`, { revision: 1 }))
+        .toMatchObject({ status: 202, body: { state: "queued" } });
+      const worker = deferredWorker(test, { maxAttempts: 1 });
+      let inserted: InsertedGuestOutput | undefined;
+      let stagedSize: number | undefined;
+      const failure = failGuestPublication(test.db, async (output) => {
+        inserted = output;
+        stagedSize = (await storage.head(output.storage_key))?.bytes;
+        worker.stop(); // Check retained staging before a different drain sweeps it.
+      });
+      const deleteOnce = vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("Injected transient staged-object DELETE failure"));
+      try {
+        await worker.drain();
+        expect(inserted).toMatchObject({ id: expect.any(String), storage_key: expect.any(String) });
+        expect(stagedSize).toBe(inserted!.bytes);
+        expect(stagedSize).toBeGreaterThan(0);
+        expect(deleteOnce).toHaveBeenCalledTimes(1);
+        expect(deleteOnce).toHaveBeenCalledWith([inserted!.storage_key]);
+      } finally {
+        deleteOnce.mockRestore();
+        failure.mockRestore();
+      }
+
+      // The INSERT ran and S3 holds the bytes, but no client can download an unpublished object.
+      expect(await test.db.query("SELECT kind FROM outputs WHERE recording_id = $1", [test.recordingId])).toEqual([{ kind: "combined" }]);
+      const refused = await test.hostBrowser.get(`${path}/outputs/${inserted!.id}`);
+      expect(refused.status).toBe(404);
+      expect(refused.headers.has("location")).toBe(false);
+      expect(await archive(test, path, cookie)).toEqual(before);
+      expect(await storage.head(inserted!.storage_key)).toMatchObject({ bytes: stagedSize });
+      expect(await test.db.query("SELECT staged_key, state, attempts FROM deferred_guest_video_work WHERE recording_id = $1", [test.recordingId]))
+        .toEqual([{ staged_key: inserted!.storage_key, state: "failed", attempts: 1 }]);
+
+      await deferredWorker(test, { deferredGuestVideo: false }).drain();
+
+      expect(await storage.head(inserted!.storage_key)).toBeNull();
+      expect(await archive(test, path, cookie)).toEqual(before);
+      expect(await test.db.query("SELECT staged_key, state FROM deferred_guest_video_work WHERE recording_id = $1", [test.recordingId]))
+        .toEqual([{ staged_key: null, state: "failed" }]);
+      expect(await test.db.query("SELECT 1 FROM deferred_guest_video_cleanup WHERE recording_id = $1", [test.recordingId])).toEqual([]);
     } finally {
       await test.db.close();
       await rm(dir, { recursive: true, force: true });
@@ -342,7 +417,7 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
       );
       // A retired key can still be referenced by a committed publication after a lost database response.
       await test.db.query("INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2)", [published, test.recordingId]);
-      await deferredWorker(test, false).drain();
+      await deferredWorker(test, { deferredGuestVideo: false }).drain();
 
       expect(await storage.head(abandoned)).toBeNull();
       expect((await readObject(published)).toString()).toBe(publishedBody);

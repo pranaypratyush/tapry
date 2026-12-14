@@ -1,14 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { chunkStorageKey } from "@tapry/shared";
+import { probeStreams, renderRecording } from "@tapry/worker";
 import type { User } from "../src/server/auth";
 import { openDb, type Db, type Queryable } from "../src/server/db";
-import { JobRunner } from "../src/server/jobs";
+import { JobRunner, type JobRunnerOptions } from "../src/server/jobs";
 import { MIGRATIONS } from "../src/server/migrations";
 import { ProcessingService } from "../src/server/processing";
 import { FakeStorage, sha256 } from "./harness";
+import { failGuestPublication, type InsertedGuestOutput } from "./deferred-publication";
+
+vi.mock("@tapry/worker", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tapry/worker")>();
+  return { ...actual, renderRecording: vi.fn(actual.renderRecording), probeStreams: vi.fn(actual.probeStreams) };
+});
 
 const serverUrl = process.env.TAPRY_DISPOSABLE_PG_URL;
 const legacyMigrationCount = 43; // 14209d59, the last revision before the deferred work table.
@@ -112,8 +121,19 @@ async function seedPublication(db: Queryable, storage: FakeStorage, id: string, 
 
 const enqueue = (db: Db, storage: FakeStorage, id: string) =>
   new ProcessingService(db, storage).enqueueDeferredGuestVideo(owner, studioId, id, 1, guestId);
-const runner = (db: Db, storage: FakeStorage) =>
-  new JobRunner(db, storage, { ffmpeg: "unused", ffprobe: "unused", deferredGuestVideo: true });
+const runner = (db: Db, storage: FakeStorage, opts: Partial<JobRunnerOptions> = {}) =>
+  new JobRunner(db, storage, { ffmpeg: "unused", ffprobe: "unused", deferredGuestVideo: true, ...opts });
+
+function stageGuestRender() {
+  vi.mocked(probeStreams).mockResolvedValueOnce(["video"]);
+  vi.mocked(renderRecording).mockImplementationOnce(async ([track], opts) => {
+    await mkdir(opts.workDir, { recursive: true });
+    const path = join(opts.workDir, "guest.mp4");
+    await writeFile(path, "rendered guest video");
+    return [{ path, kind: "video", participantId: track!.participantId, trackId: track!.trackId,
+      fileName: "Guest - video.mp4", contentType: "video/mp4", durationMs: 1000 }];
+  });
+}
 const work = (db: Db, id: string) => db.query(
   "SELECT state, attempts FROM deferred_guest_video_work WHERE recording_id = $1", [id],
 );
@@ -353,6 +373,90 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
     expect(await db.query("SELECT id FROM outputs WHERE recording_id = 'rec'")).toEqual([{ id: "mix-rec" }]);
   }), 30000);
 
+  it("fences active guest publication behind recording deletion and cleans its stage", () => withDatabase(async ({ open, storage }) => {
+    const api = await open();
+    const workerDb = await open();
+    await seedSession(api);
+    const { rawKey, combinedKey } = await seedPublication(api, storage, "rec");
+    await enqueue(api, storage, "rec");
+    stageGuestRender();
+
+    const reachedStage = latch<string>();
+    const resume = latch<void>();
+    const head = storage.head.bind(storage);
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
+      const object = await head(key);
+      reachedStage.resolve(key);
+      await resume.promise;
+      return object;
+    });
+    const worker = runner(workerDb, storage);
+    const processing = worker.drain();
+    const deletion = holdAfter(api, (sql) => sql.startsWith("UPDATE recordings SET deleted_at"));
+    let deleting: Promise<void> | undefined;
+    let stage: string | undefined;
+    try {
+      stage = await beforeEnd(reachedStage.promise, processing, "staged upload");
+      expect(storage.objects.has(stage)).toBe(true);
+      expect(await api.query("SELECT staged_key, state FROM deferred_guest_video_work WHERE recording_id = 'rec'"))
+        .toEqual([{ staged_key: stage, state: "running" }]);
+      deleting = new ProcessingService(api, storage).deleteRecording(owner, studioId, "rec");
+      const holder = await beforeEnd(deletion.held, deleting, "recording deletion");
+      resume.resolve();
+      await waitForBlocked(api, holder);
+    } finally {
+      worker.stop(); // Leave physical purge queued so the worker's stage cleanup can be checked separately.
+      deletion.release();
+      resume.resolve();
+      await Promise.allSettled([processing, deleting]);
+    }
+    await deleting;
+    await processing;
+    expect(stage).toBeDefined();
+    expect(storage.objects.has(stage!)).toBe(false);
+    expect(await api.query("SELECT id FROM outputs WHERE recording_id = 'rec'")).toEqual([]);
+    expect(await api.query("SELECT staged_key, state FROM deferred_guest_video_work WHERE recording_id = 'rec'"))
+      .toEqual([{ staged_key: null, state: "stale" }]);
+    expect(await api.query("SELECT deleted_at FROM recordings WHERE id = 'rec'")).toEqual([{ deleted_at: expect.any(Date) }]);
+    await expect(new ProcessingService(api, storage).downloadUrl(owner, studioId, "rec", "mix-rec"))
+      .rejects.toMatchObject({ status: 404 });
+    expect(storage.objects.has(combinedKey)).toBe(true);
+    await runner(workerDb, storage).drain();
+    expect(storage.objects.has(rawKey)).toBe(false);
+    expect(storage.objects.has(combinedKey)).toBe(false);
+  }), 30000);
+
+  it("rolls back a failed guest publication and clears the staged object", () => withDatabase(async ({ open, storage }) => {
+    const reader = await open();
+    const workerDb = await open();
+    await seedSession(reader);
+    const { combinedKey } = await seedPublication(reader, storage, "rec");
+    await enqueue(reader, storage, "rec");
+    stageGuestRender();
+    let inserted: InsertedGuestOutput | undefined;
+    let stageExisted = false;
+    let visibleDuringInsert: unknown;
+    const failure = failGuestPublication(workerDb, async (output) => {
+      inserted = output;
+      stageExisted = storage.objects.has(output.storage_key);
+      visibleDuringInsert = await reader.query("SELECT id FROM outputs WHERE recording_id = 'rec' ORDER BY id");
+    });
+    try {
+      await runner(workerDb, storage, { maxAttempts: 1 }).drain();
+    } finally {
+      failure.mockRestore();
+    }
+
+    expect(inserted).toMatchObject({ id: expect.any(String), storage_key: expect.any(String), bytes: 20 });
+    expect(stageExisted).toBe(true);
+    expect(visibleDuringInsert).toEqual([{ id: "mix-rec" }]);
+    expect(await reader.query("SELECT id FROM outputs WHERE recording_id = 'rec' ORDER BY id")).toEqual([{ id: "mix-rec" }]);
+    expect(await reader.query("SELECT staged_key, state, attempts FROM deferred_guest_video_work WHERE recording_id = 'rec'"))
+      .toEqual([{ staged_key: null, state: "failed", attempts: 1 }]);
+    expect(storage.objects.has(inserted!.storage_key)).toBe(false);
+    expect(storage.objects.has(combinedKey)).toBe(true);
+  }), 30000);
+
   it("retires and sweeps the same staged work under claim contention for 240 iterations", () => withDatabase(async ({ open, storage }) => {
     const retireDb = await open();
     const claimDb = await open();
@@ -374,18 +478,37 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
     const claim = internals(runner(claimDb, storage));
     const sweep = internals(runner(sweepDb, storage));
     const identity = { id: "rec", expected_revision: 1, guest_id: guestId };
+    const forcedOverlaps = 24;
+    let observedOverlaps = 0;
     for (let i = 0; i < 240; i++) {
       const key = `staged-${i}.mp4`;
       storage.put(key, "abandoned");
       await retireDb.query(
         "UPDATE deferred_guest_video_work SET state = 'failed', locked_until = NULL, staged_key = $1, run_after = now() WHERE recording_id = 'rec'", [key],
       );
-      const outcomes = await Promise.allSettled([
-        retireDb.transaction((tx) => retire.retireDeferredStage(tx, identity, key)),
-        claim.claimDeferredGuestVideo(),
-        sweep.sweepDeferredStages(),
-      ]);
-      for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason; // includes SQLSTATE 40P01
+      const barrier = i < forcedOverlaps
+        ? holdAfter(retireDb, (sql) => sql.startsWith("UPDATE deferred_guest_video_work SET staged_key = NULL"))
+        : undefined;
+      const retiring = retireDb.transaction((tx) => retire.retireDeferredStage(tx, identity, key));
+      let claiming: Promise<Claim | null> | undefined;
+      let sweeping: Promise<void> | undefined;
+      try {
+        if (barrier) await beforeEnd(barrier.held, retiring, "retire holds recording and work locks");
+        claiming = claim.claimDeferredGuestVideo();
+        sweeping = sweep.sweepDeferredStages();
+        if (barrier) {
+          const [skipped] = await beforeEnd(Promise.all([claiming, sweeping]), retiring, "claim and sweep overlap retirement");
+          expect(skipped).toBeNull();
+          // The observer still sees the old pointer. The retirement UPDATE has run but is uncommitted.
+          expect(await claimDb.query("SELECT staged_key FROM deferred_guest_video_work WHERE recording_id = 'rec'"))
+            .toEqual([{ staged_key: key }]);
+          observedOverlaps++;
+        }
+      } finally {
+        barrier?.release();
+        const outcomes = await Promise.allSettled([retiring, claiming, sweeping]);
+        for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason; // includes SQLSTATE 40P01
+      }
       expect(await retireDb.query("SELECT staged_key FROM deferred_guest_video_work WHERE recording_id = 'rec'")).toEqual([{ staged_key: null }]);
       // A late retirement can re-add an already deleted object. Make that absence eligible now.
       await retireDb.query(
@@ -395,6 +518,7 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
       expect(storage.objects.has(key)).toBe(false);
       expect(await retireDb.query("SELECT storage_key FROM deferred_guest_video_cleanup")).toEqual([]);
     }
+    expect(observedOverlaps).toBe(forcedOverlaps);
     expect(sqlErrors).toEqual([]);
     expect(storage.objects.has(combinedKey)).toBe(true);
   }), 120000);
