@@ -21,7 +21,7 @@ describe('render contracts', () => {
     const a = track('a', 'video', { offsetMs: 0, endOffsetMs: 3000 });
     const b = track('b', 'video', { offsetMs: 2000 });
     const other = track('c', 'audio');
-    expect(buildOutputRecipes([a, other, b])).toEqual([{ participantId: 'p', kind: 'video', pieces: [a, b] }, { participantId: 'p', kind: 'audio', pieces: [other] }]);
-    expect(buildOutputRecipes([other, b])).toEqual([{ participantId: 'p', kind: 'audio', pieces: [other] }, { participantId: 'p', kind: 'video', pieces: [b] }]);
+    expect(buildOutputRecipes([a, other, b])).toEqual([{ participantId: 'p', kind: 'video', pieces: [a, b], fileName: 'Person - video.mp4', contentType: 'video/mp4', mergePieces: true }, { participantId: 'p', kind: 'audio', pieces: [other], fileName: 'Person - audio.wav', contentType: 'audio/wav', mergePieces: false }]);
+    expect(buildOutputRecipes([other, b])).toEqual([{ participantId: 'p', kind: 'audio', pieces: [other], fileName: 'Person - audio.wav', contentType: 'audio/wav', mergePieces: false }, { participantId: 'p', kind: 'video', pieces: [b], fileName: 'Person - video.mp4', contentType: 'video/mp4', mergePieces: false }]);
   });
 });

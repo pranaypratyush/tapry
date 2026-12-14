@@ -64,11 +64,24 @@ export interface OutputRecipe {
   participantId: string;
   kind: TrackInput["kind"];
   pieces: TrackInput[];
+  fileName: string;
+  contentType: string;
+  mergePieces: boolean;
 }
 
 export function buildOutputRecipes(tracks: TrackInput[]): OutputRecipe[] {
+  const names = uniqueNames(tracks);
   return groupBy(tracks, (track) => `${track.participantId}\u0000${track.kind}`)
-    .map((pieces) => ({ participantId: pieces[0]!.participantId, kind: pieces[0]!.kind, pieces }));
+    .map((pieces) => {
+      const first = pieces[0]!;
+      const ext = first.kind === "audio" ? "wav" : "mp4";
+      return {
+        participantId: first.participantId, kind: first.kind, pieces,
+        fileName: `${names.get(first.trackId)!} - ${first.kind}.${ext}`,
+        contentType: first.kind === "audio" ? "audio/wav" : "video/mp4",
+        mergePieces: pieces.length !== 1 || first.kind === "screen",
+      };
+    });
 }
 
 /** A person's mask track: a small black-and-white video, white where the person is. */
@@ -740,7 +753,9 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     opts.onFilterFailed?.({ participantId: t.participantId, name: t.participantName, kind: t.kind === "audio" ? "audio" : "video" });
   };
   const shared = { opts, encoder, duration, timeoutMs, filterFailed };
-  const groups = buildOutputRecipes(tracks).map((recipe) => recipe.pieces);
+  const recipes = buildOutputRecipes(tracks);
+  const groups = recipes.map((recipe) => recipe.pieces);
+  const recipeForGroup = new Map(recipes.map((recipe) => [recipe.pieces, recipe]));
   const byGroup = new Map<TrackInput[], OutputFile[]>();
   let firstFailure: FfmpegError | undefined;
   const skip = (t: TrackInput, err: FfmpegError) => {
@@ -754,6 +769,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   // rejoined during the recording (tab crash, reload): those pieces are merged in place.
   for (const [i, pieces] of audioFirst.entries()) {
     const first = pieces[0]!;
+    const recipe = recipeForGroup.get(pieces)!;
     const base = names.get(first.trackId)!;
     opts.onProgress?.({ done: i, total: groups.length + 1, current: `${base}'s ${first.kind}` });
     const ext = first.kind === "audio" ? "wav" : "mp4";
@@ -767,7 +783,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     let hasAudio: boolean;
     try {
       // A screen goes the way of pieces even when it is one: black before and after it was shared.
-      if (pieces.length === 1 && !isScreen) {
+      if (!recipe.mergePieces) {
         hasAudio = await renderPiece(first, path, { ...ctx, multi: false, gainDb, noiseFloorDb: floors.get(first.participantId) });
       } else {
         const parts: Array<{ path: string; hasAudio: boolean }> = [];
@@ -795,8 +811,8 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       trackId: first.trackId,
       participantId: first.participantId,
       path,
-      fileName: `${base} - ${first.kind}.${ext}`,
-      contentType: first.kind === "audio" ? "audio/wav" : "video/mp4",
+      fileName: recipe.fileName,
+      contentType: recipe.contentType,
       durationMs: await probeDurationMs(opts.ffprobe, path),
       ...(isScreen && { intervals: pieces.map((p): [number, number] => [Math.max(0, p.offsetMs) / 1000, Math.min(opts.durationMs, p.endOffsetMs ?? opts.durationMs) / 1000]).filter(([a, b]) => b > a) }),
     };
