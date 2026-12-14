@@ -289,6 +289,42 @@ describe("UploadQueue", () => {
     expect(queue.progress()).toMatchObject({ pendingChunks: 0, uploadedChunks: 3, oldestPendingTs: null, idle: true });
   });
 
+  it("replays a body whose upload response was lost on restart", async () => {
+    const finished = { ...track, stoppedAt: 4000, lastSeq: 0 };
+    await store.putTrack(finished);
+    const [meta] = await putChunks(store, 1);
+    let received!: () => void;
+    const bodyReceived = new Promise<void>(resolve => { received = resolve; });
+    const bodies: ArrayBuffer[] = [];
+    transport.uploadChunk = async chunk => {
+      bodies.push(chunk.data);
+      received();
+      await new Promise<void>(() => {}); // process disappears before response
+    };
+    queue.enqueue(meta!);
+    queue.finishTrack(finished);
+    await bodyReceived;
+    expect(await store.listChunks("s1", "t1")).toEqual([meta]);
+    expect(transport.completed).toEqual([]);
+    queue.close();
+    const replay = new FakeTransport();
+    const committed = new Map<string, ArrayBuffer>();
+    const upload = replay.uploadChunk.bind(replay);
+    replay.uploadChunk = async (chunk, mime) => {
+      committed.set(`${chunk.trackId}/${chunk.seq}`, chunk.data);
+      await upload(chunk, mime);
+    };
+    queue = new UploadQueue({ store, transport: replay });
+    await queue.resume();
+    await queue.drain();
+    expect(bodies).toEqual([bytes("chunk-0")]);
+    expect([...replay.uploaded.keys()]).toEqual(["t1/0"]);
+    expect(replay.uploaded.get("t1/0")!.data).toEqual(bodies[0]);
+    expect([...committed.entries()]).toEqual([["t1/0", bytes("chunk-0")]]);
+    expect(replay.uploadCalls).toBe(1);
+    expect(replay.completed).toEqual([finished]);
+  });
+
   describe("resume", () => {
     it("uploads leftovers of a stopped track and completes it", async () => {
       await store.putTrack({ ...track, stoppedAt: 20_000, lastSeq: 4 });
