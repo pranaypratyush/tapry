@@ -66,8 +66,9 @@ export class StudioService {
   ) {}
 
   private checkExportSelection(owner: User, selection: ExportSelection | undefined) {
-    if (selection?.mode !== "combined-first") return;
-    if (!this.exportPolicy.enabled) throw new ApiError(409, "deferred_guest_video_disabled", "Combined-first export is off on this server.");
+    if (!selection) return;
+    if (!this.exportPolicy.enabled) throw new ApiError(409, "deferred_guest_video_disabled", "Export selection is off on this server.");
+    if (selection.mode === "full") return;
     if (owner.id !== owner.accountId || owner.viewer || owner.apiKey) {
       throw new ApiError(403, "forbidden", "Only the studio owner can choose combined-first export.");
     }
