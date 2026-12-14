@@ -159,6 +159,70 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([]);
   });
 
+  it("uses full exports when a published recipe has no selection", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    const rawKey = await published();
+    await t.db.query(
+      "UPDATE recordings SET published_guest_video_recipe = published_guest_video_recipe - 'selection' WHERE id = $1",
+      [t.recordingId],
+    );
+
+    const summary = await t.hostBrowser.get(`/recordings/${t.recordingId}`);
+    expect.soft(summary.status).toBe(200);
+    expect.soft(summary.body.deferredGuestVideos).toBeUndefined();
+    const ownerUser = await owner();
+    const archive = await t.services.processing.zipContents(ownerUser, t.studio.id, t.recordingId)
+      .catch((error: unknown) => error);
+    expect.soft(archive).toMatchObject({
+      files: [expect.objectContaining({ name: "combined.mp4" }), expect.objectContaining({ name: "video.mp4" })],
+      about: { missing: false, body: expect.stringContaining("Every recording that was made is in them.") },
+    });
+    const queued = await enqueue(ownerUser).catch((error: unknown) => error);
+    expect.soft(queued).toMatchObject({ recipe: standardRecipe, state: "queued" });
+    // A flag-off worker may purge past unclaimed deferred work. It must still validate the full exports.
+    await schedulePurge();
+    await runner().drain();
+    expect(storage.objects.has(rawKey)).toBe(false);
+  });
+
+  it("discards newly saved outputs when shutdown interrupts publication of a full revision", async () => {
+    await published();
+    const publishedFiles = await outputs();
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`, { filters: false }));
+    vi.mocked(renderRecording).mockImplementationOnce(async ([track], opts) => {
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "rendered.mp4");
+      await writeFile(path, "new render");
+      const metadata = { path, contentType: "video/mp4", durationMs: 1000 };
+      return [
+        { ...metadata, kind: "video", trackId: track!.trackId, participantId: track!.participantId, fileName: "Guest - video.mp4" },
+        { ...metadata, kind: "combined", fileName: "Combined.mp4" },
+      ];
+    });
+    const worker = runner();
+    const uploadFrom = storage.uploadFrom.bind(storage);
+    const uploaded: string[] = [];
+    let shutdown: ReturnType<JobRunner["shutdown"]> | undefined;
+    vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, contentType) => {
+      const bytes = await uploadFrom(key, path, contentType);
+      uploaded.push(key);
+      if (uploaded.length === 2) shutdown = worker.shutdown();
+      return bytes;
+    });
+
+    await worker.drain();
+
+    expect(uploaded).toHaveLength(2);
+    await expect(shutdown).resolves.toEqual(expect.any(String));
+    expect(uploaded.every((key) => !storage.objects.has(key))).toBe(true);
+    expect(await outputs()).toEqual(publishedFiles);
+    expect(publishedFiles.every(({ storage_key }) => storage.objects.has(storage_key))).toBe(true);
+    expect(await t.db.query("SELECT revision FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ revision: 1 }]);
+    expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1", [t.recordingId]))
+      .toEqual([{ status: "queued", attempts: 0 }]);
+  });
+
   const requestPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}/guests/${t.guest.participantId}/video`;
 
   it("keeps the deferred video route unavailable by default", async () => {
