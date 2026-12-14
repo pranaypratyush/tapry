@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStorageKey } from "@tapry/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { migrate } from "../src/server/db";
+import { migrate, type Db, type Queryable } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
 import * as workerInfo from "../src/server/worker-info";
 import { MIGRATIONS } from "../src/server/migrations";
@@ -691,6 +691,44 @@ exec ${quote(ffmpeg)} "$@"
         expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("test output PUT failed") });
         await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
         await runner().drain();
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        const replacement = await published();
+        expect(replacement).toHaveLength(2);
+        expect(replacement).not.toEqual(old);
+        for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+      }, 30000);
+
+      it("rolls back a claim interrupted before commit and completes on retry", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        let interrupted = false;
+        const db: Db = {
+          ...t.db,
+          transaction: <T,>(fn: (tx: Queryable) => Promise<T>) => t.db.transaction(tx => fn({
+            query: async <R,>(sql: string, params?: unknown[]) => {
+              const result = await tx.query<R>(sql, params);
+              if (!interrupted && sql.includes("attempts = attempts + 1")) {
+                interrupted = true;
+                throw new Error("test database connection interrupted before commit");
+              }
+              return result;
+            },
+          })),
+        };
+        const worker = new JobRunner(db, storage, { ffmpeg, ffprobe });
+        await expect(worker.drain()).rejects.toThrow("test database connection interrupted before commit");
+        expect(interrupted).toBe(true);
+        expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 AND status = 'queued'", [t.recordingId])).toEqual([{ status: "queued", attempts: 0 }]);
+        expect(await published()).toEqual(old);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        await worker.drain();
+        expect(await t.db.query("SELECT status, attempts FROM jobs WHERE recording_id = $1 ORDER BY created_at", [t.recordingId])).toEqual([{ status: "done", attempts: 1 }, { status: "done", attempts: 1 }]);
         expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
         const replacement = await published();
         expect(replacement).toHaveLength(2);
