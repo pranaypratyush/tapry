@@ -666,6 +666,39 @@ exec ${quote(ffmpeg)} "$@"
         expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
       }, 30000);
 
+      it("does not publish a partial revision after an output PUT fails", async () => {
+        const trackId = await uploadTrack([media]);
+        t.tick(2000);
+        await stop();
+        await runner().drain();
+        const old = await published();
+        expect(old).toHaveLength(2);
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        const upload = storage.uploadFrom.bind(storage);
+        let attempts = 0;
+        const spy = vi.spyOn(storage, "uploadFrom").mockImplementation(async (key, path, type) => {
+          if (++attempts === 2) throw new Error("test output PUT failed");
+          return upload(key, path, type);
+        });
+        try { await new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts: 2 }).drain(); }
+        finally { spy.mockRestore(); }
+        expect(attempts).toBe(2);
+        expect((await snapshot())[0]).toMatchObject({ processing: "queued", revision: 1 });
+        expect(await published()).toEqual(old);
+        for (const output of old) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+        const [retry] = await t.db.query<{ id: string; status: string; error: string }>("SELECT id, status, error FROM jobs WHERE recording_id = $1 AND attempts = 1 AND status = 'queued'", [t.recordingId]);
+        expect(retry).toMatchObject({ status: "queued", error: expect.stringContaining("test output PUT failed") });
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE id = $1", [retry!.id]);
+        await runner().drain();
+        expect((await snapshot())[0]).toMatchObject({ processing: "ready", revision: 2 });
+        const replacement = await published();
+        expect(replacement).toHaveLength(2);
+        expect(replacement).not.toEqual(old);
+        for (const output of replacement) expect(storage.objects.has(output.storage_key)).toBe(true);
+        expect(storage.objects.get(raw(trackId).key)?.data).toEqual(media);
+      }, 30000);
+
       it("keeps the previous revision on failure and replaces it when a retry succeeds", async () => {
         const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { audioOnly: true, audioFormat: "flac" } });
         expect(settings.status).toBe(200);
