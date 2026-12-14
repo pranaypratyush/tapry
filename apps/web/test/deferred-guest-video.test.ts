@@ -214,6 +214,102 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([]);
   });
 
+  const combinedFirst = { version: 1, mode: "combined-first" } as const;
+  const full = { version: 1, mode: "full" } as const;
+  const selectMode = (exportSelection: typeof combinedFirst | typeof full) =>
+    t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { exportSelection } });
+
+  it("rejects combined-first studio settings while the server flag is off", async () => {
+    expect(await selectMode(combinedFirst)).toMatchObject({ status: 409, body: { error: "deferred_guest_video_disabled" } });
+    expect(await t.hostBrowser.post("/studios", { name: "Other show", settings: { exportSelection: combinedFirst } }))
+      .toMatchObject({ status: 409, body: { error: "deferred_guest_video_disabled" } });
+    await expectOk(selectMode(full));
+  });
+
+  it("round-trips the versioned studio selection when enabled and rejects malformed versions", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    expect((await expectOk(selectMode(combinedFirst))).body.settings.exportSelection).toEqual(combinedFirst);
+    await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { frameRate: "25" } }));
+    expect((await expectOk(t.hostBrowser.get(`/studios/${t.studio.id}`))).body.settings.exportSelection).toEqual(combinedFirst);
+    expect(await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { exportSelection: { version: 2, mode: "combined-first" } } }))
+      .toMatchObject({ status: 400 });
+  });
+
+  it("refuses combined-first with immediate raw purge", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true, rawRetentionMs: 0 });
+    expect(await selectMode(combinedFirst)).toMatchObject({ status: 409, body: { error: "immediate_raw_purge" } });
+  });
+
+  it("publishes the queued combined-first recipe, then makes the guest video on owner request", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
+      settings: { exportSelection: combinedFirst, videoQuality: "720p", frameRate: "24", audioFormat: "flac" },
+    }));
+    await uploadSource("video", "host video", t.host.token);
+    await uploadSource("audio", "guest microphone", t.guest.token);
+    await uploadSource("video", "guest camera", t.guest.token);
+    await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
+
+    // Simulate a settings change while queued. The render and its deferred output still
+    // use the configuration from the original queue transaction.
+    await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
+      settings: { exportSelection: full, videoQuality: "1080p", frameRate: "30" },
+    }));
+    vi.mocked(renderRecording).mockImplementationOnce(async (tracks, opts) => {
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "rendered");
+      await writeFile(path, "rendered media");
+      const media = tracks.map((track) => ({
+        path, kind: track.kind, participantId: track.participantId, trackId: track.trackId, durationMs: 1000,
+        contentType: track.kind === "audio" ? "audio/flac" : "video/mp4",
+        fileName: `${track.participantName} - ${track.kind}.${track.kind === "audio" ? "flac" : "mp4"}`,
+      }));
+      return [...media, { path, kind: "combined", durationMs: 1000, fileName: "Combined.mp4", contentType: "video/mp4" }];
+    });
+
+    await deferredRunner().drain();
+
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({
+      videoQuality: "720p", frameRate: "24", audioFormat: "flac",
+    }));
+    const summaryPath = `/recordings/${t.recordingId}`;
+    const summary = (await expectOk(t.hostBrowser.get(summaryPath))).body.recording;
+    expect(summary.processing).toBe("ready");
+    expect(summary.outputs.map((out: { fileName: string }) => out.fileName)).toEqual(["Combined.mp4", "Host - video.mp4", "Guest - audio.flac"]);
+    expect(summary.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "available" }]);
+    expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(false);
+
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 })).toMatchObject({ status: 202, body: { state: "queued" } });
+    stagedRender();
+    await deferredRunner().drain();
+
+    expect(vi.mocked(renderRecording).mock.calls[1]![1]).toMatchObject({ guestVideoOnly: true, videoQuality: "720p", frameRate: "24" });
+    const ready = (await expectOk(t.hostBrowser.get(summaryPath))).body.recording;
+    expect(ready.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "ready", outputId: expect.any(String) }]);
+    expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(true);
+  });
+
+  it("retries a failed guest video against the same recipe only when asked", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await published("original video", false);
+    await expectOk(t.hostBrowser.post(requestPath(), { revision: 1 }));
+    vi.mocked(renderRecording).mockRejectedValueOnce(new Error("transient render failure"));
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    const [failed] = await work();
+    expect(failed).toMatchObject({ state: "failed" });
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 })).toMatchObject({ status: 202, body: { state: "failed" } });
+
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1, retry: true })).toMatchObject({ status: 202, body: { state: "queued" } });
+    expect(await work()).toEqual([{ ...failed, state: "queued" }]);
+    stagedRender();
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    expect(await work()).toEqual([{ ...failed, state: "done" }]);
+  });
+
   const schedulePurge = () => t.db.query(
     "INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId],
   );
