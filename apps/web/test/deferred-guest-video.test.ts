@@ -360,4 +360,54 @@ describe("deferred guest video", () => {
     expect(await outputs()).toEqual(prior);
     expect(storage.objects.has(prior[0]!.storage_key)).toBe(true);
   });
+
+  it("keeps a superseded upload tracked until its runner can discard it", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    stagedRender();
+    const upload = storage.uploadFrom.bind(storage);
+    let stagedWhileUploading = false;
+    let stagedKey: string | undefined;
+    vi.spyOn(storage, "uploadFrom").mockImplementationOnce(async (key, path, type) => {
+      stagedKey = key;
+      const size = await upload(key, path, type);
+      await t.db.query("UPDATE recordings SET revision = 2 WHERE id = $1", [t.recordingId]);
+      await deferredRunner().publishDeferredGuestVideo(t.recordingId, 1, t.guest.participantId, async () => {
+        throw new Error("Superseded work reached publication");
+      }, 1);
+      await deferredRunner().drain();
+      stagedWhileUploading = storage.objects.has(key);
+      return size;
+    });
+
+    await deferredRunner().drain();
+
+    expect(stagedWhileUploading).toBe(true);
+    expect(stagedKey).toBeDefined();
+    expect(storage.objects.has(stagedKey!)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+    expect((await outputs()).map((o) => o.kind)).toEqual(["combined"]);
+  });
+
+  it("preserves both videos in ZIP when a published file has the same name", async () => {
+    await published("original video", false);
+    const existing = `outputs/${t.sessionId}/${t.recordingId}/out_other_guest.mp4`;
+    const otherData = "other guest's published video";
+    storage.put(existing, otherData, "video/mp4");
+    await t.db.query(
+      `INSERT INTO outputs (id, recording_id, participant_id, kind, file_name, content_type, storage_key, bytes)
+       VALUES ('out_other_guest', $1, $2, 'video', 'Guest - video.mp4', 'video/mp4', $3, $4)`,
+      [t.recordingId, t.host.participantId, existing, otherData.length],
+    );
+    await enqueue(await owner());
+    stagedRender();
+
+    await deferredRunner().drain();
+
+    expect(await t.db.query("SELECT file_name FROM outputs WHERE recording_id = $1 AND kind = 'video' ORDER BY file_name",
+      [t.recordingId])).toEqual([{ file_name: "Guest (2) - video.mp4" }, { file_name: "Guest - video.mp4" }]);
+    const archive = await zip();
+    expect(archive.includes(Buffer.from(candidate))).toBe(true);
+    expect(archive.includes(Buffer.from(otherData))).toBe(true);
+  });
 });
