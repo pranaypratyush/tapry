@@ -213,6 +213,32 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
     expect(readFileSync(out).equals(readFileSync(videoWebm))).toBe(true);
   });
 
+  it("renders only the requested guest's camera MP4 from synthetic inputs", async () => {
+    const camera = join(dir, "guest-camera.webm");
+    await run(ffmpeg, [
+      "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=12:d=1", "-an", "-c:v", "libvpx", camera,
+    ]);
+    const identity = { participantId: "guest", participantName: "Guest", offsetMs: 0 };
+    const files = await renderRecording([
+      { ...identity, trackId: "guest-mic", kind: "audio", rawPath: audioWebm },
+      { ...identity, trackId: "guest-camera", kind: "video", rawPath: camera },
+    ], {
+      ffmpeg, ffprobe, workDir: join(dir, "guest-video-only"), durationMs: 1000,
+      videoQuality: "720p", frameRate: "24", guestVideoOnly: true, loudness: PODCAST_LOUDNESS,
+    });
+
+    expect(files).toEqual([expect.objectContaining({
+      kind: "video", participantId: "guest", trackId: "guest-camera",
+      fileName: "Guest - video.mp4", contentType: "video/mp4", durationMs: 1000,
+    })]);
+    const path = files[0]!.path;
+    expect(probe(path, "format=format_name").split(",")).toContain("mp4");
+    expect(probe(path, "stream=codec_type")).toBe("video");
+    expect(probe(path, "stream=codec_name")).toBe("h264");
+    expect(probe(path, "stream=height")).toBe("720");
+    expect(probe(path, "stream=r_frame_rate")).toBe("24/1");
+  });
+
   it("renders aligned per-person WAV and MP4 plus a combined grid, all the same length", async () => {
     const rejoinedVideo = join(dir, "host-video.webm");
     const rejoinedAudio = join(dir, "host-audio.webm");
