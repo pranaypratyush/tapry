@@ -44,7 +44,7 @@ import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
 import { NOTES_ERROR_TEXT, NOTES_FILE, NOTES_MAX_CHARS, NotesError, notesModelFor, notesModels, queueNotes, type NotesConfig, type NotesModel } from "./notes";
-import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type QueuedExportRecipe, type RecordingProgress } from "./processing";
+import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type PublishedGuestVideoRecipe, type QueuedExportRecipe, type RecordingProgress } from "./processing";
 import { sendDueRecaps, sweepRecaps, type RecapMail } from "./recap";
 import { probeStorage } from "./storage-probe";
 import { APP_VERSION, freeBytes, gatherWorkerInfo, type WorkerInfo } from "./worker-info";
@@ -1067,7 +1067,7 @@ export class JobRunner {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [job.recording_id]);
       const [owned] = await tx.query(`SELECT id FROM jobs WHERE ${ownsJob} AND locked_until > clock_timestamp() FOR UPDATE`, claim());
       if (!owned) return;
-      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null; busy: boolean }>(
+      const [row] = await tx.query<{ session_id: string; processing: string; processing_error: string | null; media_version: number; published_media_version: number; revision: number; processed_at: string | null; started: string | null; deleted_at: Date | null; raw_deleted_at: Date | null; skipped_tracks: unknown[]; published_guest_video_recipe: PublishedGuestVideoRecipe | null; busy: boolean }>(
         `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 r.processing_started_at::text AS started, r.published_guest_video_recipe,
                 (EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running'))
@@ -1105,7 +1105,7 @@ export class JobRunner {
       // A track the files lack exists only in its upload.
       if (row.skipped_tracks.length > 0) return void (await done(tx, "kept: some tracks couldn't be read"));
       const recipe = row.published_guest_video_recipe;
-      const deferred = new Set(recipe?.selection.mode === "combined-first" ? recipe.deferredGuestIds : []);
+      const deferred = new Set(recipe?.selection?.mode === "combined-first" ? recipe.deferredGuestIds : []);
       if (!row.started || tracks.length === 0 || tracks.some((track) => {
         if (track.status === "recording" || track.recent) return true;
         if (!track.output_id && track.kind === "video" && deferred.has(track.participant_id)) return false;
@@ -1198,6 +1198,12 @@ export class JobRunner {
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow, render: NonNullable<Awaited<ReturnType<JobRunner["startProcessing"]>>>) {
     const { outputs, skipped, filtersFailed, settings, selection, deferredGuestIds } = await this.render(rec, work, render);
+    const discardUnpublished = async () => {
+      if (!outputs.length) return;
+      await this.storage.delete(outputs.map((o) => o.key))
+        .catch((err) => console.error("[worker] could not remove unpublished files:", String(err)));
+    };
+    try { throwIfCancelled(); } catch (err) { await discardUnpublished(); throw err; }
     const recipe: DeferredGuestVideoWork["recipe"] = {
       selection,
       ...(selection.mode === "combined-first" && { deferredGuestIds }),
@@ -1206,12 +1212,6 @@ export class JobRunner {
       levelLoudness: settings.levelLoudness,
       applyFilters: render.apply_filters,
     };
-    const discardUnpublished = async () => {
-      if (!outputs.length) return;
-      await this.storage.delete(outputs.map((o) => o.key))
-        .catch((err) => console.error("[worker] could not remove unpublished files:", String(err)));
-    };
-    try { throwIfCancelled(); } catch (err) { await discardUnpublished(); throw err; }
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean; published_media_version: number }>(

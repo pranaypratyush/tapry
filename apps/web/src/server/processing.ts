@@ -1,4 +1,4 @@
-import { studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
+import { parseExportSelection, studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
 import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
 import { ApiError } from "./errors";
@@ -17,14 +17,16 @@ export type ScheduleProcessing = (recordingId: string, tx: Queryable) => Promise
 
 export type ProcessingStatus = "pending" | "queued" | "processing" | "ready" | "failed";
 
+export type PublishedGuestVideoRecipe = Pick<StudioSettings, "videoQuality" | "frameRate" | "levelLoudness"> & {
+  selection?: ExportSelection;
+  applyFilters: boolean;
+  deferredGuestIds?: string[];
+};
+
 export interface DeferredGuestVideoWork {
   expected_revision: number;
   guest_id: string;
-  recipe: Pick<StudioSettings, "videoQuality" | "frameRate" | "levelLoudness"> & {
-    selection: ExportSelection;
-    applyFilters: boolean;
-    deferredGuestIds?: string[];
-  };
+  recipe: PublishedGuestVideoRecipe & { selection: ExportSelection };
   state: "queued" | "running" | "done" | "failed" | "stale";
 }
 
@@ -195,7 +197,7 @@ export class ProcessingService {
       await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
       const [recording] = await tx.query<{
         revision: number; processed_at: Date | null; raw_deleted_at: Date | null; source_current: boolean;
-        published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
+        published_guest_video_recipe: PublishedGuestVideoRecipe | null;
       }>(
         `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe,
                 r.media_version = r.published_media_version AS source_current
@@ -209,10 +211,11 @@ export class ProcessingService {
         throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
       }
 
-      const recipe = recording.published_guest_video_recipe;
-      if (!recipe) {
+      const publishedRecipe = recording.published_guest_video_recipe;
+      if (!publishedRecipe) {
         throw new ApiError(409, "revision_recipe_unavailable", "Process this recording again to save the guest-video recipe");
       }
+      const recipe = { ...publishedRecipe, selection: parseExportSelection(publishedRecipe.selection) };
       const key = [recordingId, expectedRevision, guestId];
       const [existing] = await tx.query<DeferredGuestVideoWork>(
         `SELECT expected_revision, guest_id, recipe, state FROM deferred_guest_video_work
@@ -404,7 +407,7 @@ export class ProcessingService {
       apply_filters: boolean;
       has_filters: boolean;
       filters_failed: RecordingSummary["filtersFailed"];
-      published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
+      published_guest_video_recipe: PublishedGuestVideoRecipe | null;
       source_current: boolean;
     }>(
       `SELECT r.id, st.id AS studio_id, st.name AS studio_name, r.number, r.raw_deleted_at, r.keep_until, r.session_id, r.status, r.processing, r.processing_error, r.skipped_tracks, r.revision, r.transcript, r.notes, r.notes_error, r.started_at, r.stopped_at,
@@ -462,7 +465,7 @@ export class ProcessingService {
       [rows.map((r) => r.id)],
     );
     const deferredIds = this.deferredGuestVideo && owner.id === owner.accountId && !owner.viewer && !owner.apiKey
-      ? rows.filter((r) => r.published_guest_video_recipe?.selection.mode === "combined-first" &&
+      ? rows.filter((r) => r.published_guest_video_recipe?.selection?.mode === "combined-first" &&
           r.published_guest_video_recipe.deferredGuestIds?.length).map((r) => r.id)
       : [];
     const deferredWork = deferredIds.length ? await this.db.query<{
@@ -583,7 +586,7 @@ export class ProcessingService {
     const [rec] = await this.db.query<{
       processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
       revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
-      published_guest_video_recipe: DeferredGuestVideoWork["recipe"] | null;
+      published_guest_video_recipe: PublishedGuestVideoRecipe | null;
     }>(
       `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks,
               r.published_guest_video_recipe FROM recordings r
@@ -629,7 +632,7 @@ export class ProcessingService {
     ];
     const recipe = rec.published_guest_video_recipe;
     const videoIds = new Set(files.filter((file) => file.kind === "video").map((file) => file.participant_id));
-    const omittedGuests = recipe?.selection.mode === "combined-first"
+    const omittedGuests = recipe?.selection?.mode === "combined-first"
       ? (recipe.deferredGuestIds ?? []).filter((id) => !videoIds.has(id))
       : [];
     const omitted = omittedGuests.length ? await this.db.query<{ display_name: string }>(
