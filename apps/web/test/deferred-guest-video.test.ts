@@ -259,7 +259,7 @@ describe("deferred guest video", () => {
     await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
       settings: { exportSelection: full, videoQuality: "1080p", frameRate: "30" },
     }));
-    vi.mocked(renderRecording).mockImplementationOnce(async (tracks, opts) => {
+    vi.mocked(renderRecording).mockImplementation(async (tracks, opts) => {
       await mkdir(opts.workDir, { recursive: true });
       const path = join(opts.workDir, "rendered");
       await writeFile(path, "rendered media");
@@ -283,11 +283,21 @@ describe("deferred guest video", () => {
     expect(summary.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "available" }]);
     expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(false);
 
-    expect(await t.hostBrowser.post(requestPath(), { revision: 1 })).toMatchObject({ status: 202, body: { state: "queued" } });
+    // A later upload triggers a new publication, still using the queued recipe.
+    await uploadSource("audio", "late host microphone", t.host.token);
+    await deferredRunner().drain();
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(renderRecording).mock.calls[1]![1]).toMatchObject({ videoQuality: "720p", frameRate: "24", audioFormat: "flac" });
+    const updated = (await expectOk(t.hostBrowser.get(summaryPath))).body;
+    expect(updated).toMatchObject({ revision: 2, deferredGuestVideos: summary.deferredGuestVideos });
+    expect(updated.outputs.map((out: { fileName: string }) => out.fileName))
+      .toEqual(["Combined.mp4", "Host - audio.flac", "Host - video.mp4", "Guest - audio.flac"]);
+
+    expect(await t.hostBrowser.post(requestPath(), { revision: 2 })).toMatchObject({ status: 202, body: { state: "queued" } });
     stagedRender();
     await deferredRunner().drain();
 
-    expect(vi.mocked(renderRecording).mock.calls[1]![1]).toMatchObject({ guestVideoOnly: true, videoQuality: "720p", frameRate: "24" });
+    expect(vi.mocked(renderRecording).mock.calls[2]![1]).toMatchObject({ guestVideoOnly: true, videoQuality: "720p", frameRate: "24" });
     const ready = (await expectOk(t.hostBrowser.get(summaryPath))).body;
     expect(ready.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "ready", outputId: expect.any(String) }]);
     expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(true);
