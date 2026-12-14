@@ -26,6 +26,11 @@ it('uses NVENC and CUDA overlays and recovers from a forced CUDA decode failure'
     expect(skipped).toEqual([]); expect(failed).toEqual([]);
     const video = outputs.find(o => o.kind === 'combined'); expect(video).toBeDefined();
     execFileSync(real, ['-v','error','-i',video!.path,'-f','null','-'], { stdio: 'pipe' });
+    const pixel = (at: number, x: number, y: number) => [...execFileSync(real, ['-v','error','-ss',String(at),'-i',video!.path,'-frames:v','1','-vf',`crop=2:2:${x}:${y},scale=1:1`,'-pix_fmt','rgb24','-f','rawvideo','-'])];
+    const speaker = pixel(1, 100, 100), share = pixel(5, 100, 100), pip = pixel(5, 1700, 900);
+    expect(speaker[0]).toBeGreaterThan(speaker[2]! + 40);
+    expect(share.reduce((a,b) => a+b, 0)).toBeGreaterThan(600);
+    expect(pip[0]).toBeGreaterThan(pip[2]! + 40);
     const entries = readFileSync(trace, 'utf8').trim().split('\n').map(x => JSON.parse(x) as Trace);
     const combined = entries.filter(x => x.args.at(-1)?.endsWith('/combined.mp4') && x.args.at(-1)?.includes(`/${mode}/`));
     const hardware = combined.find(x => x.args.includes('-hwaccel'));
