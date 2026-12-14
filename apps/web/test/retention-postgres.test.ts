@@ -56,7 +56,10 @@ async function fixture(opts: { repeatableRead?: boolean } = {}) {
       if (finish) await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 0 }));
       return trackId as string;
     };
-    const first = await create("first", true);
+    const first = await create("first", false);
+    // A signed URL issued before completion can finish and commit after processing starts.
+    await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${first}/chunks/1/upload-url`, { bytes: 4, sha256: sha256("late"), mimeType: "audio/webm;codecs=opus" }));
+    await expectOk(t.call(`/sessions/${t.sessionId}/tracks/${first}/complete`, { stoppedAt: t.now(), lastSeq: 0 }));
     await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
     await t.db.query("DELETE FROM jobs WHERE recording_id = $1", [t.recordingId]);
     const key = `outputs/${t.sessionId}/${t.recordingId}/first.wav`;
@@ -73,6 +76,29 @@ async function fixture(opts: { repeatableRead?: boolean } = {}) {
     await t.db.close();
     throw err;
   }
+}
+
+/** The next successful publication schedules fresh retention and eventually purges covered uploads. */
+async function rerenderAndPurge(f: Awaited<ReturnType<typeof fixture>>) {
+  const { t, other, storage, first } = f;
+  let collected = "";
+  vi.mocked(renderRecording).mockImplementationOnce(async ([track], opts) => {
+    collected = await readFile(track!.rawPath, "utf8");
+    await mkdir(opts.workDir, { recursive: true });
+    const path = join(opts.workDir, "render.wav");
+    await writeFile(path, collected);
+    return [
+      { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+      { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+    ];
+  });
+  await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+  await bounded(new JobRunner(other, storage, { ffmpeg: "unused", ffprobe: "unused", rawRetentionMs: 0 }).drain(), "rerender and new purge");
+  expect(collected).toBe("firstlate");
+  expect(await other.query("SELECT status, error FROM jobs WHERE recording_id = $1 AND type = 'purge_raw' AND id <> 'job_raw'", [t.recordingId])).toEqual([{ status: "done", error: null }]);
+  expect(await other.query("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ raw_deleted_at: expect.any(Date) }]);
+  expect(await other.query("SELECT seq FROM chunks WHERE track_id = $1", [first])).toEqual([]);
+  expect(storage.objects.has(chunkStorageKey(t.sessionId, first, 1))).toBe(false);
 }
 
 /** Pause the API's real chunk transaction after INSERT, while it holds the recording lock. */
@@ -158,8 +184,10 @@ it.skipIf(!serverUrl)("keeps a chunk that commits while purge waits under a repe
     expect.soft(await other.query("SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId])).toEqual([{ raw_deleted_at: null }]);
     expect.soft(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
     expect.soft(storage.objects.has(chunkStorageKey(t.sessionId, first, 1))).toBe(true);
-    expect(await other.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
+    expect(await other.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: "kept: not fully processed" }]);
     expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([]);
+    vi.mocked(storage.head).mockRestore();
+    await rerenderAndPurge(f);
   } finally {
     await other.close();
     await t.db.close();
@@ -399,7 +427,8 @@ it.skipIf(!serverUrl)("keeps a chunk inserted after collection even when its tra
 }, 30000);
 
 it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late chunk", async () => {
-  const { t, other, storage, first, key: outputKey } = await fixture();
+  const f = await fixture();
+  const { t, other, storage, first, key: outputKey } = f;
   try {
     const chunkKey = chunkStorageKey(t.sessionId, first, 1);
     storage.put(chunkKey, "late");
@@ -421,11 +450,14 @@ it.skipIf(!serverUrl)("rechecks the evidence after an output HEAD commits a late
     const [job] = await other.query<{ status: string }>("SELECT status FROM jobs WHERE id = 'job_raw'");
     expect(called).toBe(1);
     expect(row!.raw_deleted_at).toBeNull();
-    expect(job!.status).toBe("queued");
+    expect(job!.status).toBe("done");
+    expect(await other.query("SELECT status, error FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "done", error: "kept: not fully processed" }]);
     expect(await other.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([]);
     expect(storage.objects.has(chunkKey)).toBe(true);
     expect(storage.objects.has(chunkStorageKey(t.sessionId, first, 0))).toBe(true);
     expect(await other.query("SELECT seq FROM chunks WHERE track_id = $1 ORDER BY seq", [first])).toEqual([{ seq: 0 }, { seq: 1 }]);
+    vi.mocked(storage.head).mockRestore();
+    await rerenderAndPurge(f);
   } finally {
     await other.close();
     await t.db.close();
