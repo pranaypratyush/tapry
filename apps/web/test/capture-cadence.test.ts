@@ -67,3 +67,14 @@ it("cancels a sample when the owner goes away", async () => {
   expect(cancel).toHaveBeenCalledOnce();
   expect(clone.stop).toHaveBeenCalledOnce();
 });
+
+it("does not report a cadence when decoded frame dimensions are unavailable", async () => {
+  const clone = { stop: vi.fn() };
+  vi.stubGlobal("MediaStreamTrackProcessor", class { readable = new ReadableStream({ start(controller) {
+    for (const timestamp of [0, 500_000]) controller.enqueue({ timestamp, displayWidth: NaN, displayHeight: 480, close() {} });
+    controller.close();
+  } }); });
+  const result = await sampleCameraCadence({ clone: () => clone } as unknown as MediaStreamTrack);
+  expect(result).toBeNull();
+  expect(clone.stop).toHaveBeenCalledOnce();
+});

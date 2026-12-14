@@ -47,7 +47,7 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
       } finally { frame.close(); }
       if (count >= 300) break;
     }
-    if (opts.signal?.aborted || count < 2 || first === undefined || last === undefined || last <= first || width <= 0 || height <= 0) return null;
+    if (opts.signal?.aborted || count < 2 || first === undefined || last === undefined || last <= first || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
     // Include stalls around the burst rather than extrapolating from two early frames.
     const spanMs = Math.max((last - first) / 1000, performance.now() - sampleStarted);
     return { fps: Math.round(((count - 1) * 1000 / spanMs) * 10) / 10, width, height };
