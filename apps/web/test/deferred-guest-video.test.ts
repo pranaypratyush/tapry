@@ -1,9 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { probeStreams, renderRecording } from "@tapry/worker";
 import { execFileSync } from "node:child_process";
 import { chunkStorageKey } from "@tapry/shared";
 import type { User } from "../src/server/auth";
-import { JobRunner } from "../src/server/jobs";
+import { JobRunner, type JobRunnerOptions } from "../src/server/jobs";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
+
+vi.mock("@tapry/worker", async (importOriginal) => {
+  const worker = await importOriginal<typeof import("@tapry/worker")>();
+  return { ...worker, renderRecording: vi.fn(worker.renderRecording), probeStreams: vi.fn(worker.probeStreams) };
+});
 
 describe("deferred guest video", () => {
   let t: Awaited<ReturnType<typeof setup>>;
@@ -13,9 +21,12 @@ describe("deferred guest video", () => {
     storage = new FakeStorage();
     t = await setup(storage);
   });
-  afterEach(() => t?.db.close());
+  afterEach(async () => {
+    vi.resetAllMocks();
+    await t?.db.close();
+  });
 
-  async function published(media: string | Buffer = "original video") {
+  async function published(media: string | Buffer = "original video", includeGuest = true) {
     const mimeType = "video/webm;codecs=vp8";
     const { trackId } = (await expectOk(t.call(`/sessions/${t.sessionId}/tracks`, {
       recordingId: t.recordingId, kind: "video", mimeType, startedAt: t.now(),
@@ -34,7 +45,7 @@ describe("deferred guest video", () => {
     await t.db.query("DELETE FROM jobs WHERE recording_id = $1", [t.recordingId]);
     await t.db.query(`UPDATE recordings SET processing = 'ready', revision = 1, published_media_version = media_version,
                         processed_at = clock_timestamp(), processing_started_at = clock_timestamp() WHERE id = $1`, [t.recordingId]);
-    for (const kind of ["video", "combined"]) {
+    for (const kind of includeGuest ? ["video", "combined"] : ["combined"]) {
       const key = `outputs/${t.sessionId}/${t.recordingId}/${kind}.mp4`;
       const data = `published ${kind}`;
       storage.put(key, data, "video/mp4");
@@ -132,7 +143,8 @@ describe("deferred guest video", () => {
   const schedulePurge = () => t.db.query(
     "INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId],
   );
-  const runner = () => new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe" });
+  const runner = (opts: Partial<JobRunnerOptions> = {}) =>
+    new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", ...opts });
   const rawRemoved = async () => (await t.db.query<{ raw_deleted_at: Date | null }>(
     "SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId],
   ))[0]!.raw_deleted_at;
@@ -185,6 +197,8 @@ describe("deferred guest video", () => {
   });
 
   it("marks active work stale when a new revision publishes", async () => {
+    const worker = await vi.importActual<typeof import("@tapry/worker")>("@tapry/worker");
+    vi.mocked(renderRecording).mockImplementationOnce(worker.renderRecording);
     const media = execFileSync("ffmpeg", [
       "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=12:d=1",
       "-c:v", "libvpx", "-f", "webm", "pipe:1",
@@ -213,5 +227,137 @@ describe("deferred guest video", () => {
     expect(await runner().publishDeferredGuestVideo(t.recordingId, 1, t.guest.participantId, publish)).toBe(false);
     expect(publish).not.toHaveBeenCalled();
     expect(await work()).toEqual([expect.objectContaining({ expected_revision: 1, state: "stale" })]);
+  });
+
+  const candidate = "deferred guest video bytes";
+  const stagedRender = () => {
+    vi.mocked(probeStreams).mockResolvedValue(["video"]);
+    vi.mocked(renderRecording).mockImplementation(async (tracks, opts) => {
+      const track = tracks.find((item) => item.kind === "video")!;
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "guest.mp4");
+      await writeFile(path, candidate);
+      return [{
+        path, kind: "video", participantId: track.participantId, trackId: track.trackId,
+        durationMs: 1000, contentType: "video/mp4", fileName: "Guest - video.mp4",
+      }];
+    });
+  };
+  const deferredRunner = (opts: Partial<JobRunnerOptions> = {}) => runner({ deferredGuestVideo: true, ...opts });
+  const outputs = () => t.db.query<{ id: string; kind: string; storage_key: string }>(
+    "SELECT id, kind, storage_key FROM outputs WHERE recording_id = $1 ORDER BY id", [t.recordingId],
+  );
+  async function zip() {
+    const cookie = [...t.hostBrowser.jar].map(([k, v]) => `${k}=${v}`).join("; ");
+    const response = await t.fetchFor()(`https://app.test/api/studios/${t.studio.id}/recordings/${t.recordingId}/zip`, {
+      headers: { host: "app.test", cookie },
+    });
+    expect(response.status).toBe(200);
+    return Buffer.from(await response.arrayBuffer());
+  }
+
+  it("claims work, keeps its recipe across a retry and exposes only committed files in ZIP", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    vi.mocked(renderRecording).mockRejectedValueOnce(new Error("temporary encoder failure"));
+
+    await deferredRunner().drain();
+
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(1);
+    expect(await work()).toEqual([expect.objectContaining({ state: "queued" })]);
+    await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { videoQuality: "720p", frameRate: "24" } }));
+    await t.db.query("UPDATE deferred_guest_video_work SET run_after = now() WHERE recording_id = $1", [t.recordingId]);
+    stagedRender();
+    const head = storage.head.bind(storage);
+    let zipWhileStaged: Buffer | undefined;
+    let manifestWhileStaged: Awaited<ReturnType<typeof outputs>> | undefined;
+    let stateWhileStaged: unknown;
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
+      expect(storage.objects.get(key)?.data.toString()).toBe(candidate);
+      stateWhileStaged = await work();
+      manifestWhileStaged = await outputs();
+      zipWhileStaged = await zip();
+      return head(key);
+    });
+
+    await deferredRunner().drain();
+
+    expect(stateWhileStaged).toEqual([expect.objectContaining({ state: "running" })]);
+    expect(manifestWhileStaged?.map((o) => o.kind)).toEqual(["combined"]);
+    expect(zipWhileStaged?.includes(Buffer.from(candidate))).toBe(false);
+    const [inputs, options] = vi.mocked(renderRecording).mock.calls[1]!;
+    expect(inputs.map((input) => input.participantId)).toEqual([t.guest.participantId]);
+    expect(options).toMatchObject({ videoQuality: "1080p", frameRate: "30", guestVideoOnly: true });
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+    expect((await zip()).includes(Buffer.from(candidate))).toBe(true);
+    expect((await outputs()).map((o) => o.kind)).toEqual(["combined", "video"]);
+    await deferredRunner().drain();
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails at the attempt bound and cleans a staged object that fails size validation", async () => {
+    await published("original video", false);
+    const before = await outputs();
+    await enqueue(await owner());
+    stagedRender();
+    const upload = storage.uploadFrom.bind(storage);
+    let stagedKey: string | undefined;
+    vi.spyOn(storage, "uploadFrom").mockImplementationOnce(async (key, path, type) => {
+      stagedKey = key;
+      const bytes = await upload(key, path, type);
+      storage.put(key, "truncated", type);
+      return bytes;
+    });
+
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    await deferredRunner({ maxAttempts: 1 }).drain();
+
+    expect(stagedKey).toBeDefined();
+    expect(storage.objects.has(stagedKey!)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "failed" })]);
+    expect(await outputs()).toEqual(before);
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers an expired claim and removes the staged object left by a crashed runner", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    const orphan = `outputs/${t.sessionId}/${t.recordingId}/out_abandoned.mp4`;
+    storage.put(orphan, "abandoned bytes");
+    await t.db.query(
+      `UPDATE deferred_guest_video_work SET state = 'running', attempts = 1,
+       locked_until = now() - interval '1 minute', staged_key = $2 WHERE recording_id = $1`,
+      [t.recordingId, orphan],
+    );
+    stagedRender();
+
+    await deferredRunner().drain();
+
+    expect(storage.objects.has(orphan)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
+    expect(await t.db.query("SELECT attempts FROM deferred_guest_video_work WHERE recording_id = $1", [t.recordingId]))
+      .toEqual([{ attempts: 2 }]);
+  });
+
+  it("cleans only the staged guest file when a new revision wins before publication", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    const prior = await outputs();
+    stagedRender();
+    const head = storage.head.bind(storage);
+    let stagedKey: string | undefined;
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key) => {
+      stagedKey = key;
+      await t.db.query("UPDATE recordings SET revision = 2 WHERE id = $1", [t.recordingId]);
+      return head(key);
+    });
+
+    await deferredRunner().drain();
+
+    expect(stagedKey).toBeDefined();
+    expect(storage.objects.has(stagedKey!)).toBe(false);
+    expect(await work()).toEqual([expect.objectContaining({ state: "stale" })]);
+    expect(await outputs()).toEqual(prior);
+    expect(storage.objects.has(prior[0]!.storage_key)).toBe(true);
   });
 });
