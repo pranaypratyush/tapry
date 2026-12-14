@@ -257,7 +257,7 @@ describe("deferred guest video", () => {
     // Simulate a settings change while queued. The render and its deferred output still
     // use the configuration from the original queue transaction.
     await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
-      settings: { exportSelection: full, videoQuality: "1080p", frameRate: "30" },
+      settings: { exportSelection: full, videoQuality: "1080p", frameRate: "30", deleteAfterDays: 1 },
     }));
     vi.mocked(renderRecording).mockImplementation(async (tracks, opts) => {
       await mkdir(opts.workDir, { recursive: true });
@@ -281,7 +281,10 @@ describe("deferred guest video", () => {
     expect(summary.processing).toBe("ready");
     expect(summary.outputs.map((out: { fileName: string }) => out.fileName)).toEqual(["Combined.mp4", "Host - video.mp4", "Guest - audio.flac"]);
     expect(summary.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "available" }]);
-    expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(false);
+    expect.soft(summary.keepUntil).toEqual(expect.any(Number));
+    const beforeZip = await zip();
+    expect(beforeZip.includes(Buffer.from("Guest - video.mp4"))).toBe(false);
+    expect.soft(beforeZip.toString().includes("Separate guest videos omitted for Guest.")).toBe(true);
 
     // A later upload triggers a new publication, still using the queued recipe.
     await uploadSource("audio", "late host microphone", t.host.token);
@@ -300,7 +303,9 @@ describe("deferred guest video", () => {
     expect(vi.mocked(renderRecording).mock.calls[2]![1]).toMatchObject({ guestVideoOnly: true, videoQuality: "720p", frameRate: "24" });
     const ready = (await expectOk(t.hostBrowser.get(summaryPath))).body;
     expect(ready.deferredGuestVideos).toEqual([{ guestId: t.guest.participantId, name: "Guest", state: "ready", outputId: expect.any(String) }]);
-    expect((await zip()).includes(Buffer.from("Guest - video.mp4"))).toBe(true);
+    const afterZip = await zip();
+    expect(afterZip.includes(Buffer.from("Guest - video.mp4"))).toBe(true);
+    expect(afterZip.toString()).not.toContain("Separate guest videos omitted for Guest.");
   });
 
   it("applies the existing raw-retention job to a verified combined-first revision", async () => {
