@@ -109,6 +109,44 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([first]);
   });
 
+  it("takes the first deferred recipe from what actually published before settings changed", async () => {
+    await published();
+    await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
+      settings: { videoQuality: "720p", frameRate: "24", levelLoudness: false },
+    }));
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`, { filters: false }));
+    vi.mocked(renderRecording).mockImplementationOnce(async ([track], opts) => {
+      await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, {
+        settings: { videoQuality: "1080p", frameRate: "30", levelLoudness: true },
+      }));
+      await t.db.query("UPDATE recordings SET apply_filters = true WHERE id = $1", [t.recordingId]);
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "rendered.mp4");
+      await writeFile(path, "rendered revision");
+      const metadata = { path, contentType: "video/mp4", durationMs: 1000 };
+      return [
+        { ...metadata, kind: "video", trackId: track!.trackId, participantId: track!.participantId, fileName: "Guest - video.mp4" },
+        { ...metadata, kind: "combined", fileName: "Combined.mp4" },
+      ];
+    });
+
+    await runner().drain();
+
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({
+      videoQuality: "720p", frameRate: "24", loudness: null,
+    }));
+    const revision = await enqueue(await owner(), 2);
+    expect(revision.recipe).toEqual({
+      selection: { version: 1, mode: "full" }, videoQuality: "720p", frameRate: "24", levelLoudness: false, applyFilters: false,
+    });
+  });
+
+  it("fails closed for a published revision without any saved recipe", async () => {
+    await published();
+    await expect(enqueue(await owner())).rejects.toMatchObject({ status: 409, code: "revision_recipe_unavailable" });
+    expect(await work()).toEqual([]);
+  });
+
   const requestPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}/guests/${t.guest.participantId}/video`;
 
   it("keeps the deferred video route unavailable by default", async () => {
