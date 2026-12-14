@@ -1,8 +1,9 @@
-import React from "react";
+import React, { type FormEvent } from "react";
+import { studioSettings } from "@tapry/shared";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GuestVideoRows } from "../src/components/deferred-guest-videos";
-import { ExportModeField } from "../src/components/studio-forms";
+import { ExportModeField, StudioSettingsForm } from "../src/components/studio-forms";
 import type { DeferredGuestVideoSummary } from "../src/server/processing";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh() {} }) }));
@@ -65,4 +66,42 @@ it("keeps ready downloads visible and refuses actions for removed or superseded 
 it("shows when originals become eligible for removal using the configured days", () => {
   const html = guestRows(false, true, 3);
   expect(html).toMatch(/Original uploads can be removed from Dec 17, 2026.*12:00 PM UTC/);
+});
+
+it.each([
+  { name: "flag-off save", exportPolicy: null, section: "recording", selection: undefined },
+  { name: "guest settings save", exportPolicy: { immediate: false, rawRetentionDays: 7 }, section: "guests", selection: undefined },
+  { name: "enabled recording save", exportPolicy: { immediate: false, rawRetentionDays: 7 }, section: "recording",
+    selection: { version: 1, mode: "combined-first" } },
+] as const)("sends the appropriate export field on $name", async ({ exportPolicy, section, selection }) => {
+  const fields = new FormData();
+  fields.set("name", "Studio");
+  fields.set("frameRate", "25");
+  if (selection) fields.set("exportMode", "combined-first");
+  vi.stubGlobal("FormData", vi.fn(function () { return fields; }));
+  const fetch = vi.fn(async (_url: string, _options: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetch);
+  let submit!: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+  function CaptureForm() {
+    const form = StudioSettingsForm({ studioId: "std_studio", name: "Studio", hostName: "Host",
+      settings: studioSettings.parse({ exportSelection: { version: 1, mode: "combined-first" } }), exportPolicy, section });
+    submit = form.props.onSubmit;
+    return form;
+  }
+  renderToStaticMarkup(React.createElement(CaptureForm));
+  vi.useFakeTimers();
+  try {
+    await submit({ currentTarget: {}, preventDefault() {} } as FormEvent<HTMLFormElement>);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const [url, request] = fetch.mock.calls[0]!;
+  expect(url).toBe("/api/studios/std_studio");
+  expect(request.method).toBe("PATCH");
+  const body = JSON.parse(String(request.body));
+  expect(body.settings.frameRate).toBe("25");
+  if (selection) expect(body.settings.exportSelection).toEqual(selection);
+  else expect(body.settings).not.toHaveProperty("exportSelection");
 });

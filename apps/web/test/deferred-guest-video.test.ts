@@ -5,6 +5,7 @@ import { currentCancelSignal, probeStreams, renderRecording } from "@tapry/worke
 import { execFileSync } from "node:child_process";
 import { chunkStorageKey } from "@tapry/shared";
 import type { DeferredGuestVideoWork } from "../src/server/processing";
+import { guestVideoPolicy } from "../src/server/services";
 import type { User } from "../src/server/auth";
 import { JobRunner, scratchInstance, temporaryClaimRemovable, type JobRunnerOptions } from "../src/server/jobs";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
@@ -309,6 +310,143 @@ describe("deferred guest video", () => {
     expect(await selectMode(combinedFirst)).toMatchObject({ status: 409, body: { error: "immediate_raw_purge" } });
   });
 
+  function mockMainRender() {
+    vi.mocked(renderRecording).mockImplementation(async (tracks, opts) => {
+      await mkdir(opts.workDir, { recursive: true });
+      const path = join(opts.workDir, "revision.mp4");
+      await writeFile(path, "rendered revision");
+      const video = tracks.filter((track) => track.kind === "video").map((track) => ({
+        path, kind: "video" as const, trackId: track.trackId, participantId: track.participantId,
+        fileName: `${track.participantName} - video.mp4`, contentType: "video/mp4", durationMs: 1000,
+      }));
+      return [...video, { path, kind: "combined", fileName: "Combined.mp4", contentType: "video/mp4", durationMs: 1000 }];
+    });
+  }
+
+  const studioPath = () => `/studios/${t.studio.id}`;
+  const stopRecording = () =>
+    expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
+  const savedRender = async () => (await t.db.query<{ queued_export_recipe: unknown }>(
+    "SELECT queued_export_recipe FROM recordings WHERE id = $1", [t.recordingId],
+  ))[0]!.queued_export_recipe;
+
+  it.each(["legacy", "full"] as const)("keeps late uploads live for %s full exports with the flag on", async (mode) => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await expectOk(t.hostBrowser.patch(studioPath(), {
+      settings: { videoQuality: "720p", frameRate: "24", ...(mode === "full" && { exportSelection: full }) },
+    }));
+    await uploadSource("video", "guest camera", t.guest.token);
+    await stopRecording();
+    expect.soft(await savedRender()).toBeNull();
+    mockMainRender();
+    await deferredRunner().drain();
+
+    await expectOk(t.hostBrowser.patch(studioPath(), { settings: { videoQuality: "1080p", frameRate: "30" } }));
+    await uploadSource("video", "late host camera", t.host.token);
+    await deferredRunner().drain();
+
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(renderRecording).mock.calls.map(([, opts]) => [opts.videoQuality, opts.frameRate]))
+      .toEqual([["720p", "24"], ["1080p", "30"]]);
+    const summary = (await expectOk(t.hostBrowser.get(`/recordings/${t.recordingId}`))).body;
+    expect(summary.revision).toBe(2);
+    expect(summary.outputs).toContainEqual(expect.objectContaining({ fileName: "Guest - video.mp4" }));
+  });
+
+  it("isolates flag-off enqueues and late renders from combined-first settings and saved recipes", async () => {
+    // A studio can still have the opt-in stored after the web flag is turned off.
+    await t.db.query(
+      "UPDATE studios SET settings = settings || $2::jsonb WHERE id = $1",
+      [t.studio.id, { exportSelection: combinedFirst }],
+    );
+    await expectOk(t.hostBrowser.patch(studioPath(), { settings: { videoQuality: "720p", frameRate: "24" } }));
+    await uploadSource("video", "guest camera", t.guest.token);
+    await stopRecording();
+    expect.soft(await savedRender()).toBeNull();
+    mockMainRender();
+    await runner().drain();
+
+    await expectOk(t.hostBrowser.patch(studioPath(), { settings: { videoQuality: "1080p", frameRate: "30" } }));
+    await uploadSource("video", "late host camera", t.host.token);
+    expect.soft(await savedRender()).toBeNull();
+    // Simulate a snapshot queued by an enabled web process before this worker was disabled.
+    await t.db.query("UPDATE recordings SET queued_export_recipe = $2 WHERE id = $1", [
+      t.recordingId, { settings: { exportSelection: combinedFirst, videoQuality: "720p", frameRate: "24" }, applyFilters: false },
+    ]);
+    await runner().drain();
+
+    expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(renderRecording).mock.calls.map(([, opts]) => [opts.videoQuality, opts.frameRate]))
+      .toEqual([["720p", "24"], ["1080p", "30"]]);
+    const summary = (await expectOk(t.hostBrowser.get(`/recordings/${t.recordingId}`))).body;
+    expect(summary.revision).toBe(2);
+    expect(summary.outputs).toContainEqual(expect.objectContaining({ fileName: "Guest - video.mp4" }));
+    expect(summary.deferredGuestVideos).toBeUndefined();
+  });
+
+  it("keeps opt-in, deferred summary data and UI policy behind owner access", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await published("original video", false, {
+      ...standardRecipe, selection: combinedFirst, deferredGuestIds: [t.guest.participantId],
+    });
+    const summaryPath = `/recordings/${t.recordingId}`;
+    const origin = { origin: "https://app.test" };
+    expect(guestVideoPolicy(t.services, await owner())).not.toBeNull();
+    expect((await expectOk(t.hostBrowser.get(summaryPath))).body.deferredGuestVideos)
+      .toEqual([expect.objectContaining({ guestId: t.guest.participantId, state: "available" })]);
+    for (const role of ["member", "viewer"] as const) {
+      const { link } = (await expectOk(t.hostBrowser.post("/members/invites", { email: `${role}@example.com`, role }, origin))).body;
+      const client = t.client();
+      const invite = new URL(link).pathname.split("/").at(-1);
+      await expectOk(client.post(`/invites/${invite}`, { name: role, password: "another correct horse" }, origin));
+      const user = (await expectOk(client.get("/auth/me"))).body.user as User;
+      expect(user.accountId).toBe((await owner()).accountId);
+      expect.soft(guestVideoPolicy(t.services, user)).toBeNull();
+      const summary = (await expectOk(client.get(summaryPath))).body;
+      expect.soft(summary.deferredGuestVideos).toBeUndefined();
+      expect.soft(summary.guestVideoSourceCurrent).toBeUndefined();
+      if (role === "member") {
+        await expectOk(client.patch(studioPath(), { settings: { frameRate: "25" } }, origin));
+      }
+      expect.soft(await client.patch(studioPath(), { settings: { exportSelection: combinedFirst } }, origin))
+        .toMatchObject({ status: 403 });
+    }
+    const { key } = (await expectOk(t.hostBrowser.post("/keys", { name: "Export integration" }, origin))).body;
+    const apiKey = t.client({ token: key });
+    await expectOk(apiKey.patch(studioPath(), { settings: { frameRate: "25" } }, origin));
+    expect.soft(await apiKey.patch(studioPath(), { settings: { exportSelection: combinedFirst } }, origin))
+      .toMatchObject({ status: 403, body: { error: "forbidden" } });
+    expect((await expectOk(t.hostBrowser.get(studioPath()))).body.settings.exportSelection).toBeUndefined();
+    await expectOk(selectMode(combinedFirst));
+  });
+
+  it("publishes a full export if an enabled worker has immediate raw purge", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await expectOk(selectMode(combinedFirst));
+    await uploadSource("video", "guest camera", t.guest.token);
+    await stopRecording();
+    expect(await savedRender()).toMatchObject({ settings: { exportSelection: combinedFirst } });
+    mockMainRender();
+    await deferredRunner({ rawRetentionMs: 0 }).drain();
+
+    const summary = (await expectOk(t.hostBrowser.get(`/recordings/${t.recordingId}`))).body;
+    expect(summary.outputs).toContainEqual(expect.objectContaining({ fileName: "Guest - video.mp4" }));
+    expect(summary.deferredGuestVideos).toBeUndefined();
+  });
+
+  it("refuses a guest with a camera track outside the published deferred list", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await published("original video", false, { ...standardRecipe, selection: combinedFirst, deferredGuestIds: [] });
+
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 }))
+      .toMatchObject({ status: 404, body: { error: "guest_video_not_found" } });
+    expect(await work()).toEqual([]);
+  });
+
   it("publishes the queued combined-first recipe, then makes the guest video on owner request", async () => {
     await t.db.close();
     t = await setup(storage, { deferredGuestVideo: true });
@@ -351,6 +489,7 @@ describe("deferred guest video", () => {
     const beforeZip = await zip();
     expect(beforeZip.includes(Buffer.from("Guest - video.mp4"))).toBe(false);
     expect.soft(beforeZip.toString().includes("Separate guest videos omitted for Guest.")).toBe(true);
+    expect(beforeZip.toString()).not.toContain("Every recording that was made is in them.");
 
     // A later upload triggers a new publication, still using the queued recipe.
     await uploadSource("audio", "late host microphone", t.host.token);
@@ -372,6 +511,7 @@ describe("deferred guest video", () => {
     const afterZip = await zip();
     expect(afterZip.includes(Buffer.from("Guest - video.mp4"))).toBe(true);
     expect(afterZip.toString()).not.toContain("Separate guest videos omitted for Guest.");
+    expect(afterZip.toString()).toContain("Every recording that was made is in them.");
   });
 
   it("applies the existing raw-retention job to a verified combined-first revision", async () => {
