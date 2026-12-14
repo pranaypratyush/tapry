@@ -393,13 +393,13 @@ describe("deferred guest video", () => {
 
     await deferredRunner().drain();
 
-    expect(stateWhileStaged).toEqual([expect.objectContaining({ state: "running" })]);
-    expect(manifestWhileStaged?.map((o) => o.kind)).toEqual(["combined"]);
-    expect(zipWhileStaged?.includes(Buffer.from(candidate))).toBe(false);
     const [inputs, options] = vi.mocked(renderRecording).mock.calls[1]!;
     expect(inputs.map((input) => input.participantId)).toEqual([t.guest.participantId]);
     expect(downloads.mock.calls.map(([key]) => key)).toEqual([guestRaw, guestRaw]);
     expect(options).toMatchObject({ videoQuality: "1080p", frameRate: "30", guestVideoOnly: true });
+    expect(stateWhileStaged).toEqual([expect.objectContaining({ state: "running" })]);
+    expect(manifestWhileStaged?.map((o) => o.kind)).toEqual(["combined"]);
+    expect(zipWhileStaged?.includes(Buffer.from(candidate))).toBe(false);
     expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
     expect((await zip()).includes(Buffer.from(candidate))).toBe(true);
     expect((await outputs()).map((o) => o.kind)).toEqual(["combined", "video"]);
