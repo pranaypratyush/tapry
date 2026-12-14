@@ -220,11 +220,13 @@ describe("deferred guest video", () => {
   const selectMode = (exportSelection: typeof combinedFirst | typeof full) =>
     t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { exportSelection } });
 
-  it("rejects combined-first studio settings while the server flag is off", async () => {
+  it("rejects explicit export selections while the server flag is off", async () => {
     expect(await selectMode(combinedFirst)).toMatchObject({ status: 409, body: { error: "deferred_guest_video_disabled" } });
     expect(await t.hostBrowser.post("/studios", { name: "Other show", settings: { exportSelection: combinedFirst } }))
       .toMatchObject({ status: 409, body: { error: "deferred_guest_video_disabled" } });
-    await expectOk(selectMode(full));
+    expect(await selectMode(full)).toMatchObject({ status: 409, body: { error: "deferred_guest_video_disabled" } });
+    const unchanged = await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { frameRate: "25" } }));
+    expect(unchanged.body.settings.exportSelection).toBeUndefined();
   });
 
   it("round-trips the versioned studio selection when enabled and rejects malformed versions", async () => {
