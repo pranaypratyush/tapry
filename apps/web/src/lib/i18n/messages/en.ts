@@ -116,6 +116,9 @@ export const en = {
   // The green room
   "gr.title": "Before you go in",
   "gr.body": "Check how you look and sound before you go in. This only takes a moment.",
+  "gr.cameraMeasured": "Camera sample: {width} × {height}, {fps} fps (requested {requested} fps). This does not test recording.",
+  "gr.cameraBelow": "Below the requested rate.",
+  "gr.cameraUnknown": "Camera frame rate could not be measured. Recording has not been tested.",
   "gr.wearing": "I'm wearing headphones, so other voices don't leak into my microphone.",
   "gr.checking": "Checking your storage and connection…",
   "gr.join": "Join the studio",

@@ -10,6 +10,7 @@ import { estimateClock, type ClockEstimate } from "@/lib/client/clock";
 import { useFilterPrefs } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { useDevices, useLocalMedia, useMicLevel, useStoredState, type Devices } from "@/lib/media/hooks";
+import { sampleCameraCadence, type CameraCadence } from "@/lib/media/capture-cadence";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { SelfVideo } from "./self-video";
@@ -59,6 +60,18 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   // Background blur: works out where the person is from its own copy of the camera, here already,
   // so it is ready (and they have seen it) before they go in.
   const blur = useBackgroundBlur(hasPicture ? stream : null, prefs);
+
+  const [cadence, setCadence] = useState<CameraCadence | null | undefined>(undefined);
+  useEffect(() => {
+    const track = stream?.getVideoTracks().find(t => t.readyState === "live");
+    setCadence(undefined);
+    if (!track || !hasPicture) return;
+    const stop = new AbortController();
+    void sampleCameraCadence(track, { signal: stop.signal }).then(result => {
+      if (!stop.signal.aborted) setCadence(result);
+    });
+    return () => stop.abort();
+  }, [stream, hasPicture]);
 
   // Headphones: pre-tick when the default output looks like a headset. Guests can untick.
   const detected = useRef(false);
@@ -164,6 +177,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
             onClose={filtersPanel.close}
             className="animate-fade-up"
           />
+        )}
+        {hasPicture && cadence !== undefined && (
+          <Notice tone={cadence && cadence.fps < Number(settings.frameRate) ? "warn" : "info"}>
+            {cadence ? t("gr.cameraMeasured", { width: cadence.width, height: cadence.height, fps: cadence.fps, requested: settings.frameRate }) : t("gr.cameraUnknown")}
+            {cadence && cadence.fps < Number(settings.frameRate) && <span> {t("gr.cameraBelow")}</span>}
+          </Notice>
         )}
         <LevelAdvice state={level.state} live={status === "live"} suspended={level.suspended} />
         {problem && (

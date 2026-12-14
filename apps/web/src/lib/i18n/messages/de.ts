@@ -110,6 +110,9 @@ export const de: Messages = {
 
   "gr.title": "Bevor Sie eintreten",
   "gr.body": "Prüfen Sie Bild und Ton, bevor Sie eintreten. Das dauert nur einen Moment.",
+  "gr.cameraMeasured": "Kameramessung: {width} × {height}, {fps} Bilder/s (angefordert: {requested} Bilder/s). Die Aufnahme wurde nicht geprüft.",
+  "gr.cameraBelow": "Unter der angeforderten Bildrate.",
+  "gr.cameraUnknown": "Die Bildrate der Kamera konnte nicht gemessen werden. Die Aufnahme wurde nicht geprüft.",
   "gr.wearing": "Ich trage Kopfhörer, damit andere Stimmen nicht in mein Mikrofon gelangen.",
   "gr.checking": "Speicher und Verbindung werden geprüft…",
   "gr.join": "Dem Studio beitreten",

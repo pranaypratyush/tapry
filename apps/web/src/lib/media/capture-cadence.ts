@@ -1,0 +1,62 @@
+/** A local measurement from actual delivered camera frames, never a requested constraint. */
+export interface CameraCadence {
+  fps: number;
+  width: number;
+  height: number;
+}
+
+type Frame = { timestamp: number; displayWidth: number; displayHeight: number; close(): void };
+type Processor = new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<Frame> };
+
+/** Read a short, bounded sample from a disposable camera clone. Unsupported means unknown. */
+export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durationMs?: number; signal?: AbortSignal } = {}): Promise<CameraCadence | null> {
+  const ProcessorClass = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: Processor }).MediaStreamTrackProcessor;
+  if (!ProcessorClass || opts.signal?.aborted) return null;
+  let clone: MediaStreamTrack | undefined;
+  let reader: ReadableStreamDefaultReader<Frame> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop!: () => void;
+  const ended = new Promise<null>(resolve => { stop = () => resolve(null); });
+  opts.signal?.addEventListener("abort", stop, { once: true });
+  try {
+    clone = track.clone();
+    reader = new ProcessorClass({ track: clone }).readable.getReader();
+    timer = setTimeout(stop, Math.min(5000, Math.max(500, opts.durationMs ?? 3000)));
+    const sampleStarted = performance.now();
+    let first: number | undefined;
+    let last: number | undefined;
+    let count = 0;
+    let width = 0, height = 0;
+    while (true) {
+      const pending = reader.read();
+      const next = await Promise.race([pending, ended]);
+      if (!next) {
+        // A frame that wins after the deadline must still be released.
+        void pending.then(result => { if (!result.done) result.value.close(); }).catch(() => {});
+        break;
+      }
+      if (next.done) break;
+      const frame = next.value;
+      try {
+        if (!Number.isFinite(frame.timestamp) || frame.timestamp < 0 || (last !== undefined && frame.timestamp <= last)) return null;
+        first ??= frame.timestamp;
+        last = frame.timestamp;
+        width = frame.displayWidth;
+        height = frame.displayHeight;
+        count++;
+      } finally { frame.close(); }
+      if (count >= 300) break;
+    }
+    if (opts.signal?.aborted || count < 2 || first === undefined || last === undefined || last <= first || width <= 0 || height <= 0) return null;
+    // Include stalls around the burst rather than extrapolating from two early frames.
+    const spanMs = Math.max((last - first) / 1000, performance.now() - sampleStarted);
+    return { fps: Math.round(((count - 1) * 1000 / spanMs) * 10) / 10, width, height };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", stop);
+    if (reader) void reader.cancel().catch(() => {});
+    clone?.stop();
+  }
+}

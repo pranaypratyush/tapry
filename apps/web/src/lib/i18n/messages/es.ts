@@ -110,6 +110,9 @@ export const es: Messages = {
 
   "gr.title": "Antes de entrar",
   "gr.body": "Comprueba cómo se te ve y se te oye antes de entrar. Es solo un momento.",
+  "gr.cameraMeasured": "Muestra de cámara: {width} × {height}, {fps} fps (solicitados {requested} fps). Esto no comprueba la grabación.",
+  "gr.cameraBelow": "Por debajo de la velocidad solicitada.",
+  "gr.cameraUnknown": "No se pudo medir la velocidad de la cámara. No se ha comprobado la grabación.",
   "gr.wearing": "Llevo auriculares, para que las otras voces no entren en mi micrófono.",
   "gr.checking": "Comprobando tu almacenamiento y tu conexión…",
   "gr.join": "Unirse al estudio",

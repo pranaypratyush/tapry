@@ -110,6 +110,9 @@ export const pt: Messages = {
 
   "gr.title": "Antes de entrar",
   "gr.body": "Veja como está a sua imagem e o seu som antes de entrar. É só um momento.",
+  "gr.cameraMeasured": "Amostra da câmara: {width} × {height}, {fps} fps (solicitados {requested} fps). Isto não testa a gravação.",
+  "gr.cameraBelow": "Abaixo da taxa solicitada.",
+  "gr.cameraUnknown": "Não foi possível medir a taxa de imagens da câmara. A gravação não foi testada.",
   "gr.wearing": "Estou a usar auscultadores, para que as outras vozes não entrem no meu microfone.",
   "gr.checking": "A verificar o armazenamento e a ligação…",
   "gr.join": "Entrar no estúdio",
