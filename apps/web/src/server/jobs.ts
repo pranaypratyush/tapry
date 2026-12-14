@@ -142,6 +142,17 @@ export function scratchInstance(databaseUrl?: string): string | null {
 }
 
 export async function temporaryClaimRemovable(db: Queryable, owner: { jobId: string; claimedAt: string }): Promise<boolean> {
+  if (owner.jobId.startsWith("deferred:")) {
+    const [, recordingId, revision, guestId] = owner.jobId.split(":");
+    if (!recordingId || !revision || !guestId || !/^\d+$/.test(revision)) return false;
+    const [row] = await db.query<{ removable: boolean }>(
+      `SELECT (coalesce(locked_until, claimed_at, '-infinity'::timestamptz) < now() - interval '10 minutes'
+                OR (claimed_at <> $4::timestamptz AND claimed_at < now() - interval '10 minutes')) AS removable
+       FROM deferred_guest_video_work WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3`,
+      [recordingId, Number(revision), guestId, owner.claimedAt],
+    );
+    return !row || row.removable === true;
+  }
   const rows = await db.query<{ removable: boolean }>(
     `SELECT ((status = 'running' AND run_after <> $2::timestamptz AND run_after < now() - interval '10 minutes')
              OR coalesce(locked_until, finished_at, '-infinity'::timestamptz) < now() - interval '10 minutes') AS removable
@@ -163,8 +174,10 @@ type DeferredGuestVideoJob = DeferredGuestVideoWork & Omit<RecordingRow, "settin
   staged_key: string | null;
 };
 
+type DeferredGuestVideoClaim = DeferredGuestVideoJob & { claimed_at: string };
+
 const DEFERRED_WORK_KEY = "recording_id = $1 AND expected_revision = $2 AND guest_id = $3";
-const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND locked_until > clock_timestamp()`;
+const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND claimed_at = $5::timestamptz AND locked_until > clock_timestamp()`;
 
 interface RenderChunk {
   track_id: string;
@@ -194,6 +207,7 @@ export class JobRunner {
   private stopped = false;
   private kicked = false;
   private current: JobRow | null = null;
+  private deferredCurrent: DeferredGuestVideoClaim | null = null;
   private active: Promise<void> | null = null;
   private abort: AbortController | null = null;
   private shuttingDown = false;
@@ -307,7 +321,10 @@ export class JobRunner {
       new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
     ]);
     clearTimeout(timer);
-    if (!job) return null;
+    if (!job) {
+      if (!finished && this.deferredCurrent) await this.releaseDeferredAttempt(this.deferredCurrent, false);
+      return null;
+    }
     if (!finished) {
       // Keep the lock, but don't charge a graceful stop against the crash ceiling.
       await this.db.query(
@@ -362,6 +379,7 @@ export class JobRunner {
             } finally {
               this.active = null;
               this.abort = null;
+              this.deferredCurrent = null;
             }
             if (!worked) break;
             continue;
@@ -766,13 +784,14 @@ export class JobRunner {
         await tx.query(`UPDATE deferred_guest_video_work SET state = $4, locked_until = NULL WHERE ${DEFERRED_WORK_KEY}`, [...key, terminal]);
         return { job: row };
       }
-      await tx.query(
+      const [lease] = await tx.query<{ claimed_at: string }>(
         `UPDATE deferred_guest_video_work SET state = 'running', attempts = attempts + 1,
-           locked_until = clock_timestamp() + make_interval(secs => $4) WHERE ${DEFERRED_WORK_KEY}`,
+           claimed_at = clock_timestamp(), locked_until = clock_timestamp() + make_interval(secs => $4)
+         WHERE ${DEFERRED_WORK_KEY} RETURNING claimed_at::text AS claimed_at`,
         [...key, this.lockSeconds()],
       );
       const source = await this.readRenderInputs(tx, row.id, { id: row.guest_id, applyFilters: row.recipe.applyFilters });
-      return { job: { ...row, attempts: row.attempts + 1 }, source };
+      return { job: { ...row, attempts: row.attempts + 1, claimed_at: lease!.claimed_at }, source };
     });
   }
 
@@ -780,8 +799,9 @@ export class JobRunner {
     const claimed = await this.claimDeferredGuestVideo();
     if (!claimed) return false;
     const { job, source } = claimed;
-    const key = [job.id, job.expected_revision, job.guest_id, job.attempts];
     if (!source) return true;
+    this.deferredCurrent = job;
+    const key = [job.id, job.expected_revision, job.guest_id, job.attempts, job.claimed_at];
 
     const abort = this.abort;
     let renewing = false;
@@ -789,7 +809,7 @@ export class JobRunner {
       if (renewing) return;
       renewing = true;
       void this.db.query(
-        `UPDATE deferred_guest_video_work SET locked_until = clock_timestamp() + make_interval(secs => $5)
+        `UPDATE deferred_guest_video_work SET locked_until = clock_timestamp() + make_interval(secs => $6)
          WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
         [...key, this.lockSeconds()],
       ).then(([owned]) => {
@@ -800,10 +820,14 @@ export class JobRunner {
     let dir: string | undefined;
     let staged: string | undefined;
     let uploadCompleted = false;
+    let interrupted = false;
     try {
       throwIfCancelled();
       parseExportSelection(job.recipe.selection);
-      dir = await makeTemporaryDirectory("job");
+      dir = await withTemporaryJob({
+        jobId: `deferred:${job.id}:${job.expected_revision}:${job.guest_id}`,
+        attempts: job.attempts, claimedAt: job.claimed_at, instance: scratchInstance(this.opts.databaseUrl) ?? "",
+      }, () => makeTemporaryDirectory("job"));
       const { inputs, lastEnd } = await this.collectRenderInputs(job, dir, source, false);
       let skippedVideo = false;
       const files = await renderRecording(inputs, {
@@ -832,7 +856,7 @@ export class JobRunner {
       const id = newId("out");
       const object = `outputs/${job.session_id}/${job.id}/${id}.mp4`;
       const [owned] = await this.db.query(
-        `UPDATE deferred_guest_video_work SET staged_key = $5
+        `UPDATE deferred_guest_video_work SET staged_key = $6
          WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
         [...key, object],
       );
@@ -853,29 +877,49 @@ export class JobRunner {
         let fileName = file.fileName;
         for (let suffix = 2; names.has(fileName.toLowerCase()); suffix++) fileName = `${base} (${suffix}) - video.mp4`;
         await insertOutput(tx, job.id, { ...file, id, fileName, key: object, bytes });
-      }, job.attempts);
+      }, job.attempts, job.claimed_at);
       if (committed) {
         staged = undefined;
         this.opts.onChange?.(job.session_id);
       }
     } catch (err) {
-      const state = job.attempts < (this.opts.maxAttempts ?? 3) ? "queued" : "failed";
-      console.error(`[worker] deferred guest video attempt ${job.attempts} failed:`, err instanceof Error ? err.name : "unknown");
-      await this.db.query(
-        `UPDATE deferred_guest_video_work SET state = $5, locked_until = NULL,
-           run_after = now() + make_interval(secs => $6) WHERE ${DEFERRED_WORK_CLAIM}`,
-        [...key, state, 30 * job.attempts],
-      );
+      interrupted = this.shuttingDown && abort?.signal.aborted === true;
+      if (!interrupted) {
+        const state = job.attempts < (this.opts.maxAttempts ?? 3) ? "queued" : "failed";
+        console.error(`[worker] deferred guest video attempt ${job.attempts} failed:`, err instanceof Error ? err.name : "unknown");
+        await this.db.query(
+          `UPDATE deferred_guest_video_work SET state = $6, locked_until = NULL,
+             run_after = now() + make_interval(secs => $7) WHERE ${DEFERRED_WORK_CLAIM}`,
+          [...key, state, 30 * job.attempts],
+        );
+      }
     } finally {
       clearInterval(renew);
       try {
-        if (staged && uploadCompleted) await this.cleanupDeferredStage(job, staged);
-        else if (staged) await this.db.transaction((tx) => this.retireDeferredStage(tx, job, staged!));
+        try {
+          if (staged && uploadCompleted) await this.cleanupDeferredStage(job, staged);
+          else if (staged) await this.db.transaction((tx) => this.retireDeferredStage(tx, job, staged!));
+        } finally {
+          if (dir) await rm(dir, { recursive: true, force: true });
+        }
       } finally {
-        if (dir) await rm(dir, { recursive: true, force: true });
+        if (interrupted) await this.releaseDeferredAttempt(job, true);
       }
     }
     return true;
+  }
+
+  private async releaseDeferredAttempt(job: DeferredGuestVideoClaim, requeue: boolean) {
+    // A timed-out stop refunds the attempt but retains its lease. The claim timestamp
+    // fences delayed writes even if the next worker receives the same attempt number.
+    await this.db.query(
+      `UPDATE deferred_guest_video_work SET attempts = attempts - 1,
+         state = CASE WHEN $6 THEN 'queued' ELSE state END,
+         locked_until = CASE WHEN $6 THEN NULL ELSE locked_until END,
+         run_after = CASE WHEN $6 THEN now() ELSE run_after END
+       WHERE ${DEFERRED_WORK_CLAIM}`,
+      [job.id, job.expected_revision, job.guest_id, job.attempts, job.claimed_at, requeue],
+    );
   }
 
   private async retireDeferredStage(
@@ -951,7 +995,7 @@ export class JobRunner {
 
   /** Commit metadata for an already validated guest video under the publication lock. */
   async publishDeferredGuestVideo(
-    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>, attempt: number,
+    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>, attempt: number, claimedAt: string | null = null,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const [recording] = await tx.query<{ revision: number; unavailable: boolean }>(
@@ -971,7 +1015,7 @@ export class JobRunner {
       const [finished] = await tx.query(
         `UPDATE deferred_guest_video_work SET state = 'done', locked_until = NULL, staged_key = NULL
          WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
-        [...key, attempt],
+        [...key, attempt, claimedAt],
       );
       if (!finished) return false;
       await publish(tx);
