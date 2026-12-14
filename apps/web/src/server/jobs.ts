@@ -745,13 +745,20 @@ export class JobRunner {
                         AND o.kind = 'video') AS already_published
          FROM deferred_guest_video_work w JOIN recordings r ON r.id = w.recording_id
          WHERE (w.state = 'running' AND coalesce(w.locked_until, '-infinity') <= clock_timestamp())
-            OR (w.state <> 'running' AND w.run_after <= now()
-                AND (w.state = 'queued' OR w.staged_key IS NOT NULL))
+            OR (w.state = 'queued' AND w.run_after <= now())
+            OR (w.state IN ('stale', 'failed', 'done') AND w.staged_key IS NOT NULL AND w.run_after <= now()
+                AND coalesce(w.locked_until, '-infinity') <= clock_timestamp())
          ORDER BY w.run_after LIMIT 1 FOR UPDATE OF r, w SKIP LOCKED`,
       );
       if (!row) return null;
       const key = [row.id, row.expected_revision, row.guest_id];
-      if (row.state !== "queued" && row.state !== "running") return { job: row };
+      if (row.state !== "queued" && row.state !== "running") {
+        // Leave time for a claim's cleanup to finish before another poll tries it.
+        await tx.query(
+          `UPDATE deferred_guest_video_work SET run_after = now() + interval '1 minute' WHERE ${DEFERRED_WORK_KEY}`, key,
+        );
+        return { job: row };
+      }
 
       const terminal = row.obsolete ? "stale" : row.already_published ? "done" :
         row.attempts >= (this.opts.maxAttempts ?? 3) ? "failed" : null;
@@ -779,12 +786,19 @@ export class JobRunner {
       return true;
     }
 
+    const abort = this.abort;
+    let renewing = false;
     const renew = setInterval(() => {
+      if (renewing) return;
+      renewing = true;
       void this.db.query(
         `UPDATE deferred_guest_video_work SET locked_until = clock_timestamp() + make_interval(secs => $5)
-         WHERE ${DEFERRED_WORK_CLAIM}`,
+         WHERE ${DEFERRED_WORK_CLAIM} RETURNING guest_id`,
         [...key, this.lockSeconds()],
-      ).catch((err) => console.error("[worker] deferred video lease renewal failed:", String(err)));
+      ).then(([owned]) => {
+        if (!owned) abort?.abort();
+      }).catch((err) => console.error("[worker] deferred video lease renewal failed:", String(err)))
+        .finally(() => { renewing = false; });
     }, Math.min(60_000, this.lockSeconds() * 1000 / 3));
     let dir: string | undefined;
     let staged: string | undefined;
@@ -833,9 +847,14 @@ export class JobRunner {
         throw new Error("Staged guest video is missing or incomplete");
       }
       throwIfCancelled();
-      const committed = await this.publishDeferredGuestVideo(job.id, job.expected_revision, job.guest_id, (tx) => {
+      const committed = await this.publishDeferredGuestVideo(job.id, job.expected_revision, job.guest_id, async (tx) => {
         throwIfCancelled();
-        return insertOutput(tx, job.id, { ...file, id, key: object, bytes });
+        const rows = await tx.query<{ file_name: string }>("SELECT file_name FROM outputs WHERE recording_id = $1", [job.id]);
+        const names = new Set(rows.map((row) => row.file_name.toLowerCase()));
+        const base = file.fileName.replace(/ - video\.mp4$/i, "");
+        let fileName = file.fileName;
+        for (let suffix = 2; names.has(fileName.toLowerCase()); suffix++) fileName = `${base} (${suffix}) - video.mp4`;
+        await insertOutput(tx, job.id, { ...file, id, fileName, key: object, bytes });
       }, job.attempts);
       if (committed) {
         staged = undefined;
@@ -893,7 +912,7 @@ export class JobRunner {
       const key = [recordingId, expectedRevision, guestId];
       if (recording.revision !== expectedRevision || recording.unavailable) {
         await tx.query(
-          `UPDATE deferred_guest_video_work SET state = 'stale', locked_until = NULL
+          `UPDATE deferred_guest_video_work SET state = 'stale'
            WHERE ${DEFERRED_WORK_KEY} AND state IN ('queued', 'running', 'failed')`,
           key,
         );
@@ -1080,7 +1099,7 @@ export class JobRunner {
         [rec.id, rerun ? "queued" : "ready", JSON.stringify(skipped), JSON.stringify(filtersFailed), render.media_version],
       );
       await tx.query(
-        `UPDATE deferred_guest_video_work SET state = 'stale', locked_until = NULL
+        `UPDATE deferred_guest_video_work SET state = 'stale'
          WHERE recording_id = $1 AND expected_revision <> $2 AND state IN ('queued', 'running', 'failed')`,
         [rec.id, published!.revision],
       );
