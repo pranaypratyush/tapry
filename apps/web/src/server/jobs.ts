@@ -356,6 +356,9 @@ export class JobRunner {
             try {
               this.active = withCancel(this.abort.signal, async () => { worked = await this.processDeferredGuestVideo(); });
               await this.active;
+            } catch (err) {
+              // Leave a failed database or cleanup operation for the next poll.
+              console.error("[worker] deferred guest video pass failed:", String(err));
             } finally {
               this.active = null;
               this.abort = null;
@@ -402,6 +405,8 @@ export class JobRunner {
             this.current = null;
           }
         }
+        if (!this.stopped) await this.sweepDeferredStages()
+          .catch((err) => console.error("[worker] deferred guest stage sweep failed:", String(err)));
         if (!this.stopped) await this.recaps();
         if (!this.stopped) await deliverWebhooks(this.db, this.opts.webhookFetch).catch((err) => console.error("[webhooks] failed:", err instanceof Error ? err.name : "unknown"));
         if (!this.stopped) await this.expire();
@@ -752,13 +757,8 @@ export class JobRunner {
       );
       if (!row) return null;
       const key = [row.id, row.expected_revision, row.guest_id];
-      if (row.state !== "queued" && row.state !== "running") {
-        // Leave time for a claim's cleanup to finish before another poll tries it.
-        await tx.query(
-          `UPDATE deferred_guest_video_work SET run_after = now() + interval '1 minute' WHERE ${DEFERRED_WORK_KEY}`, key,
-        );
-        return { job: row };
-      }
+      if (row.staged_key) await this.retireDeferredStage(tx, row, row.staged_key);
+      if (row.state !== "queued" && row.state !== "running") return { job: row };
 
       const terminal = row.obsolete ? "stale" : row.already_published ? "done" :
         row.attempts >= (this.opts.maxAttempts ?? 3) ? "failed" : null;
@@ -781,10 +781,7 @@ export class JobRunner {
     if (!claimed) return false;
     const { job, source } = claimed;
     const key = [job.id, job.expected_revision, job.guest_id, job.attempts];
-    if (!source) {
-      if (job.staged_key) await this.cleanupDeferredStage(job, job.staged_key);
-      return true;
-    }
+    if (!source) return true;
 
     const abort = this.abort;
     let renewing = false;
@@ -802,8 +799,8 @@ export class JobRunner {
     }, Math.min(60_000, this.lockSeconds() * 1000 / 3));
     let dir: string | undefined;
     let staged: string | undefined;
+    let uploadCompleted = false;
     try {
-      if (job.staged_key && !await this.cleanupDeferredStage(job, job.staged_key)) throw new Error("Previous stage is still present");
       throwIfCancelled();
       parseExportSelection(job.recipe.selection);
       dir = await makeTemporaryDirectory("job");
@@ -843,6 +840,7 @@ export class JobRunner {
 
       staged = object;
       const stored = await this.storage.uploadFrom(object, file.path, file.contentType, currentCancelSignal());
+      uploadCompleted = true;
       if (stored !== bytes || !await this.verifyPublishedExports([{ storage_key: object, bytes }])) {
         throw new Error("Staged guest video is missing or incomplete");
       }
@@ -870,10 +868,61 @@ export class JobRunner {
       );
     } finally {
       clearInterval(renew);
-      if (staged) await this.cleanupDeferredStage(job, staged);
-      if (dir) await rm(dir, { recursive: true, force: true });
+      try {
+        if (staged && uploadCompleted) await this.cleanupDeferredStage(job, staged);
+        else if (staged) await this.db.transaction((tx) => this.retireDeferredStage(tx, job, staged!));
+      } finally {
+        if (dir) await rm(dir, { recursive: true, force: true });
+      }
     }
     return true;
+  }
+
+  private async retireDeferredStage(
+    tx: Queryable, job: Pick<DeferredGuestVideoJob, "id" | "expected_revision" | "guest_id">, key: string,
+  ) {
+    await tx.query(
+      "INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+      [key, job.id],
+    );
+    await tx.query(
+      `UPDATE deferred_guest_video_work SET staged_key = NULL WHERE ${DEFERRED_WORK_KEY} AND staged_key = $4`,
+      [job.id, job.expected_revision, job.guest_id, key],
+    );
+  }
+
+  private async sweepDeferredStages() {
+    const stages = await this.db.transaction(async (tx) => {
+      // Cleanup remains available with deferred rendering disabled.
+      const retired = await tx.query<Pick<DeferredGuestVideoJob, "id" | "expected_revision" | "guest_id"> & { staged_key: string }>(
+        `SELECT recording_id AS id, expected_revision, guest_id, staged_key FROM deferred_guest_video_work
+         WHERE state IN ('stale', 'failed', 'done') AND staged_key IS NOT NULL
+           AND coalesce(locked_until, '-infinity') <= clock_timestamp()
+         ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED`,
+      );
+      for (const job of retired) await this.retireDeferredStage(tx, job, job.staged_key);
+      return tx.query<{ storage_key: string; recording_id: string }>(
+        `UPDATE deferred_guest_video_cleanup SET run_after = now() + interval '1 hour'
+         WHERE storage_key IN (
+           SELECT storage_key FROM deferred_guest_video_cleanup WHERE run_after <= now()
+           ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED
+         ) RETURNING storage_key, recording_id`,
+      );
+    });
+    for (const { storage_key: key, recording_id: recordingId } of stages) {
+      try {
+        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [recordingId, key]);
+        if (!published) {
+          // An absent object can still arrive from the old attempt. Keep its key
+          // scheduled until the backend shows a committed object to remove.
+          if (!await this.storage.head(key, AbortSignal.timeout(PURGE_VERIFY_TIMEOUT_MS))) continue;
+          await this.storage.delete([key]);
+        }
+        await this.db.query("DELETE FROM deferred_guest_video_cleanup WHERE storage_key = $1", [key]);
+      } catch (err) {
+        console.error("[worker] could not sweep deferred guest stage:", String(err));
+      }
+    }
   }
 
   private async cleanupDeferredStage(job: DeferredGuestVideoJob, key: string): Promise<boolean> {
@@ -887,6 +936,7 @@ export class JobRunner {
         `UPDATE deferred_guest_video_work SET staged_key = NULL WHERE ${DEFERRED_WORK_KEY} AND staged_key = $4`,
         params,
       );
+      await this.db.query("DELETE FROM deferred_guest_video_cleanup WHERE storage_key = $1", [key]);
       return true;
     } catch (err) {
       console.error("[worker] could not remove staged guest video:", String(err));

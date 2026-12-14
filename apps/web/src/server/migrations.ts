@@ -654,4 +654,12 @@ CREATE INDEX deferred_guest_video_claim_idx ON deferred_guest_video_work (run_af
 `,
   // The effective guest-video recipe belongs to the currently published revision.
   `ALTER TABLE recordings ADD COLUMN published_guest_video_recipe jsonb;`,
+  `
+CREATE TABLE deferred_guest_video_cleanup (
+  storage_key text PRIMARY KEY,
+  recording_id text NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+  run_after timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX deferred_guest_video_cleanup_due ON deferred_guest_video_cleanup (run_after);
+`,
 ];
