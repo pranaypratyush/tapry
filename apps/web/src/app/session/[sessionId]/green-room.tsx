@@ -11,6 +11,8 @@ import { useFilterPrefs } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { useDevices, useLocalMedia, useMicLevel, useStoredState, type Devices } from "@/lib/media/hooks";
 import { sampleCameraCadence, type CameraCadence } from "@/lib/media/capture-cadence";
+import { sampleRecording } from "@/lib/media/recording-preflight";
+import { isAppleWebKit } from "@/lib/client/diag";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { SelfVideo } from "./self-video";
@@ -72,6 +74,19 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
     });
     return () => stop.abort();
   }, [stream, hasPicture]);
+
+  const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed">("idle");
+  const [sampleAttempt, setSampleAttempt] = useState(0);
+  useEffect(() => {
+    if (!stream || status !== "live") { setRecordingSample("idle"); return; }
+    const stop = new AbortController();
+    setRecordingSample("testing");
+    const apple = isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
+    void sampleRecording(stream, { signal: stop.signal, preferMp4: apple }).then(result => {
+      if (!stop.signal.aborted) setRecordingSample(result ? "ready" : "failed");
+    });
+    return () => stop.abort();
+  }, [stream, status, sampleAttempt]);
 
   // Headphones: pre-tick when the default output looks like a headset. Guests can untick.
   const detected = useRef(false);
@@ -182,6 +197,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
           <Notice tone={cadence && cadence.fps < Number(settings.frameRate) ? "warn" : "info"}>
             {cadence ? t("gr.cameraMeasured", { width: cadence.width, height: cadence.height, fps: cadence.fps, requested: settings.frameRate }) : t("gr.cameraUnknown")}
             {cadence && cadence.fps < Number(settings.frameRate) && <span> {t("gr.cameraBelow")}</span>}
+          </Notice>
+        )}
+        {recordingSample !== "idle" && (
+          <Notice tone={recordingSample === "failed" ? "warn" : "info"}>
+            {t(recordingSample === "testing" ? "gr.sampleTesting" : recordingSample === "ready" ? "gr.sampleReady" : "gr.sampleFailed")}
+            {recordingSample === "failed" && <Button variant="secondary" className="mt-3" onClick={() => setSampleAttempt(n => n + 1)}>{t("common.tryAgain")}</Button>}
           </Notice>
         )}
         <LevelAdvice state={level.state} live={status === "live"} suspended={level.suspended} />

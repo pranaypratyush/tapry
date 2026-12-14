@@ -116,6 +116,9 @@ export const en = {
   // The green room
   "gr.title": "Before you go in",
   "gr.body": "Check how you look and sound before you go in. This only takes a moment.",
+  "gr.sampleTesting": "Testing a short recording on this device…",
+  "gr.sampleReady": "A short recording was created and read on this device. Playback was not tested.",
+  "gr.sampleFailed": "The recording sample could not be read. Try again or change devices.",
   "gr.cameraMeasured": "Camera sample: {width} × {height}, {fps} fps (requested {requested} fps). This does not test recording.",
   "gr.cameraBelow": "Below the requested rate.",
   "gr.cameraUnknown": "Camera frame rate could not be measured. Recording has not been tested.",

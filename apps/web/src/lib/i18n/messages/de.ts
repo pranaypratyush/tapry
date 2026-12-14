@@ -110,6 +110,9 @@ export const de: Messages = {
 
   "gr.title": "Bevor Sie eintreten",
   "gr.body": "Prüfen Sie Bild und Ton, bevor Sie eintreten. Das dauert nur einen Moment.",
+  "gr.sampleTesting": "Eine kurze Aufnahme auf diesem Gerät wird getestet…",
+  "gr.sampleReady": "Eine kurze Aufnahme wurde auf diesem Gerät erstellt und eingelesen. Die Wiedergabe wurde nicht geprüft.",
+  "gr.sampleFailed": "Die Aufnahmeprobe konnte nicht gelesen werden. Erneut versuchen oder Geräte wechseln.",
   "gr.cameraMeasured": "Kameramessung: {width} × {height}, {fps} Bilder/s (angefordert: {requested} Bilder/s). Die Aufnahme wurde nicht geprüft.",
   "gr.cameraBelow": "Unter der angeforderten Bildrate.",
   "gr.cameraUnknown": "Die Bildrate der Kamera konnte nicht gemessen werden. Die Aufnahme wurde nicht geprüft.",
