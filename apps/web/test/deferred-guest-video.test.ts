@@ -193,15 +193,14 @@ describe("deferred guest video", () => {
       return head(key);
     });
 
-    await runner().drain();
+    await runner({ deferredGuestVideo: true }).drain();
 
-    expect(await work()).toEqual([expect.objectContaining({ state: "queued" })]);
+    expect(await work()).toEqual([expect.objectContaining({ state: "done" })]);
     expect(await rawRemoved()).toBeNull();
     expect(storage.objects.has(rawKey)).toBe(true);
     expect(await t.db.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
 
     // When this work is terminal, the rescheduled purge can verify and remove the originals.
-    await t.db.query("UPDATE deferred_guest_video_work SET state = 'failed' WHERE recording_id = $1", [t.recordingId]);
     await t.db.query("UPDATE jobs SET run_after = now() WHERE id = 'job_raw'");
     await runner().drain();
     expect(await rawRemoved()).not.toBeNull();

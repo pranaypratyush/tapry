@@ -951,9 +951,13 @@ export class JobRunner {
         `SELECT r.session_id, r.processing, r.processing_error, r.media_version, r.published_media_version, r.revision, r.processed_at::text AS processed_at, r.deleted_at, r.raw_deleted_at, r.skipped_tracks,
                 r.processing_started_at::text AS started,
                 (EXISTS (SELECT 1 FROM jobs j WHERE j.recording_id = r.id AND j.type = 'process_recording' AND j.status IN ('queued', 'running'))
-                 OR EXISTS (SELECT 1 FROM deferred_guest_video_work w WHERE w.recording_id = r.id AND w.state IN ('queued', 'running'))) AS busy
+                 OR EXISTS (
+                   SELECT 1 FROM deferred_guest_video_work w WHERE w.recording_id = r.id
+                     AND (($2::boolean AND w.state IN ('queued', 'running'))
+                       OR (w.state = 'running' AND w.locked_until > clock_timestamp()))
+                 )) AS busy
          FROM recordings r WHERE r.id = $1`,
-        [job.recording_id],
+        [job.recording_id, this.opts.deferredGuestVideo ?? false],
       );
       if (!row || row.deleted_at) return void (await done(tx));
       // The marker already authorizes deletion. A previous claim may have stopped
@@ -1016,6 +1020,12 @@ export class JobRunner {
 
           // Mark first, so uploads and re-processing are refused while the files go.
           await tx.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [job.recording_id]);
+          // A flag-off worker can purge past unclaimed or expired work. The recording
+          // lock prevents a new claim from acquiring that work before this commit.
+          await tx.query(
+            "UPDATE deferred_guest_video_work SET state = 'stale' WHERE recording_id = $1 AND state IN ('queued', 'running')",
+            [job.recording_id],
+          );
           return current.row.session_id;
         }));
       }
