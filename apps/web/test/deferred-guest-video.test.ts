@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chunkStorageKey } from "@tapry/shared";
 import type { User } from "../src/server/auth";
+import { JobRunner } from "../src/server/jobs";
 import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 describe("deferred guest video", () => {
@@ -95,5 +96,60 @@ describe("deferred guest video", () => {
     await expectOk(t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { videoQuality: "1080p", frameRate: "30" } }));
     expect(await enqueue(host)).toEqual(first);
     expect(await work()).toEqual([first]);
+  });
+
+  const schedulePurge = () => t.db.query(
+    "INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId],
+  );
+  const runner = () => new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe" });
+  const rawRemoved = async () => (await t.db.query<{ raw_deleted_at: Date | null }>(
+    "SELECT raw_deleted_at FROM recordings WHERE id = $1", [t.recordingId],
+  ))[0]!.raw_deleted_at;
+
+  it("defers raw purge if enqueue wins during published-file verification", async () => {
+    const rawKey = await published();
+    const host = await owner();
+    await schedulePurge();
+    const head = storage.head.bind(storage);
+    vi.spyOn(storage, "head").mockImplementationOnce(async (key, signal) => {
+      await enqueue(host);
+      return head(key, signal);
+    });
+
+    await runner().drain();
+
+    expect(await work()).toEqual([expect.objectContaining({ state: "queued" })]);
+    expect(await rawRemoved()).toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(true);
+    expect(await t.db.query("SELECT status FROM jobs WHERE id = 'job_raw'")).toEqual([{ status: "queued" }]);
+
+    // When this work is terminal, the rescheduled purge can verify and remove the originals.
+    await t.db.query("UPDATE deferred_guest_video_work SET state = 'failed' WHERE recording_id = $1", [t.recordingId]);
+    await t.db.query("UPDATE jobs SET run_after = now() WHERE id = 'job_raw'");
+    await runner().drain();
+    expect(await rawRemoved()).not.toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(false);
+  });
+
+  it("refuses enqueue if purge wins, even before the original object is physically deleted", async () => {
+    const rawKey = await published();
+    const host = await owner();
+    await schedulePurge();
+    const remove = storage.deletePrefix.bind(storage);
+    let request: unknown;
+    let stillStored = false;
+    vi.spyOn(storage, "deletePrefix").mockImplementationOnce(async (prefix) => {
+      stillStored = storage.objects.has(rawKey);
+      request = await enqueue(host).catch((err: unknown) => err);
+      return remove(prefix);
+    });
+
+    await runner().drain();
+
+    expect(stillStored).toBe(true);
+    expect(request).toMatchObject({ status: 409, code: "originals_removed" });
+    expect(await work()).toEqual([]);
+    expect(await rawRemoved()).not.toBeNull();
+    expect(storage.objects.has(rawKey)).toBe(false);
   });
 });
