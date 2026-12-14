@@ -30,10 +30,11 @@ const guests: DeferredGuestVideoSummary[] = [
   { guestId: "stale", name: "Flo", state: "stale" },
 ];
 
-function guestRows(rawDeleted: boolean, sourceCurrent: boolean) {
+function guestRows(rawDeleted: boolean, sourceCurrent: boolean, rawRetentionDays: number | null = null) {
   return renderToStaticMarkup(React.createElement(GuestVideoRows, {
     studioId: "std_studio", recordingId: "rec_episode", guests, rawDeleted, sourceCurrent,
-    policy: { immediate: false, rawRetentionDays: null },
+    policy: { immediate: false, rawRetentionDays },
+    ...{ processedAt: Date.UTC(2026, 11, 14, 12) },
     onRequest() {},
   }));
 }
@@ -59,4 +60,9 @@ it("keeps ready downloads visible and refuses actions for removed or superseded 
   const newer = guestRows(false, false);
   expect(newer).toContain("newer uploads");
   expect(newer).not.toMatch(/>Make video<|>Retry</);
+});
+
+it("shows when originals become eligible for removal using the configured days", () => {
+  const html = guestRows(false, true, 3);
+  expect(html).toMatch(/Original uploads can be removed from Dec 17, 2026.*12:00 PM UTC/);
 });
