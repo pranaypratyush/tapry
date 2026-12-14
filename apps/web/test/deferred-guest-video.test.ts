@@ -227,7 +227,13 @@ describe("deferred guest video", () => {
   const requestPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}/guests/${t.guest.participantId}/video`;
 
   it("keeps the deferred video route unavailable by default", async () => {
-    await published();
+    await published("original video", false, {
+      ...standardRecipe, selection: combinedFirst, deferredGuestIds: [t.guest.participantId],
+    });
+    const summary = (await expectOk(t.hostBrowser.get(`/recordings/${t.recordingId}`))).body;
+    expect(summary.deferredGuestVideos).toBeUndefined();
+    expect(summary.guestVideoSourceCurrent).toBeUndefined();
+    expect(guestVideoPolicy(t.services, await owner())).toBeNull();
     expect(await t.hostBrowser.post(requestPath(), { revision: 1 })).toMatchObject({ status: 404 });
     expect(await t.client().post(requestPath(), { revision: 1 })).toMatchObject({ status: 404 });
     expect(await work()).toEqual([]);
@@ -330,7 +336,7 @@ describe("deferred guest video", () => {
     "SELECT queued_export_recipe FROM recordings WHERE id = $1", [t.recordingId],
   ))[0]!.queued_export_recipe;
 
-  it.each(["legacy", "full"] as const)("keeps late uploads live for %s full exports with the flag on", async (mode) => {
+  it.each(["legacy", "full"] as const)("keeps late uploads live for %s selection with the flag on", async (mode) => {
     await t.db.close();
     t = await setup(storage, { deferredGuestVideo: true });
     await expectOk(t.hostBrowser.patch(studioPath(), {
@@ -344,6 +350,13 @@ describe("deferred guest video", () => {
 
     await expectOk(t.hostBrowser.patch(studioPath(), { settings: { videoQuality: "1080p", frameRate: "30" } }));
     await uploadSource("video", "late host camera", t.host.token);
+    expect.soft(await savedRender()).toBeNull();
+    if (mode === "full") {
+      // An older web process could have queued a full snapshot before upgrade.
+      await t.db.query("UPDATE recordings SET queued_export_recipe = $2 WHERE id = $1", [
+        t.recordingId, { settings: { exportSelection: full, videoQuality: "720p", frameRate: "24" }, applyFilters: false },
+      ]);
+    }
     await deferredRunner().drain();
 
     expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
@@ -383,6 +396,7 @@ describe("deferred guest video", () => {
     expect(summary.revision).toBe(2);
     expect(summary.outputs).toContainEqual(expect.objectContaining({ fileName: "Guest - video.mp4" }));
     expect(summary.deferredGuestVideos).toBeUndefined();
+    expect(await savedRender()).toBeNull();
   });
 
   it("keeps opt-in, deferred summary data and UI policy behind owner access", async () => {
