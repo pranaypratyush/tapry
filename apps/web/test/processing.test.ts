@@ -143,7 +143,13 @@ describe("recording processing", () => {
   });
 
   it("keeps a published revision downloadable when a late upload is refused for scratch space", async () => {
-    const trackId = await uploadTrack([Buffer.from("first")]);
+    const trackId = await uploadTrack([Buffer.from("first")], { complete: false });
+    const late = Buffer.from("late");
+    const meta = { bytes: late.length, sha256: sha256(late) };
+    const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
+    // A PUT URL obtained while recording can be committed after the track completes.
+    expect((await t.call(`${chunkPath}/upload-url`, { ...meta, mimeType: MIME })).status).toBe(200);
+    expect(await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, { stoppedAt: t.now(), lastSeq: 1 })).toMatchObject({ status: 200, body: { missingSeqs: [1] } });
     t.tick(2000);
     await stop();
     await t.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE recording_id = $1", [t.recordingId]);
@@ -151,10 +157,6 @@ describe("recording processing", () => {
     const key = `outputs/${t.sessionId}/${t.recordingId}/combined.wav`;
     storage.put(key, "published audio", "audio/wav");
     await t.db.query("INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('out_old', $1, 'combined', 'Combined.wav', 'audio/wav', $2, 15)", [t.recordingId, key]);
-    const late = Buffer.from("late");
-    const meta = { bytes: late.length, sha256: sha256(late) };
-    const chunkPath = `/sessions/${t.sessionId}/tracks/${trackId}/chunks/1`;
-    expect((await t.call(`${chunkPath}/upload-url`, { ...meta, mimeType: MIME })).status).toBe(200);
     storage.put(chunkStorageKey(t.sessionId, trackId, 1), late);
     expect((await t.call(`${chunkPath}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 })).status).toBe(200);
     expect(await processing()).toBe("queued");
