@@ -618,6 +618,12 @@ describe("deferred guest video", () => {
     );
     stagedRender();
 
+    // Give the watchdog a turn even if an embedded DB retry loop keeps resolving microtasks.
+    const transaction = t.db.transaction.bind(t.db);
+    vi.spyOn(t.db, "transaction").mockImplementation(async (fn) => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return transaction(fn);
+    });
     const worker = deferredRunner({ maxAttempts: 1 });
     const draining = worker.drain();
     let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -1045,7 +1051,7 @@ describe("deferred guest video", () => {
     await published();
     const keys = ["recent", "expired-missing", "expired-present", "expired-unreachable"].map((label) =>
       `outputs/${t.sessionId}/${t.recordingId}/out_${label}.mp4`);
-    const [recent, absent, present, unreachable] = keys;
+    const [recent, , present, unreachable] = keys;
     for (const key of keys) await t.db.query(
       "INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2)",
       [key, t.recordingId],
@@ -1066,6 +1072,5 @@ describe("deferred guest video", () => {
       "SELECT storage_key FROM deferred_guest_video_cleanup WHERE recording_id = $1 ORDER BY storage_key", [t.recordingId],
     )).toEqual([unreachable, recent].map((storage_key) => ({ storage_key })));
     expect((await outputs()).every((file) => storage.objects.has(file.storage_key))).toBe(true);
-    expect(absent).toBeDefined();
   });
 });
