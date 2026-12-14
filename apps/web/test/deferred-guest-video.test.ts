@@ -98,6 +98,37 @@ describe("deferred guest video", () => {
     expect(await work()).toEqual([first]);
   });
 
+  const requestPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}/guests/${t.guest.participantId}/video`;
+
+  it("keeps the deferred video route unavailable by default", async () => {
+    await published();
+    expect(await t.hostBrowser.post(requestPath(), { revision: 1 })).toMatchObject({ status: 404 });
+    expect(await t.client().post(requestPath(), { revision: 1 })).toMatchObject({ status: 404 });
+    expect(await work()).toEqual([]);
+  });
+
+  it("allows only the owner to register current guest work and refuses removed originals", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true, allowSignup: true });
+    await published();
+    const outsider = t.client();
+    await expectOk(outsider.post("/auth/signup", { name: "Other", email: "other@example.com", password: "another correct horse" }));
+    const request = (client: typeof t.hostBrowser, revision = 1) => client.post(requestPath(), { revision });
+
+    expect(await request(t.client({ token: t.guest.token }))).toMatchObject({ status: 401 });
+    expect(await request(outsider)).toMatchObject({ status: 404, body: { error: "recording_not_found" } });
+    expect(await request(t.hostBrowser, 2)).toMatchObject({ status: 409, body: { error: "revision_changed" } });
+    expect(await work()).toEqual([]);
+    const pending = { revision: 1, guestId: t.guest.participantId, state: "queued" };
+    expect(await request(t.hostBrowser)).toMatchObject({ status: 202, body: pending });
+    expect((await request(t.hostBrowser)).body).toEqual(pending);
+    expect(await work()).toHaveLength(1);
+
+    await t.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+    expect(await request(t.hostBrowser)).toMatchObject({ status: 409, body: { error: "originals_removed" } });
+    expect(await work()).toHaveLength(1);
+  });
+
   const schedulePurge = () => t.db.query(
     "INSERT INTO jobs (id, type, recording_id) VALUES ('job_raw', 'purge_raw', $1)", [t.recordingId],
   );
