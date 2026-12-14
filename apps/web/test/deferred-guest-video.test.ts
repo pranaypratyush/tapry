@@ -1026,7 +1026,9 @@ describe("deferred guest video", () => {
       deleting = signal;
       await hanging;
     });
-    const draining = runner({ lockMs: 1000, cloud: true }).drain();
+    const draining = new JobRunner(t.db, t.services.storage, {
+      ffmpeg: "ffmpeg", ffprobe: "ffprobe", lockMs: 1000, cloud: true,
+    }).drain();
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       const drained = await Promise.race([

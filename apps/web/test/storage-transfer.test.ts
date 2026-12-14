@@ -117,3 +117,19 @@ it("does not abort a slow upload while awaiting a multipart progress event", asy
     await expect(pending).resolves.toBe(7);
   } finally { control.reject?.(new Error("test cleanup")); await pending.catch(() => {}); }
 });
+
+it("passes the delete deadline to S3 and avoids requests after it aborts", async () => {
+  const s = storage();
+  const send = vi.fn().mockResolvedValue({});
+  (s as unknown as { client: { send: typeof send } }).client.send = send;
+  const controller = new AbortController();
+
+  await s.delete(["first"], controller.signal);
+
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({
+    input: expect.objectContaining({ Delete: { Objects: [{ Key: "first" }], Quiet: true } }),
+  }), { abortSignal: controller.signal });
+  controller.abort();
+  await expect(s.delete(["second"], controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(send).toHaveBeenCalledTimes(1);
+});
