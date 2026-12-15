@@ -835,6 +835,44 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       frames: checks.map(([frame]) => [frame, ...crops.map((path) => path.map((crop) => crop[frame!]))]) }));
   }, 120000);
 
+  it("fails cleanly if direct and fallback encodes both run out of disk", async () => {
+    const { dir, tracks, opts } = await fixture();
+    const executable = join(dir, "disk-full.cjs");
+    const trace = join(dir, "disk-full.jsonl");
+    const marker = join(dir, "fallback-failed");
+    const prior = join(dir, "previous.mp4");
+    await writeFile(prior, "previous export");
+    await writeFile(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + '\\n');
+const result = spawnSync('ffmpeg', args, { stdio: 'inherit' });
+if (result.status !== 0) process.exit(result.status ?? 2);
+const direct = args.includes('-filter_complex') && args.some(a => a.startsWith(${JSON.stringify(join(dir, 'direct-'))}));
+const fallback = args.some(a => a.startsWith(${JSON.stringify(join(dir, 'conventional-'))})) && !fs.existsSync(${JSON.stringify(marker)});
+if (direct || fallback) {
+  if (fallback) fs.writeFileSync(${JSON.stringify(marker)}, 'failed');
+  process.stderr.write('No space left on device\\n');
+  process.exit(28);
+}
+`, { mode: 0o700 });
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const fallback = vi.fn();
+    const result = await renderRecording(tracks, { ...opts, ffmpeg: executable, onDirectCompositionFallback: fallback })
+      .then((outputs) => ({ outputs }), (error: unknown) => ({ error }));
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ ffmpegExitCode: 28 }));
+    expect(await readFile(marker, "utf8")).toBe("failed");
+    expect(result).toHaveProperty("error");
+    const error = (result as { error: Error & { stderrTail?: string } }).error;
+    expect(`${error.message} ${error.stderrTail ?? ""}`).toMatch(/No space left on device/i);
+    expect((await readdir(dir)).filter((name) => name.startsWith("direct-") || name.startsWith("conventional-"))).toEqual([]);
+    expect(await readFile(prior, "utf8")).toBe("previous export");
+    const commands = await argv(trace);
+    expect(commands.some((args) => args.some((arg) => arg.startsWith(join(dir, "conventional-"))))).toBe(true);
+  }, 60000);
+
   it.each([
     ["cancel", "staging", 1], ["cancel", "speech", 3], ["failure", "staging", 1],
   ] as const)("handles %s during speaker %s", async (mode, stage, prepassCalls) => {
