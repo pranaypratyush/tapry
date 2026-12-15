@@ -369,7 +369,7 @@ export function videoLookFilters(filters: TrackFilters | undefined): string {
 }
 
 /** FFmpeg rejects trees deeper than 100. Keep short expressions byte-for-byte stable. */
-function sumEnableTerms(terms: readonly string[]): string {
+export function sumEnableTerms(terms: readonly string[]): string {
   if (terms.length <= 100) return terms.join("+");
   const balancedSum = (start: number, end: number): string => {
     if (end - start === 1) return terms[start]!;

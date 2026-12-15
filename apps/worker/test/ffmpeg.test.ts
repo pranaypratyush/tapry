@@ -223,3 +223,9 @@ it.each(["probe", "encode"] as const)("does not treat disk exhaustion as an NVEN
   child.emit("close", 28, null);
   await expect(result).rejects.toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
 });
+
+it.each(["No space left on device", "Disk quota exceeded", "EDQUOT"])('ignores storage text in media tags: %s', async (title) => {
+  const { isStorageFailure } = await import('../src/ffmpeg.js');
+  const stderr = `Input #0, matroska,webm, from 'guest.webm':\n  Metadata:\n    title           : ${title}\n  Stream #0:0: Video: vp9\n    Metadata:\n      title           : harmless\n                      : ${title}\nError while decoding stream #0:0: Invalid data found when processing input`;
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', stderr))).toBe(false);
+});

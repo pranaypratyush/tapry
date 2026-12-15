@@ -15,7 +15,7 @@ export {
   type SkippedTrack,
   type TrackInput,
 } from "./pipeline.js";
-export { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, run, withCancel, throwIfCancelled, currentCancelSignal } from "./ffmpeg.js";
+export { CancelledError, FfmpegError, isStorageFailure, probeDurationMs, probeFrameTimesMs, probeStreams, run, withCancel, throwIfCancelled, currentCancelSignal } from "./ffmpeg.js";
 export { type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
 export {
   findFont,

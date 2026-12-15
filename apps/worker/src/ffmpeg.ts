@@ -13,8 +13,13 @@ export class FfmpegError extends Error {
 }
 
 /** Storage exhaustion is an environment failure, never an unreadable media track. */
-export function isStorageFailure(error: unknown): error is FfmpegError {
-  return error instanceof FfmpegError && /(?:no space left on device|disk quota exceeded|\bENOSPC\b|\bEDQUOT\b)/i.test(`${error.message} ${error.stderrTail}`);
+export function isStorageFailure(error: unknown): boolean {
+  if (!(error instanceof FfmpegError)) return false;
+  // Input descriptions and metadata are supplied by the uploader, not FFmpeg diagnostics.
+  const diagnostic = error.stderrTail.split("\n").filter((line) =>
+    !/^\s*(?:Input #\d|Stream #\d|Metadata:)/.test(line) && !/^\s+(?:[\w.-]+)?\s*:/.test(line),
+  ).join("\n");
+  return /(?:no space left on device|disk quota exceeded|\bENOSPC\b|\bEDQUOT\b)/i.test(`${error.message} ${diagnostic}`);
 }
 
 /** The work was stopped on purpose (the host cancelled it): not a failure of any file. */

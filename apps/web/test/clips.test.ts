@@ -1,6 +1,6 @@
 // Clips: a stretch of a finished recording cut out as a file of its own.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -61,6 +61,19 @@ describe("clips", () => {
     expect((await t.client().get(path())).status).toBe(401);
     for (let i = 1; i < MAX_CLIPS; i++) await t.db.query("INSERT INTO clips (id, recording_id, start_ms, end_ms) VALUES ($1, $2, 0, 2000)", [`clp_fill${i}`, t.recordingId]);
     expect((await t.hostBrowser.post(path(), { startMs: 0, endMs: 5000 }, ORIGIN)).status).toBe(429);
+  });
+
+  it("retries a clip batch when FFmpeg runs out of space", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tapry-clip-enospc-"));
+    const binary = join(dir, "ffmpeg");
+    writeFileSync(binary, '#!/bin/sh\necho "No space left on device" >&2\nexit 28\n');
+    chmodSync(binary, 0o755);
+    await ready(5, { name: "Combined.wav", data: "source", type: "audio/wav" });
+    expect((await t.hostBrowser.post(path(), { startMs: 0, endMs: 2000 }, ORIGIN)).status).toBe(201);
+    await new JobRunner(t.db, storage, { ffmpeg: binary, ffprobe, maxAttempts: 3 }).drain();
+    expect((await t.hostBrowser.get(path())).body.clips[0].status).toBe("queued");
+    expect(await t.db.query("SELECT status, attempts FROM jobs WHERE type = 'clip_recording'")).toEqual([{ status: "queued", attempts: 1 }]);
+    expect(await t.db.query("SELECT 1 FROM outputs WHERE kind = 'clip'")).toEqual([]);
   });
 
   it.skipIf(!hasFfmpeg)("are cut from the combined video, exact to the frame, and deleted with their file", { timeout: 120_000 }, async () => {

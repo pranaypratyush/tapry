@@ -10,6 +10,7 @@ import {
   CancelledError,
   concatChunks,
   FfmpegError,
+  isStorageFailure,
   mergeSpeakers,
   PODCAST_LOUDNESS,
   probeStreams,
@@ -1470,7 +1471,7 @@ export class JobRunner {
           });
           if (!kept) await this.removeReplaced([key]);
         } catch (err) {
-          if (!(err instanceof FfmpegError)) throw err;
+          if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
           console.error(`[worker] clip ${clip.id} of ${rec.id} failed: ${err.message}`);
           await this.db.query("UPDATE clips SET status = 'failed' WHERE id = $1", [clip.id]);
         }
