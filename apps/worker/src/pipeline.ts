@@ -49,7 +49,8 @@ export interface TrackInput {
   masks?: MaskInput[];
 }
 
-/** Pre-render settings: validation and fallback may still remove an effect or mask. */
+/** Pre-render settings: validation and fallback may still remove an effect or mask.
+ * Legacy metadata preserves the existing empty-span audio rule and conservative direct admission. */
 export type EffectiveEffects =
   | { mode: "legacy"; filters: TrackFilters | undefined; mask: MaskInput | undefined; emptySpans?: true; inactiveMasks?: MaskInput[] }
   | { mode: "timeline"; spans: FilterSpan[]; masks: MaskInput[] | undefined };
@@ -860,7 +861,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           const tile = tiles[tileIndex]!;
           let label = "";
           if (font) {
-            const name = tracks.find((source) => source.participantId === recipe.participantId)!.participantName;
+            const name = recipes.find((source) => source.participantId === recipe.participantId)!.pieces[0]!.participantName;
             label = await nameLabel(fontForName(name, font, wide), name, tile, false, join(workDir, `label-${tileIndex}.txt`));
           }
           const pip = sharers.has(recipe.participantId) ? `[pip${i}]` : "";
@@ -1139,7 +1140,11 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   const hasVideo = outputs.some((o) => o.kind === "video" || o.kind === "screen");
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });
   // Only people with a file get a tile. The combined export is required for publication.
-  const rendered = tracks.filter((t) => outputs.some((o) => o.participantId === t.participantId));
+  const recipeByPiece = new Map(recipes.flatMap((recipe) => recipe.pieces.map((piece) => [piece, recipe] as const)));
+  const rendered = tracks.map((track) => {
+    const recipe = recipeByPiece.get(track)!;
+    return { ...track, participantId: recipe.participantId, kind: recipe.kind };
+  }).filter((track) => outputs.some((output) => output.participantId === track.participantId));
   outputs.push(await renderCombined(rendered, outputs, opts, timeoutMs, encoder));
   // FLAC last, from the finished WAVs: alignment and levelling are done once, the same either way.
   if (opts.audioFormat === "flac") {

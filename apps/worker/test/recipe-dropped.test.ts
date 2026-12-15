@@ -81,7 +81,7 @@ it.each(['false', 'true'] as const)('uses recipe identity for output with direct
     });
     const outputs = await renderRecording([track], { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', workDir: dir,
       durationMs: 4000, videoQuality: '720p', font: null, nameLabels: false,
-      guestVideoOnly: direct === 'false', availableParallelism: () => 16 });
+      availableParallelism: () => 16 });
     expect(outputs.find((output) => output.trackId === track.trackId)).toMatchObject({
       participantId: recipe.participantId, kind: recipe.kind,
     });
