@@ -115,7 +115,7 @@ describe("renderRecording alignment commands", () => {
     const outputs = await pipeline.renderRecording([track("share", "screen", 12000, { endOffsetMs: 27999.6 })], opts);
     const [piece] = commands("share.part.mp4");
     expect(flag(piece!, "-vf")).toBe(
-      `fps=30,tpad=start_duration=12.000:start_mode=add:color=black,${clone},` +
+      `fps=30,${clone},tpad=start_duration=12.000:start_mode=add:color=black,` +
       "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1," +
       "drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,28.000)',format=yuv420p",
     );

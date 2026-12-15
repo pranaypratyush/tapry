@@ -1,4 +1,4 @@
-import { combinedOverlays } from "./combined-visibility.js";
+import { combinedOverlays, type CombinedOverlay } from "./combined-visibility.js";
 import { detectSpeech, speakerShots, type Interval, type Shot } from "./speaker.js";
 import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -316,16 +316,29 @@ function audioAlignmentFilters({ trimMs, padMs, audioClock }: SourceAlignmentPla
     .join(",");
 }
 
-function videoAlignmentFilters({ trimMs, padMs }: SourceAlignmentPlan, { fps, end }: VideoAlignment): string {
+function videoAlignmentFilters({ trimMs, padMs }: SourceAlignmentPlan, { fps, end }: VideoAlignment, screen = false): string {
+  const start = padMs ? `tpad=start_duration=${sec(padMs)}:start_mode=add:color=black` : "";
+  const stop = end === "clone" ? "tpad=stop=-1:stop_mode=clone" : "tpad=stop=-1:stop_mode=add:color=black";
   return [
     trimMs ? `trim=start=${sec(trimMs)},setpts=PTS-STARTPTS` : "",
     // MediaRecorder writes variable frame rate; editors want constant.
     `fps=${fps}`,
-    padMs ? `tpad=start_duration=${sec(padMs)}:start_mode=add:color=black` : "",
-    end === "clone" ? "tpad=stop=-1:stop_mode=clone" : "tpad=stop=-1:stop_mode=add:color=black",
+    // Clone a screen's last frame on its source clock before shifting the entire stream.
+    // FFmpeg can otherwise restart the cloned tail at the unpadded EOF timestamp.
+    ...(screen ? [stop, start] : [start, stop]),
   ]
     .filter(Boolean)
     .join(",");
+}
+
+function screenBlackout(endMs: number | undefined) {
+  return endMs === undefined ? "" : `,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,${sec(endMs)})'`;
+}
+
+function screenIntervals(pieces: TrackInput[], durationMs: number): [number, number][] {
+  return pieces.map((piece): [number, number] => [
+    Math.max(0, piece.offsetMs) / 1000, Math.min(durationMs, piece.endOffsetMs ?? durationMs) / 1000,
+  ]).filter(([start, end]) => end > start);
 }
 
 /** ffmpeg prints numbers its own way; ours are short and exact ("1.08", never "1.0799999"). */
@@ -705,7 +718,7 @@ export function gridLayout(n: number, width = 1920, height = 1080) {
   }));
 }
 
-/** Camera grids with separate microphone streams enter the shared graph. */
+/** Camera grids with separate microphones and disjoint screen windows enter the shared graph. */
 export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptions): Promise<boolean> {
   if (process.env.DIRECT_COMPOSITION !== "true" ||
       (opts.videoEncoder ?? "libx264") !== "libx264" || opts.videoHwaccel === "cuda" ||
@@ -714,16 +727,22 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
 
   const cameras = tracks.filter((track) => track.kind === "video");
   const participants = new Set(cameras.map((track) => track.participantId));
-  // Bound simultaneously open camera/mic pieces as well as the number of output tiles.
+  // Bound simultaneously open pieces as well as the number of output tiles.
   if (participants.size < 1 || participants.size > 4 || tracks.length > 12 ||
       new Set(tracks.map((track) => track.rawPath)).size !== tracks.length ||
-      tracks.some((track) => track.kind === "screen" || track.filters || track.mask ||
+      tracks.some((track) => track.filters || track.mask ||
         track.filterSpans?.length || track.masks?.length || !participants.has(track.participantId))) return false;
+
+  const screens = tracks.filter((track) => track.kind === "screen");
+  const windows = screenIntervals(screens, opts.durationMs).sort(([a], [b]) => a - b);
+  // FFmpeg's between() includes both endpoints at millisecond precision.
+  if (windows.length !== screens.length || windows.some(([start], i) =>
+    i > 0 && Math.round(start * 1000) <= Math.round(windows[i - 1]![1] * 1000))) return false;
 
   try {
     for (const track of tracks) {
       const streams = await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS);
-      if (streams.length !== 1 || streams[0] !== track.kind) return false;
+      if (streams.length !== 1 || streams[0] !== (track.kind === "audio" ? "audio" : "video")) return false;
     }
   } catch (err) {
     if (err instanceof FfmpegError) return false;
@@ -732,9 +751,28 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
   return true;
 }
 
-function gridTile(tile: { w: number; h: number }, label = "") {
+function gridTile(tile: { w: number; h: number }, label = "", background = TILE_BG) {
   return `scale=${tile.w}:${tile.h}:force_original_aspect_ratio=decrease,` +
-    `pad=${tile.w}:${tile.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}`;
+    `pad=${tile.w}:${tile.h}:(ow-iw)/2:(oh-ih)/2:color=${background},setsar=1${label}`;
+}
+
+function addTimedOverlay(
+  filters: string[],
+  canvas: string,
+  input: string,
+  { layer, slot, active, rect }: CombinedOverlay,
+  picture?: string,
+): string {
+  const prefix = { speaker: "f", screen: "s", pip: "p" }[layer];
+  const label = `${prefix}${slot}`;
+  if (picture) {
+    filters.push(`${input}${picture}[${label}]`);
+    input = `[${label}]`;
+  }
+  const output = `c${label}`;
+  const when = active.map(([start, end]) => `between(t,${start},${end})`).join("+");
+  filters.push(`[${canvas}]${input}overlay=x=${rect.x}:y=${rect.y}:shortest=0:enable='${when}'[${output}]`);
+  return output;
 }
 
 const MONO_PCM = "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono";
@@ -748,7 +786,7 @@ function directPieces(
 ) {
   const audio = recipe.kind === "audio";
   const duration = sec(opts.durationMs);
-  const { scale, pad } = pieceCanvas(videoTier(opts.videoQuality).height);
+  const { scale, pad } = pieceCanvas(recipe.kind === "screen" ? SCREEN_HEIGHT : videoTier(opts.videoQuality).height);
   const pieces = recipe.pieces.map((piece) => {
     const index = inputs.get(piece)!;
     // This branch observes one decoded frame before alignment can add black or silence.
@@ -756,8 +794,10 @@ function directPieces(
     checks.push("-map", check);
     filters.push(`[${index}:${audio ? "a" : "v"}]${audio ? "asplit" : "split"}[raw${index}][check${index}]`,
       `[check${index}]${audio ? "atrim=end_sample=1" : "trim=end_frame=1"}${check}`);
-    const aligned = alignmentFilters(audio ? "audio" : "video", piece.offsetMs, "black", piece.hasGaps, rate(opts));
-    const frame = audio ? `${MONO_PCM},atrim=duration=${duration}` : `${scale},${pad},format=yuv420p,trim=duration=${duration}`;
+    const plan = planSourceAlignment(piece, true, rate(opts));
+    const aligned = plan.video ? videoAlignmentFilters(plan, plan.video, piece.kind === "screen") : audioAlignmentFilters(plan);
+    const frame = audio ? `${MONO_PCM},atrim=duration=${duration}` :
+      `${scale},${pad}${screenBlackout(plan.video?.blackFromMs)},format=yuv420p,trim=duration=${duration}`;
     const output = `[piece${index}]`;
     filters.push(`[raw${index}]${aligned},${frame}${output}`);
     return output;
@@ -784,6 +824,8 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const outputs: OutputFile[] = [];
   const inputs = new Map(tracks.map((track, i) => [track, i]));
   const recipes = buildOutputRecipes(tracks);
+  const sharers = new Set(recipes.filter((recipe) => recipe.kind === "screen").map((recipe) => recipe.participantId));
+  const overlayInputs = new Map<string, string>();
   const checks: string[] = [];
   const reconnect = recipes.some((recipe) => recipe.mergePieces) || tracks.some((track) =>
     track.hasGaps || (track.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
@@ -792,6 +834,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     for (const [i, recipe] of recipes.entries()) {
       const track = recipe.pieces[0]!;
       const audio = recipe.kind === "audio";
+      const screen = recipe.kind === "screen";
       const path = join(workDir, `track-${i}.${audio ? "wav" : "mp4"}`);
       const source = recipe.mergePieces ? directPieces(recipe, inputs, opts, filters, checks) :
         `[${inputs.get(track)!}:${audio ? "a" : "v"}]${alignmentFilters(audio ? "audio" : "video", track.offsetMs, "clone", track.hasGaps, fps)},`;
@@ -801,27 +844,43 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         voices.push(`[voice${i}]`);
         mappings.push("-map", `[a${i}]`, "-t", duration, "-c:a", "pcm_s16le", path);
       } else {
-        const tileIndex = participants.indexOf(track.participantId);
-        const tile = tiles[tileIndex]!;
-        let label = "";
-        if (font) {
-          const name = tracks.find((source) => source.participantId === track.participantId)!.participantName;
-          label = await nameLabel(fontForName(name, font, wide), name, tile, false, join(workDir, `label-${tileIndex}.txt`));
+        if (screen) {
+          // The screen export and full-frame overlay share the already normalized picture.
+          const overlay = `[share${i}]`;
+          filters.push(`${source}split[v${i}]${overlay}`);
+          overlayInputs.set(path, overlay);
+        } else {
+          const tileIndex = participants.indexOf(track.participantId);
+          const tile = tiles[tileIndex]!;
+          let label = "";
+          if (font) {
+            const name = tracks.find((source) => source.participantId === track.participantId)!.participantName;
+            label = await nameLabel(fontForName(name, font, wide), name, tile, false, join(workDir, `label-${tileIndex}.txt`));
+          }
+          const pip = sharers.has(track.participantId) ? `[pip${i}]` : "";
+          if (pip) overlayInputs.set(path, pip);
+          const normalized = recipe.mergePieces ? "" : `scale=-2:${height},format=yuv420p,`;
+          filters.push(`${source}${normalized}trim=duration=${duration},split${pip ? "=3" : ""}[v${i}][tile${i}]${pip}`,
+            `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
         }
-        const normalized = recipe.mergePieces ? "" : `scale=-2:${height},format=yuv420p,`;
-        filters.push(`${source}${normalized}trim=duration=${duration},split[v${i}][tile${i}]`,
-          `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
-        mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(height, "libx264"),
+        mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(screen ? SCREEN_HEIGHT : height, "libx264"),
           "-threads:v", encodeThreads, "-r", fps, "-movflags", "+faststart", path);
       }
       outputs.push({ kind: recipe.kind, path, participantId: recipe.participantId, trackId: track.trackId,
-        fileName: recipe.fileName, contentType: recipe.contentType, durationMs: null });
+        fileName: recipe.fileName, contentType: recipe.contentType, durationMs: null,
+        ...(screen && { intervals: screenIntervals(recipe.pieces, opts.durationMs) }) });
     }
     const { x, y } = tiles[0]!;
     const layout = tiles.map((tile) => `${tile.x - x}_${tile.y - y}`).join("|");
     const stack = tiles.length === 1 ? "[t0]null" :
       `${tiles.map((_, i) => `[t${i}]`).join("")}xstack=inputs=${tiles.length}:layout=${layout}:fill=black`;
     filters.push(`${stack},pad=1920:1080:${x}:${y}:black[canvas]`);
+    let canvas = "canvas";
+    for (const overlay of combinedOverlays([], outputs, PIP)) {
+      const source = overlayInputs.get(overlay.source.path)!;
+      canvas = addTimedOverlay(filters, canvas, source, overlay,
+        overlay.layer === "pip" ? gridTile(overlay.rect) : undefined);
+    }
     if (voices.length) {
       filters.push(voices.length === 1 ? `${voices[0]}anull[a]` :
         `${mixTracks(voices)}[a]`);
@@ -837,10 +896,10 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       // empty-stream guard leave both damage concealment and skips to conventional rendering.
       ...(reconnect ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
       ...tracks.flatMap((track) => [
-        ...RAW_INPUT_FLAGS, ...(track.kind === "video" ? ["-threads", decodeThreads] : []), "-i", track.rawPath,
+        ...RAW_INPUT_FLAGS, ...(track.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath,
       ]),
       "-filter_complex", filters.join(";"), ...mappings,
-      "-map", "[canvas]", ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
+      "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, ...h264Args("libx264", 23), "-threads:v", encodeThreads, "-r", fps,
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
       ...(checks.length ? [...checks, "-f", "null", "-"] : []),
@@ -1023,7 +1082,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       fileName: recipe.fileName,
       contentType: recipe.contentType,
       durationMs,
-      ...(isScreen && { intervals: pieces.map((p): [number, number] => [Math.max(0, p.offsetMs) / 1000, Math.min(opts.durationMs, p.endOffsetMs ?? opts.durationMs) / 1000]).filter(([a, b]) => b > a) }),
+      ...(isScreen && { intervals: screenIntervals(pieces, opts.durationMs) }),
     };
     const files = [output];
     // Noise removal comes before levelling, so the gain is worked out on the cleaned sound.
@@ -1170,8 +1229,8 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   const { scale, pad } = pieceCanvas(h);
   const frame = multi ? `${scale},${pad}` : `scale=-2:${h}`;
   const isScreen = track.kind === "screen";
-  const shareEnd = video.blackFromMs !== undefined ? `,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='gte(t,${sec(video.blackFromMs)})'` : "";
-  const align = videoAlignmentFilters(plan, video);
+  const shareEnd = screenBlackout(video.blackFromMs);
+  const align = videoAlignmentFilters(plan, video, isScreen);
   // Background blur needs a mask that covers this video; without one the file is made without it.
   const wantsBlur = spans ? spans.some((f) => f.filters.background === "blur") : track.filters?.background === "blur";
   const mask = wantsBlur && !spans ? await usableMask(track, ctx) : null;
@@ -1536,11 +1595,8 @@ async function renderCombined(
     }
     shots = speakerShots(speech, durationS, withCamera);
   }
-  const prefixes = { speaker: "f", screen: "s", pip: "p" };
-  for (const { layer, slot, source, active, rect } of combinedOverlays(shots, rendered, PIP)) {
-    const { x, y, w, h } = rect;
-    const videoLabel = `${prefixes[layer]}${slot}`;
-    const when = active.map(([start, end]) => `between(t,${start},${end})`).join("+");
+  for (const overlay of combinedOverlays(shots, rendered, PIP)) {
+    const { layer, slot, source, rect } = overlay;
     const background = layer === "screen" ? "black" : TILE_BG;
     let label = "";
     if (layer === "speaker" && font && opts.nameLabels !== false) {
@@ -1548,9 +1604,7 @@ async function renderCombined(
       label = await nameLabel(fontForName(name, font, wide), name, rect, false, join(opts.workDir, `label-full-${slot}.txt`));
     }
     addVideoInput(source.path);
-    filters.push(`[${input}:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=${background},setsar=1${label}[${videoLabel}]`);
-    filters.push(`[${canvas}][${videoLabel}]overlay=x=${x}:y=${y}:shortest=0:enable='${when}'[c${videoLabel}]`);
-    canvas = `c${videoLabel}`;
+    canvas = addTimedOverlay(filters, canvas, `[${input}:v]`, overlay, gridTile(rect, label, background));
     input++;
   }
   // The studio's logo, small in the top-right corner, over everything.

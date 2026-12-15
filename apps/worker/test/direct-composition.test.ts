@@ -591,7 +591,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const { dir, tracks, opts, shares } = await screenFixture(repeated);
     const font = (await findFont())!;
     expect(font).toBeTruthy();
-    const { executable, trace } = await wrapper(dir, "normal");
+    const { executable, trace, report } = await wrapper(dir, "normal", true);
     const labelledOpts = { ...opts, font, nameLabels: true };
     vi.stubEnv("DIRECT_COMPOSITION", "false");
     const conventional = await renderRecording(tracks, { ...labelledOpts, workDir: join(dir, "conventional") });
@@ -606,6 +606,13 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const graph = command[command.indexOf("-filter_complex") + 1]!;
     expect(graph.match(/scale=1920:1080/g)).toHaveLength(shares.length);
     expect(graph.match(/scale=352:198/g)).toHaveLength(1);
+    expect(graph.match(/scale=/g)).toHaveLength(5 + shares.length);
+    expect(graph.match(/drawtext=/g)).toHaveLength(2);
+    const ffmpegReport = await readFile(report, "utf8");
+    expect(ffmpegReport).toContain("Stream mapping:");
+    const automatic = [...ffmpegReport.matchAll(/\[auto_scale_\d+[^\]]*\] w:(\d+) h:(\d+).*? -> w:(\d+) h:(\d+)/g)];
+    for (const [, inW, inH, outW, outH] of automatic) expect([outW, outH]).toEqual([inW, inH]);
+    console.info("Share automatic conversions", automatic.map(([, w, h]) => `${w}x${h}`));
     for (const [i, track] of tracks.entries()) {
       expect(graph.split(`[${i}:${track.kind === "audio" ? "a" : "v"}]`)).toHaveLength(2);
     }
@@ -620,7 +627,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const [host, guest, grid] = await sourceReferences(dir, tracks, font);
     const screenRef = join(dir, "screen-reference.mkv");
     const stages = intervals.map(([start, end], i) =>
-      `[${i}:v]fps=24,tpad=start_duration=${start}:stop_duration=1.5:stop_mode=clone,scale=1920:1080,` +
+      `[${i}:v]fps=24,tpad=start_duration=${start}:stop_duration=1.5:stop_mode=clone,setpts=N,scale=1920:1080,` +
       `drawbox=c=black:t=fill:enable='gte(t,${end})'[share${i}]`);
     const screenMap = repeated ? "[screen]" : "[share0]";
     if (repeated) stages.push("[share0][share1]blend=all_mode=lighten[screen]");
@@ -668,6 +675,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(crop(combined.path, 12, "110:50:4:755", "YMAX")).toBeLessThan(140);
     expect(crop(combined.path, 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
     if (repeated) {
+      shares[1]!.offsetMs = 1000;
+      expect(await canDirectCompose(tracks, opts)).toBe(false);
       shares[1]!.offsetMs = 1125;
       expect(await canDirectCompose(tracks, opts)).toBe(false);
     }
