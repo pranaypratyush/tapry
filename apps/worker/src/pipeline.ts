@@ -757,15 +757,14 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
     const settings = effects.mode === "timeline" ? effects.spans.map((span) => span.filters) :
       effects.filters ? [effects.filters] : [];
     const masks = effects.mode === "timeline" ? effects.masks ?? [] : effects.mask ? [effects.mask] : [];
-    if ((settings.length || masks.length) && (recipe.kind !== "video" || recipe.mergePieces)) return false;
+    if ((settings.length || masks.length) && recipe.kind !== "video") return false;
     if (settings.some((filter) => filter.noiseRemoval) ||
         (masks.length && !settings.some((filter) => filter.background === "blur"))) return false;
     originals.push(...masks.map((mask) => mask.rawPath));
   }
   if (originals.length > 12 || new Set(originals).size !== originals.length) return false;
 
-  if (opts.combinedLayout === "speaker" && (opts.durationMs > MAX_DIRECT_SPEAKER_MS ||
-      recipes.some((recipe) => recipe.kind === "audio" && recipe.mergePieces))) return false;
+  if (opts.combinedLayout === "speaker" && opts.durationMs > MAX_DIRECT_SPEAKER_MS) return false;
 
   // Pieces of one screen are aligned and lighten-blended like camera reconnects.
   if (recipes.some((recipe) => recipe.kind === "screen" &&
@@ -809,31 +808,47 @@ function addTimedOverlay(
 
 const MONO_PCM = "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono";
 
-function directPieces(
+interface DirectPictureContext {
+  opts: PipelineOptions;
+  inputCount: number;
+  height: number;
+  fps: string;
+  filters: string[];
+  maskInputs: string[];
+  unfiltered: Map<string, TrackInput>;
+}
+
+async function directPieces(
   recipe: OutputRecipe,
   inputs: Map<TrackInput, number>,
-  opts: PipelineOptions,
-  filters: string[],
+  picture: DirectPictureContext,
   checks: string[],
 ) {
+  const { opts, filters } = picture;
   const audio = recipe.kind === "audio";
   const duration = sec(opts.durationMs);
   const { scale, pad } = pieceCanvas(recipe.kind === "screen" ? SCREEN_HEIGHT : videoTier(opts.videoQuality).height);
-  const pieces = recipe.pieces.map((piece) => {
+  const pieces: string[] = [];
+  for (const piece of recipe.pieces) {
     const index = inputs.get(piece)!;
     // This branch observes one decoded frame before alignment can add black or silence.
     const check = `[seen${index}]`;
     checks.push("-map", check);
     filters.push(`[${index}:${audio ? "a" : "v"}]${audio ? "asplit" : "split"}[raw${index}][check${index}]`,
       `[check${index}]${audio ? "atrim=end_sample=1" : "trim=end_frame=1"}${check}`);
-    const plan = planSourceAlignment({ ...piece, kind: recipe.kind }, true, rate(opts));
+    const output = `[piece${index}]`;
+    pieces.push(output);
+    if (recipe.kind === "video") {
+      const camera = await directCameraPicture(piece, index, picture, true);
+      filters.push(`${camera}trim=duration=${duration}${output}`);
+      continue;
+    }
+    const plan = planSourceAlignment({ ...piece, kind: recipe.kind }, true, picture.fps);
     const aligned = plan.video ? videoAlignmentFilters(plan, plan.video, recipe.kind === "screen") : audioAlignmentFilters(plan);
     const frame = audio ? `${MONO_PCM},atrim=duration=${duration}` :
       `${scale},${pad}${screenBlackout(plan.video?.blackFromMs)},format=yuv420p,trim=duration=${duration}`;
-    const output = `[piece${index}]`;
     filters.push(`[raw${index}]${aligned},${frame}${output}`);
-    return output;
-  });
+  }
   const prefix = `merge${inputs.get(recipe.pieces[0]!)!}_`;
   if (!audio) return lightenVideo(pieces, filters, prefix);
   filters.push(`${mixTracks(pieces)}[${prefix}]`);
@@ -841,33 +856,39 @@ function directPieces(
 }
 
 async function directCameraPicture(
-  track: TrackInput, index: number, inputCount: number, height: number, fps: string, opts: PipelineOptions,
-  graph: string[], maskInputs: string[], unfiltered: TrackInput[],
+  track: TrackInput, index: number,
+  { opts, inputCount, height, fps, filters, maskInputs, unfiltered }: DirectPictureContext,
+  multi = false,
 ): Promise<string> {
   const effects = effectiveEffects(track);
-  const align = alignmentFilters("video", track.offsetMs, "clone", track.hasGaps, fps);
+  const plan = planSourceAlignment({ ...track, kind: "video" }, multi, fps);
+  const align = videoAlignmentFilters(plan, plan.video!, false);
   const look = effects.mode === "timeline" ? timedLookFilters(effects.spans, track.offsetMs) : videoLookFilters(effects.filters);
   const mirror = mirrorFilter(track, opts.durationMs);
-  const scale = `scale=-2:${height}`;
+  const canvas = pieceCanvas(height);
+  const scale = multi ? canvas.scale : `scale=-2:${height}`;
+  const frame = multi ? canvas.pad : "";
+  const source = multi ? `[raw${index}]` : `[${index}:v]`;
   const wantsBlur = effects.mode === "timeline" ? effects.spans.some((span) => span.filters.background === "blur") :
     effects.filters?.background === "blur";
   const mask = wantsBlur && effects.mode === "legacy" ? await usableMask(track, effects.mask, { opts }) : null;
   const timed = wantsBlur && effects.mode === "timeline" ? await timedMasks(track, effects.spans, effects.masks, { opts }) : null;
-  if (effects.mode === "timeline" ? timed?.missed : wantsBlur && !mask) unfiltered.push(track);
+  if ((effects.mode === "timeline" ? timed?.missed : wantsBlur && !mask) && !unfiltered.has(track.participantId)) {
+    unfiltered.set(track.participantId, track);
+  }
 
-  const picture = { look, align, scale, frame: "", height, fps, mirror };
+  const picture = { look, align, scale: multi ? `${scale}:force_divisible_by=2` : scale, frame, height, fps, mirror };
   const masks = timed?.masks ?? (mask ? [mask] : []);
-  if (!masks.length) return `[${index}:v]${[look, align, scale, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
+  if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
     timedBlurGraph({ ...picture, masks: timed!.masks.map((entry) => ({ maskOffsetMs: entry.offsetMs, ranges: entry.ranges })) });
   const firstMask = inputCount + maskInputs.length;
   maskInputs.push(...masks.map((entry) => entry.rawPath));
-  const inputs = [index, ...masks.map((_, i) => firstMask + i)];
   // Keep the conventional blur graph's own pads local to this camera.
   const prefix = `fx${index}_`;
-  graph.push(blur.replace(/\[(?:(\d+):v|(\w+))\]/g, (_, input, name) =>
-    input === undefined ? `[${prefix}${name}]` : `[${inputs[Number(input)]}:v]`));
+  filters.push(blur.replace(/\[(?:(\d+):v|(\w+))\]/g, (_, input, name) =>
+    input === undefined ? `[${prefix}${name}]` : input === "0" ? source : `[${firstMask + Number(input) - 1}:v]`));
   return `[${prefix}v]`;
 }
 
@@ -887,13 +908,12 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const voices: string[] = [];
   const mappings: string[] = [];
   const outputs: OutputFile[] = [];
-  const inputs = new Map(tracks.map((track, i) => [track, i]));
   const recipeByPiece = new Map(recipes.flatMap((recipe) => recipe.pieces.map((piece) => [piece, recipe] as const)));
   const sharers = new Set(recipes.filter((recipe) => recipe.kind === "screen").map((recipe) => recipe.participantId));
   const overlayInputs = new Map<string, string>();
   const checks: string[] = [];
   const maskInputs: string[] = [];
-  const unfiltered: TrackInput[] = [];
+  const unfiltered = new Map<string, TrackInput>();
   const reconnect = recipes.some((recipe) => recipe.mergePieces) || tracks.some((track) =>
     track.hasGaps || (recipeByPiece.get(track)!.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
   try {
@@ -905,7 +925,9 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       for (const [i, recipe] of recipes.entries()) {
         if (recipe.kind !== "audio") continue;
         const path = join(workDir, `track-${i}.wav`);
-        await renderPiece(recipe.pieces[0]!, path, { opts, duration, timeoutMs, encoder: "libx264", multi: false });
+        const ctx = { opts, duration, timeoutMs, encoder: "libx264" } as const;
+        if (recipe.mergePieces) await renderAndMergePieces(recipe, path, workDir, ctx);
+        else await renderPiece(recipe.pieces[0]!, path, { ...ctx, multi: false });
         stagedAudio.set(recipe.participantId, path);
       }
     }
@@ -914,14 +936,21 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       : [];
     throwIfCancelled();
     const speakers = new Set(shots.map((shot) => shot.id));
+    const graphTracks = tracks.filter((track) => {
+      const recipe = recipeByPiece.get(track)!;
+      return recipe.kind !== "audio" || !stagedAudio.has(recipe.participantId) || recipe.pieces[0] === track;
+    });
+    const inputs = new Map(graphTracks.map((track, i) => [track, i]));
+    const pictureContext = { opts, inputCount: inputs.size, height, fps, filters, maskInputs, unfiltered };
     for (const [i, recipe] of recipes.entries()) {
       const track = recipe.pieces[0]!;
       const audio = recipe.kind === "audio";
       const screen = recipe.kind === "screen";
       const path = join(workDir, `track-${i}.${audio ? "wav" : "mp4"}`);
-      const source = recipe.mergePieces ? directPieces(recipe, inputs, opts, filters, checks) :
+      const staged = audio && stagedAudio.has(recipe.participantId);
+      const source = staged ? "" : recipe.mergePieces ? await directPieces(recipe, inputs, pictureContext, checks) :
         `[${inputs.get(track)!}:${audio ? "a" : "v"}]${alignmentFilters(audio ? "audio" : "video", track.offsetMs, "clone", track.hasGaps, fps)},`;
-      if (audio && stagedAudio.has(recipe.participantId)) {
+      if (staged) {
         voices.push(`[${inputs.get(track)!}:a]`);
       } else if (audio) {
         // The individual WAV is mono PCM16. Mix the same quantized samples in the composite.
@@ -948,7 +977,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           if (full) overlayInputs.set(`speaker:${path}`, full);
           const splitCount = 2 + Number(!!pip) + Number(!!full);
           const picture = recipe.mergePieces ? source :
-            await directCameraPicture(track, inputs.get(track)!, tracks.length, height, fps, opts, filters, maskInputs, unfiltered);
+            await directCameraPicture(track, inputs.get(track)!, pictureContext);
           filters.push(`${picture}trim=duration=${duration},split${splitCount > 2 ? `=${splitCount}` : ""}[v${i}][tile${i}]${pip}${full}`,
             `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
         }
@@ -989,7 +1018,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       // Truncated packets can exit 0 at the default error rate. Strict decoding and the
       // empty-stream guard leave both damage concealment and skips to conventional rendering.
       ...(reconnect || maskInputs.length ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
-      ...tracks.flatMap((track) => {
+      ...graphTracks.flatMap((track) => {
         const recipe = recipeByPiece.get(track)!;
         const wav = recipe.kind === "audio" && stagedAudio.get(recipe.participantId);
         return wav ? ["-i", wav] :
@@ -1014,7 +1043,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         .map((output) => output.path),
     });
     for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path);
-    for (const track of unfiltered) opts.onFilterFailed?.({ participantId: track.participantId, name: track.participantName, kind: "video" });
+    for (const track of unfiltered.values()) opts.onFilterFailed?.({ participantId: track.participantId, name: track.participantName, kind: "video" });
     return outputs;
   } catch (err) {
     try {
@@ -1154,21 +1183,10 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       if (!recipe.mergePieces) {
         hasAudio = await renderPiece(first, path, { ...ctx, multi: false, gainDb, noiseFloorDb: floors.get(recipe.participantId) });
       } else {
-        const parts: Array<{ path: string; hasAudio: boolean }> = [];
-        for (const originalPiece of pieces) {
-          const piece = { ...originalPiece, kind: recipe.kind, participantId: recipe.participantId };
-          const partPath = join(opts.workDir, `${piece.trackId}.part.${ext}`);
-          try {
-            parts.push({ path: partPath, hasAudio: await renderPiece(piece, partPath, { ...ctx, multi: true, noiseFloorDb: floors.get(recipe.participantId) }) });
-          } catch (err) {
-            if (!(err instanceof FfmpegError)) throw err;
-            skip(piece, err);
-          }
-        }
-        if (parts.length === 0) continue;
-        await mergePieces(recipe.kind === "audio" ? "audio" : "video", parts, path, { ...ctx, gainDb });
-        await Promise.all(parts.map((part) => rm(part.path, { force: true })));
-        hasAudio = parts.some((p) => p.hasAudio);
+        const merged = await renderAndMergePieces(recipe, path, opts.workDir,
+          { ...ctx, gainDb, noiseFloorDb: floors.get(recipe.participantId) }, skip);
+        if (merged === undefined) continue;
+        hasAudio = merged;
       }
     } catch (err) {
       if (!(err instanceof FfmpegError)) throw err;
@@ -1549,6 +1567,29 @@ async function mergePieces(
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", out],
     encoder, timeoutMs,
   );
+}
+
+/** Stage each aligned piece, then merge it with the conventional video or audio rules. */
+async function renderAndMergePieces(
+  recipe: OutputRecipe, path: string, workDir: string, ctx: RenderContext,
+  skip?: (piece: TrackInput, err: FfmpegError) => void,
+): Promise<boolean | undefined> {
+  const audio = recipe.kind === "audio";
+  const parts: Array<{ path: string; hasAudio: boolean }> = [];
+  for (const original of recipe.pieces) {
+    const piece = { ...original, kind: recipe.kind, participantId: recipe.participantId };
+    const partPath = join(workDir, `${piece.trackId}.part.${audio ? "wav" : "mp4"}`);
+    try {
+      parts.push({ path: partPath, hasAudio: await renderPiece(piece, partPath, { ...ctx, gainDb: undefined, multi: true }) });
+    } catch (err) {
+      if (!skip || !(err instanceof FfmpegError)) throw err;
+      skip(piece, err);
+    }
+  }
+  if (!parts.length) return undefined;
+  await mergePieces(audio ? "audio" : "video", parts, path, ctx);
+  await Promise.all(parts.map((part) => rm(part.path, { force: true })));
+  return parts.some((part) => part.hasAudio);
 }
 
 const even = (x: number) => Math.floor(x / 2) * 2;

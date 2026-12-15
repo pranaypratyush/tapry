@@ -165,8 +165,9 @@ Camera names can be drawn on the combined tiles with the usual font and FFmpeg's
 `drawtext` support. Guest videos stay label-free.
 
 Speaker layout uses aligned microphone WAVs to plan cuts before the shared video
-graph. It supports recordings up to 30 minutes with at most one microphone piece
-per participant. Speaker names follow the same settings as grid names.
+graph. It supports recordings up to 30 minutes. Microphone reconnect pieces are
+staged and merged as in the conventional renderer. The merged WAV is used for both
+speech detection and the final mix. Speaker names follow the same settings as grid names.
 
 Screen windows from camera participants use a full-frame layer and bottom-right
 camera picture-in-picture. Overlapping pieces of one screen use the conventional
@@ -175,9 +176,9 @@ later screen layer and its picture-in-picture cover earlier layers, including at
 a shared endpoint. Each screen export is black outside its share windows. The
 speaker or grid layout resumes after the last inclusive screen interval.
 
-A camera with a single original can use static or timed picture looks, mirroring
-and background blur. Usable masks join the graph as separate inputs and count
-toward the 12-input limit. The worker uses the conventional mask timing checks
+Each camera piece, including reconnects, can use static or timed picture looks,
+mirroring and background blur before pieces are merged. Usable masks join the
+graph as separate inputs and count toward the 12-input limit. The worker uses the conventional mask timing checks
 and reports missed blur to the host.
 
 Thread limits use the worker process's available logical CPUs, capped at 16.
@@ -187,8 +188,8 @@ CPUs keep four decoder and six encoder threads respectively.
 
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
 This includes larger input sets, participants without cameras, invalid screen
-windows, speaker jobs over 30 minutes or with microphone rejoins, picture effects
-on rejoined cameras or non-camera tracks, noise removal, logos, levelled or FLAC
+windows, speaker jobs over 30 minutes, picture effects on non-camera tracks,
+noise removal (which needs separate audio analysis), logos, levelled or FLAC
 audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
 retries conventionally. The conventional renderer decides which unreadable pieces
