@@ -2,7 +2,7 @@ import { chunkStorageKey } from "@tapry/shared";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { renderRecording } from "@tapry/worker";
+import { CancelledError, renderRecording, throwIfCancelled } from "@tapry/worker";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRunner } from "../src/server/jobs";
 import * as workerInfo from "../src/server/worker-info";
@@ -22,10 +22,10 @@ async function duringHead<T>(operation: Promise<T>, onBlocked: () => T): Promise
   }
 }
 
-vi.mock("@tapry/worker", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@tapry/worker")>(),
-  renderRecording: vi.fn<typeof renderRecording>(),
-}));
+vi.mock("@tapry/worker", async (importOriginal) => {
+  const worker = await importOriginal<typeof import("@tapry/worker")>();
+  return { ...worker, renderRecording: vi.fn<typeof renderRecording>(), throwIfCancelled: vi.fn(worker.throwIfCancelled) };
+});
 
 // RAW_RETENTION_DAYS: the original uploads of a processed recording are removed after a while,
 // the processed files stay. Off by default; these tests drive the purge_raw job directly.
@@ -154,6 +154,68 @@ describe("raw upload retention", () => {
     const outputs = await t.db.query<{ storage_key: string; kind: string }>("SELECT storage_key, kind FROM outputs WHERE recording_id = $1 ORDER BY kind", [t.recordingId]);
     expect(outputs.map((o) => o.kind)).toEqual(["audio", "combined"]);
     expect(outputs.every((o) => storage.objects.get(o.storage_key)?.data.toString() === "new rendered data")).toBe(true);
+  });
+
+  it("cleans candidate objects when the final publication cancellation check throws", async () => {
+    await uploadTrack(["original"]); await processed("present", false);
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+    vi.mocked(renderRecording).mockImplementation(async ([track], opts) => {
+      const path = join(opts.workDir, "render.wav"); await mkdir(opts.workDir, { recursive: true }); await writeFile(path, "candidate");
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+    const before = [...storage.objects.keys()].sort();
+    const transaction = t.db.transaction.bind(t.db);
+    let final = false, cancelled = false;
+    const spy = vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction(async (tx) => {
+      const query = tx.query.bind(tx);
+      tx.query = ((sql: string, ...args: unknown[]) => {
+        if (sql.includes("UPDATE recordings SET transcript = 'off'")) final = true;
+        return query(sql, ...args as [unknown[]]);
+      }) as typeof tx.query;
+      return fn(tx);
+    }));
+    vi.mocked(throwIfCancelled).mockImplementation(() => { if (final) { cancelled = true; throw new CancelledError(); } });
+    try { await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain(); }
+    finally { spy.mockRestore(); vi.mocked(throwIfCancelled).mockImplementation((await vi.importActual<typeof import("@tapry/worker")>("@tapry/worker")).throwIfCancelled); }
+    expect(cancelled).toBe(true);
+    expect([...storage.objects.keys()].sort()).toEqual(before);
+  });
+
+  it("retries a rolled-back ambiguous publication without deleting its saved objects", async () => {
+    await uploadTrack(["original"]);
+    await processed("present", false);
+    const prior = await t.db.query("SELECT id FROM outputs WHERE recording_id = $1 ORDER BY id", [t.recordingId]);
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+    vi.mocked(renderRecording).mockImplementation(async ([track], opts) => {
+      const path = join(opts.workDir, "render.wav");
+      await mkdir(opts.workDir, { recursive: true }); await writeFile(path, "candidate");
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+    const transaction = t.db.transaction.bind(t.db);
+    let publishing = false, injected = false;
+    const spy = vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction(async (tx) => {
+      const query = tx.query.bind(tx);
+      tx.query = ((sql: string, ...args: unknown[]) => {
+        if (sql.includes("DELETE FROM outputs WHERE recording_id")) publishing = true;
+        return query(sql, ...args as [unknown[]]);
+      }) as typeof tx.query;
+      const value = await fn(tx);
+      if (publishing && !injected) { injected = true; throw new Error("commit failed"); }
+      return value;
+    }));
+    const oldKeys = new Set(storage.objects.keys());
+    await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 2 }).drain();
+    spy.mockRestore();
+    expect(injected).toBe(true);
+    expect(await t.db.query("SELECT id FROM outputs WHERE recording_id = $1 ORDER BY id", [t.recordingId])).toEqual(prior);
+    expect(await t.db.query("SELECT status FROM jobs WHERE recording_id = $1 AND type = 'process_recording'", [t.recordingId])).toEqual([{ status: "queued" }]);
+    expect([...storage.objects.keys()].filter((key) => !oldKeys.has(key))).toHaveLength(2);
   });
 
   it("keeps the previous revision and removes unpublished files after publication fails, then retries without duplicates", async () => {

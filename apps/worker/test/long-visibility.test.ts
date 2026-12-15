@@ -34,7 +34,7 @@ const hasFfmpeg = (() => {
   } catch { return false; }
 })();
 
-async function fixture(legacyHelp: boolean | "deprecated" | "failed" | "missing" | "storage" | "cancel" = false) {
+async function fixture(legacyHelp: boolean | "deprecated" | "failed" | "missing" | "snapshot" | "version-error" | "storage" | "cancel" = false) {
   const dir = await mkdtemp(join(tmpdir(), "tapry-long-visibility-"));
   dirs.push(dir);
   const tracks: TrackInput[] = [];
@@ -60,8 +60,10 @@ if (args.includes("-h") && (helpMode === "storage" || helpMode === "cancel")) {
   if (helpMode === "storage") { process.stderr.write("No space left on device\\n"); process.exit(28); }
   setInterval(() => {}, 1000); return;
 }
-if (args.includes("-h") && helpMode === "failed") process.exit(1);
-if (args.includes("-h") && helpMode === "missing") { process.stdout.write("no options\\n"); process.exit(0); }
+if (args.includes("-h") && (helpMode === "failed" || helpMode === "version-error")) process.exit(1);
+if (args.includes("-version") && helpMode === "version-error") { process.stderr.write("unsupported probe\\n"); process.exit(1); }
+if (args.includes("-h") && (helpMode === "missing" || helpMode === "snapshot")) { process.stdout.write("no options\\n"); process.exit(0); }
+if (args.includes("-version") && helpMode === "snapshot") { process.stdout.write("ffmpeg version N-118385-g0225fe857d\\n"); process.exit(0); }
 if (args.includes("-version") && (helpMode === "failed" || helpMode === "missing")) { process.stdout.write("ffmpeg version 5.1.9\\n"); process.exit(0); }
 if ((helpMode === true || helpMode === "failed" || helpMode === "missing") && args.includes("-filter_complex_script")) args[args.indexOf("-filter_complex_script")] = "-/filter_complex";
 for (let i = 0; i < args.length - 1; i++) if (args[i] === "-t") args[i + 1] = "5.25";
@@ -155,7 +157,7 @@ it.skipIf(!hasFfmpeg)("renders a conventional screen and PiP with 101 intervals"
     graphBytes: Buffer.byteLength(command[command.indexOf("-filter_complex") + 1]!) }));
 }, 60000);
 
-it.skipIf(!hasFfmpeg).each([false, true, "deprecated", "failed", "missing"] as const)("renders a 6000-shot conventional speaker graph from a file (legacy help: %s)", async (legacyHelp) => {
+it.skipIf(!hasFfmpeg).each([false, true, "deprecated", "failed", "missing", "snapshot"] as const)("renders a 6000-shot conventional speaker graph from a file (legacy help: %s)", async (legacyHelp) => {
   const { dir, opts, tracks, commands } = await fixture(legacyHelp);
   const turns = 6000;
   const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
@@ -192,8 +194,8 @@ it.skipIf(!hasFfmpeg).each([false, true, "deprecated", "failed", "missing"] as c
   await expect(readFile(scriptPath)).rejects.toMatchObject({ code: "ENOENT" });
 }, 120000);
 
-it.skipIf(!hasFfmpeg)("uses a script for an oversized direct graph", async () => {
-  const { opts, tracks, commands } = await fixture();
+it.skipIf(!hasFfmpeg).each([false, "snapshot"] as const)("uses a script for an oversized direct graph (snapshot: %s)", async (snapshot) => {
+  const { opts, tracks, commands } = await fixture(snapshot);
   let mic = 0;
   vi.mocked(detectSpeech).mockImplementation(async () => mic++ % 2 ? [[3, 6.25]] : [[0, 3]]);
   const actual = await vi.importActual<typeof import("../src/combined-visibility.js")>("../src/combined-visibility.js");
@@ -243,4 +245,21 @@ it.skipIf(!hasFfmpeg)("propagates storage failure during direct graph script det
   await expect(renderRecording(tracks, { ...opts, durationMs: 6250, combinedLayout: "speaker", onDirectCompositionFallback: fallback }))
     .rejects.toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
   expect(fallback).not.toHaveBeenCalled();
+}, 60000);
+
+it.skipIf(!hasFfmpeg)("falls back on non-storage direct script version failure", async () => {
+  const { opts, tracks } = await fixture("version-error");
+  let mic = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => mic++ % 2 ? [[3, 6.25]] : [[0, 3]]);
+  const actual = await vi.importActual<typeof import("../src/combined-visibility.js")>("../src/combined-visibility.js");
+  vi.mocked(combinedOverlays).mockImplementationOnce((shots, sources, pip) => {
+    const overlays = actual.combinedOverlays(shots, sources, pip);
+    expect(overlays.length).toBeGreaterThan(0);
+    return overlays.map((overlay, index) => index ? overlay : { ...overlay, active: Array.from({ length: 6000 }, (_, i) => [i * 2.5, (i + 1) * 2.5] as const) });
+  });
+  vi.stubEnv("DIRECT_COMPOSITION", "true");
+  const fallback = vi.fn();
+  const files = await renderRecording(tracks, { ...opts, durationMs: 6250, combinedLayout: "speaker", onDirectCompositionFallback: fallback });
+  expect(fallback).toHaveBeenCalledTimes(1);
+  expect(files.at(-1)!.path).toContain("/conventional-");
 }, 60000);

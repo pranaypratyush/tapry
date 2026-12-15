@@ -285,6 +285,9 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   transcription, notes, and clips are marked failed once the lock expires at the attempt limit
   (three attempts by default). Hosts can try processing again from the original uploads.
   Storage cleanup jobs keep retrying.
+  If publication's database commit has an uncertain outcome, newly uploaded output objects are
+  retained to protect published files. Unpublished objects from that attempt remain in storage
+  until the recording is deleted and its output prefix is purged.
   Media metadata probes have 60 seconds and a 64 KiB output limit. A mask's packet scan has
   15 minutes, 32 MiB of output, and a limit of 2 million frame timestamps. The scan rejects
   rates above 120 packets per second of timestamp span, with one second of headroom.

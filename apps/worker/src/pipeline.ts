@@ -916,8 +916,7 @@ async function complexFilterArgs(graph: string, ffmpeg: string, workDir: string)
   if (legacy) return [!/deprecated/i.test(legacy) ? "-filter_complex_script" : "-/filter_complex", script];
   const version = await filterScriptProbe(ffmpeg, ["-version"]);
   const major = version.match(/ffmpeg version\s+n?(\d+)/i)?.[1];
-  if (!major) throw new Error("Cannot determine FFmpeg version for filter script");
-  return [Number(major) < 7 ? "-filter_complex_script" : "-/filter_complex", script];
+  return [major && Number(major) < 7 ? "-filter_complex_script" : "-/filter_complex", script];
 }
 
 async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
