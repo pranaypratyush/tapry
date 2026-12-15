@@ -63,7 +63,7 @@ async function speakerFixture(sharing: boolean) {
   const camera = (id: string, color: string, seconds: number) => {
     const path = join(dir, `${id}-solid.webm`);
     media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${color}:s=160x90:r=24:d=${seconds}`,
-      "-c:v", "libvpx-vp9", path]);
+      "-vf", "drawbox=x=55:y=26:w=39:h=28:c=0x998880:t=2:enable='gte(t,0.25)'", "-c:v", "libvpx-vp9", path]);
     return path;
   };
   const mic = (id: string, seconds: number) => {
@@ -72,7 +72,8 @@ async function speakerFixture(sharing: boolean) {
       "-c:a", "libopus", path]);
     return path;
   };
-  tracks[0]!.rawPath = camera("host", "0x404040", 6.25);
+  tracks[0]!.rawPath = camera("host", "0x404040", 5.625);
+  tracks[0]!.offsetMs = 625;
   tracks[1]!.rawPath = mic("host", 2.45);
   tracks[1]!.offsetMs = 500;
   tracks[2]!.rawPath = camera("guest", "0xB0B0B0", 6.25);
@@ -162,7 +163,8 @@ function measurements(args: string[]) {
 async function sourceReferences(dir: string, tracks: TrackInput[], font?: string, container = "mkv") {
   const cameras = tracks.filter((track) => track.kind === "video").map((track) => {
     const path = join(dir, `reference-${track.trackId}.${container}`);
-    media("ffmpeg", ["-v", "error", "-i", track.rawPath, "-vf", "fps=24,scale=-2:720,format=yuv420p",
+    const pad = track.offsetMs ? `tpad=start_duration=${track.offsetMs / 1000},` : "";
+    media("ffmpeg", ["-v", "error", "-i", track.rawPath, "-vf", `fps=24,${pad}scale=-2:720,format=yuv420p`,
       "-an", "-c:v", "ffv1", path]);
     return path;
   });
@@ -244,6 +246,11 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       { loudness: { lufs: -16, truePeakDb: -1, maxBoostDb: 20 } },
       { audioFormat: "flac" }, { guestVideoOnly: true }, { videoQuality: "2160p" },
     ] as const) expect(await canDirectCompose(tracks, { ...opts, ...config }), JSON.stringify(config)).toBe(false);
+    const speaker = { ...opts, combinedLayout: "speaker" as const };
+    expect(await canDirectCompose(tracks, { ...speaker, durationMs: 30 * 60_000 + 1 })).toBe(false);
+    const rejoinedMic = join(dir, "rejoined-mic.webm");
+    await copyFile(mic.rawPath, rejoinedMic);
+    expect(await canDirectCompose([...tracks, { ...mic, trackId: "rejoined", rawPath: rejoinedMic }], speaker)).toBe(false);
     const embedded = join(dir, "embedded-audio.webm");
     media("ffmpeg", ["-v", "error", "-i", cam.rawPath, "-i", mic.rawPath, "-c", "copy", embedded]);
     const zeroPath = join(dir, "zero-screen.webm");
@@ -773,7 +780,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(Math.abs(onset[1]! - onset[0]!)).toBeLessThanOrEqual(0.020);
     }
     // Outside switches, sample full-frame and PiP corners away from labels.
-    const checks = [[11, 16, 16], [12, 71, 71], [13, 71, 71], [71, 71, 71], [72, 167, 167], [73, 167, 167]];
+    const checks = [[11, 16, 16], [12, 16, 16], [13, 16, 16], [14, 16, 16], [15, 71, 71], [16, 71, 71],
+      [71, 71, 71], [72, 167, 167], [73, 167, 167]];
     if (sharing) checks.push(
       [23, 71, 71], [24, 126, 71], [25, 126, 71], [35, 126, 71], [36, 235, 167], [37, 235, 167],
       [47, 235, 167], [48, 235, 167], [49, 235, 167], [59, 235, 167], [60, 16, 167], [61, 71, 71]);
@@ -790,7 +798,16 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(labels[72]).toBeGreaterThan(215);
       if (sharing) expect(labels[60]).toBeLessThan(30);
     }
-    console.info("Speaker boundary crops", { sharing, frames: checks.map(([frame]) => [frame, ...crops.map((path) => path.map((crop) => crop[frame!]))]) });
+    const screens = direct.filter((file) => file.kind === "screen");
+    for (const [i, screen] of screens.entries()) {
+      const frames = lumaFrames(screen.path, "16:16:100:100");
+      const start = (screen.intervals![0]![0] * 24);
+      const end = (screen.intervals![0]![1] * 24);
+      expect([frames[start - 1], frames[start], frames[end - 1], frames[end], frames[end + 1]])
+        .toEqual([16, i ? 235 : 126, i ? 235 : 126, 16, 16]);
+    }
+    console.info("Speaker boundary crops", JSON.stringify({ sharing,
+      frames: checks.map(([frame]) => [frame, ...crops.map((path) => path.map((crop) => crop[frame!]))]) }));
   }, 120000);
 
   it.each(["failure", "cancel"] as const)("cleans staged speaker audio and overlapping shares on %s", async (mode) => {
@@ -816,7 +833,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(fallback).not.toHaveBeenCalled();
       expect(await argv(trace)).toHaveLength(5);
     } else {
-      expect(fallback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ffmpegExitCode: 42 }));
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ ffmpegExitCode: 42 }));
       const output = await result;
       expect(output).toHaveLength(7);
       expect(output.every((file) => file.path.includes("/conventional-") && inspect(file.path).duration === 6.25)).toBe(true);
@@ -919,5 +937,5 @@ function audioStart(path: string) {
 function lumaFrames(path: string, area: string, stat = "YAVG") {
   const frames = media("ffmpeg", ["-v", "error", "-i", path, "-vf",
     `crop=${area},signalstats,metadata=print:key=lavfi.signalstats.${stat}:file=-`, "-an", "-f", "null", "-"]);
-  return [...frames.matchAll(new RegExp(`${stat}=([\\d.]+)`, "g"))].map(([, value]) => Number(value));
+  return [...frames.matchAll(new RegExp(`${stat}=([0-9.]+)`, "g"))].map(([, value]) => Number(value));
 }

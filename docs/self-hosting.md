@@ -156,7 +156,7 @@ right-to-left shaping, so Arabic or Hebrew names render with unjoined letters.
 ## Direct composition
 
 Set `DIRECT_COMPOSITION=true` in the worker process environment to opt in. Eligible
-renders use CPU H.264 with 720p or 1080p camera exports and a 1080p combined grid.
+renders use CPU H.264 with 720p or 1080p camera exports and a 1080p combined video.
 They have one to four camera participants and at most 12 camera, microphone and
 screen inputs, including reconnect pieces. Each original must have its own path and contain
 one stream. Reconnect gaps use black and silence, and overlapping camera pieces use
@@ -164,10 +164,15 @@ the conventional lighten blend. A shortened single camera holds its final frame.
 Camera names can be drawn on the combined tiles with the usual font and FFmpeg's
 `drawtext` support. Guest videos stay label-free.
 
-Non-overlapping screen windows from camera participants use a full-frame screen
-layer and a bottom-right camera picture-in-picture. Each screen export is black
-outside its share windows. The combined grid resumes after each inclusive
-screen interval.
+Speaker layout uses aligned microphone WAVs to plan cuts before the shared video
+graph. It supports recordings up to 30 minutes with at most one microphone piece
+per participant. Speaker names follow the same settings as grid names.
+
+Screen windows from camera participants use a full-frame layer and bottom-right
+camera picture-in-picture. Different participants can share at the same time. A
+later screen layer and its picture-in-picture cover earlier layers, including at
+a shared endpoint. Each screen export is black outside its share windows. The
+speaker or grid layout resumes after the last inclusive screen interval.
 
 Thread limits use the worker process's available logical CPUs, capped at 16.
 Per video input, the decoder uses `max(1, floor(4 × CPUs / 16))` threads. Each
@@ -175,8 +180,9 @@ x264 output uses `max(1, floor(6 × CPUs / 16))`. Hosts with 16 or more availabl
 CPUs keep four decoder and six encoder threads respectively.
 
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
-This includes larger input sets, participants without cameras, screen intervals
-that overlap or share an endpoint, effects and masks, speaker layout, logos,
+This includes larger input sets, participants without cameras, overlapping or
+touching pieces of one screen, speaker jobs over 30 minutes or with microphone
+rejoins, effects and masks, logos,
 levelled or FLAC audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
 retries conventionally. The conventional renderer decides which unreadable pieces
