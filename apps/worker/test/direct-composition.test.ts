@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NO_FILTERS } from "@tapry/shared";
-import { CancelledError, FfmpegError, withCancel } from "../src/ffmpeg.js";
-import { canDirectCompose, renderRecording, type PipelineOptions, type TrackInput } from "../src/pipeline.js";
+import { CancelledError, withCancel } from "../src/ffmpeg.js";
+import { canDirectCompose, renderRecording, type OutputFile, type PipelineOptions, type TrackInput } from "../src/pipeline.js";
 
 function media(command: string, args: string[]) {
   return execFileSync(command, args, { timeout: 20000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -18,6 +18,7 @@ const hasMedia = (() => {
 const directories: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -55,8 +56,10 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 if (result.status !== 0) process.exit(2);
-fs.writeFileSync(${JSON.stringify(marker)}, "ready");
-${mode === "cancel" ? "setInterval(() => {}, 1000);" : `process.exit(${mode === "failure" ? 42 : 0});`}
+if (args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
+  fs.writeFileSync(${JSON.stringify(marker)}, "ready");
+  ${mode === "cancel" ? "setInterval(() => {}, 1000);" : `process.exit(${mode === "failure" ? 42 : 0});`}
+}
 `, { mode: 0o700 });
   return { executable, trace, marker };
 }
@@ -77,6 +80,53 @@ function measurements(args: string[]) {
   const result = spawnSync("ffmpeg", ["-hide_banner", ...args], { timeout: 10000, encoding: "utf8" });
   if (result.status !== 0) throw new Error(result.stderr || String(result.error));
   return result.stderr;
+}
+
+function sourceReferences(dir: string, tracks: TrackInput[]) {
+  const cameras = tracks.filter((track) => track.kind === "video").map((track) => {
+    const path = join(dir, `reference-${track.trackId}.mkv`);
+    media("ffmpeg", ["-v", "error", "-i", track.rawPath, "-vf", "fps=24,scale=-2:720,format=yuv420p",
+      "-an", "-c:v", "ffv1", path]);
+    return path;
+  });
+  const grid = join(dir, "reference-grid.mkv");
+  media("ffmpeg", ["-v", "error", ...cameras.flatMap((path) => ["-i", path]), "-filter_complex",
+    "[0:v]scale=960:540[l];[1:v]scale=960:540[r];[l][r]hstack,pad=1920:1080:0:270:black",
+    "-an", "-c:v", "ffv1", grid]);
+  return [...cameras, grid];
+}
+
+function lumaSsim(output: string, reference: string) {
+  const log = measurements(["-i", output, "-i", reference, "-lavfi", "ssim", "-an", "-f", "null", "-"]);
+  return Number(/SSIM Y:([\d.]+)/.exec(log)?.[1]);
+}
+
+function outputContract(outputs: OutputFile[]) {
+  return outputs.map(({ path, ...file }) => ({ ...file, media: inspect(path) }));
+}
+
+async function damagePackets(path: string) {
+  const { packets } = JSON.parse(media("ffprobe", ["-v", "error", "-select_streams", "v:0",
+    "-show_entries", "packet=pos,size", "-of", "json", path])) as { packets: { pos: string; size: string }[] };
+  const original = await readFile(path);
+  // Skip container headers and packet framing. Offsets vary with libvpx builds.
+  for (const offset of [16, 17, 15, 14, 12, 10, 8, 18, 20, 24]) {
+    const damaged = Buffer.from(original);
+    for (const i of [4, 12, 20]) {
+      const { pos, size } = packets[i]!;
+      expect(Number(size)).toBeGreaterThan(offset + 32);
+      const start = Number(pos) + offset;
+      damaged.fill(255, start, start + 32);
+    }
+    await writeFile(path, damaged);
+    const args = ["-v", "error", "-i", path, "-f", "null", "-"];
+    const loose = spawnSync("ffmpeg", args, { timeout: 10000, encoding: "utf8" });
+    if (loose.status === 0 && /decod|invalid data/i.test(loose.stderr)) {
+      const strict = spawnSync("ffmpeg", ["-xerror", ...args], { timeout: 10000, encoding: "utf8" });
+      if (strict.status !== null && strict.status !== 0) return;
+    }
+  }
+  throw new Error("Fixture did not produce a recoverable VP9 decode error");
 }
 
 describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
@@ -156,22 +206,48 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(Math.abs(candidate! - reference!)).toBeLessThanOrEqual(0.020);
       expect(Math.abs(candidate! - 0.237)).toBeLessThanOrEqual(0.020);
     }
-    const log = measurements(["-i", a, "-i", b, "-lavfi", "ssim", "-an", "-f", "null", "-"]);
-    const luma = Number(/SSIM Y:([\d.]+)/.exec(log)?.[1]);
+    const references = sourceReferences(dir, tracks);
+    const videos = direct.filter((file) => file.kind !== "audio");
+    expect(videos).toHaveLength(references.length);
+    for (const [i, file] of videos.entries()) {
+      const old = conventional.find((output) => output.fileName === file.fileName)!;
+      const baseline = lumaSsim(old.path, references[i]!);
+      const candidate = lumaSsim(file.path, references[i]!);
+      console.info("Source luma SSIM", file.fileName, { baseline, candidate, delta: candidate - baseline });
+      expect.soft(candidate, file.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
+    }
     console.info("Direct output metadata", JSON.stringify(metadata),
-      "direct/reference combined audio start seconds", starts, "WAV", wavStarts, "luma SSIM", luma);
-    // Render qualification calls for a luma SSIM delta no greater than 0.005.
-    expect(luma).toBeGreaterThanOrEqual(0.995);
+      "direct/reference combined audio start seconds", starts, "WAV", wavStarts);
   }, 45000);
 
-  it.each(["failure", "cancel"] as const)("cleans real multi-output files on %s without touching prior exports", async (mode) => {
+  it("publishes the same files as conventional with recoverable packet damage", async () => {
+    const { dir, tracks, opts } = await fixture();
+    await damagePackets(tracks[2]!.rawPath);
+    const onSkipped = vi.fn();
+    vi.stubEnv("DIRECT_COMPOSITION", "false");
+    const conventional = await renderRecording(tracks, { ...opts, onSkipped, workDir: join(dir, "conventional") });
+    expect(conventional).toHaveLength(4);
+    expect(onSkipped).not.toHaveBeenCalled();
+
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    expect(await canDirectCompose(tracks, opts)).toBe(true);
+    const { executable, trace } = await wrapper(dir, "normal");
+    const direct = await renderRecording(tracks, { ...opts, ffmpeg: executable, onSkipped });
+    expect(await argv(trace)).toHaveLength(1);
+    expect(onSkipped).not.toHaveBeenCalled();
+    expect(outputContract(direct)).toEqual(outputContract(conventional));
+  }, 45000);
+
+  it.each(["failure", "cancel"] as const)("cleans direct outputs on %s and only falls back on failure", async (mode) => {
     const { dir, tracks, opts } = await fixture();
     const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
     vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const progress = vi.fn();
     const controller = new AbortController();
-    const result = withCancel(controller.signal, () => renderRecording(tracks, { ...opts, ffmpeg: executable }));
+    const result = withCancel(controller.signal, () => renderRecording(tracks, { ...opts, ffmpeg: executable, onProgress: progress }));
     const settled = result.catch((err: unknown) => err);
     try {
       await vi.waitFor(async () => expect(await readFile(marker, "utf8")).toBe("ready"), { timeout: 10000 });
@@ -179,19 +255,34 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         const scratch = (await readdir(dir)).find((name) => name.startsWith("direct-"));
         expect(scratch).toBeDefined();
         expect(await readdir(join(dir, scratch!))).toHaveLength(4);
+        expect.soft(progress.mock.calls.some(([event]) => event.done > 0 && event.done < event.total)).toBe(true);
       }
     } finally {
       if (mode === "cancel") controller.abort();
       await settled;
     }
-    expect(await settled).toBeInstanceOf(mode === "cancel" ? CancelledError : FfmpegError);
-    const commands = await argv(trace);
-    expect(commands).toHaveLength(1);
-    const paths = commands[0]!.filter((arg) => arg.startsWith(join(dir, "direct-")));
-    expect(paths).toHaveLength(4);
-    for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
-    expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
-    expect(await readFile(prior, "utf8")).toBe("previous export");
+    try {
+      const commands = await argv(trace);
+      if (mode === "cancel") {
+        expect(await settled).toBeInstanceOf(CancelledError);
+        expect(commands).toHaveLength(1);
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        const outputs = await result;
+        expect(outputs.map((output) => output.fileName))
+          .toEqual(["Host - video.mp4", "Host - audio.wav", "Guest - video.mp4", "Combined.mp4"]);
+        expect(outputs.map((output) => inspect(output.path).duration)).toEqual([1.5, 1.5, 1.5, 1.5]);
+        expect(commands).toHaveLength(5);
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Direct composition.*exited with 42/));
+      }
+      const paths = commands[0]!.filter((arg) => arg.startsWith(join(dir, "direct-")));
+      expect(paths).toHaveLength(4);
+      for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
+      expect(await readFile(prior, "utf8")).toBe("previous export");
+    } finally {
+      warn.mockRestore();
+    }
   }, 35000);
 });
 
