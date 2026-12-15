@@ -16,7 +16,10 @@ export class FfmpegError extends Error {
 export function isStorageFailure(error: unknown): boolean {
   if (!(error instanceof FfmpegError)) return false;
   // Input descriptions and metadata are supplied by the uploader, not FFmpeg diagnostics.
-  const diagnostic = error.stderrTail.split("\n").filter((line) =>
+  const lines = error.stderrTail.split("\n");
+  // run() retains at most 2,000 characters; its first line may be a metadata fragment.
+  if (error.stderrTail.length >= 2000) lines.shift();
+  const diagnostic = lines.filter((line) =>
     !/^\s*(?:Input #\d|Stream #\d|Metadata:)/.test(line) && !/^\s+(?:[\w.-]+)?\s*:/.test(line),
   ).join("\n");
   return /(?:no space left on device|disk quota exceeded|\bENOSPC\b|\bEDQUOT\b)/i.test(`${error.message} ${diagnostic}`);

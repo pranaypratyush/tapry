@@ -229,3 +229,12 @@ it.each(["No space left on device", "Disk quota exceeded", "EDQUOT"])('ignores s
   const stderr = `Input #0, matroska,webm, from 'guest.webm':\n  Metadata:\n    title           : ${title}\n  Stream #0:0: Video: vp9\n    Metadata:\n      title           : harmless\n                      : ${title}\nError while decoding stream #0:0: Invalid data found when processing input`;
   expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', stderr))).toBe(false);
 });
+
+it('does not classify a metadata fragment at the truncated stderr boundary', async () => {
+  const { isStorageFailure } = await import('../src/ffmpeg.js');
+  const suffix = '\nError while decoding: invalid input\n';
+  const partial = 'No space left on device' + 'x'.repeat(2000 - 'No space left on device'.length - suffix.length) + suffix;
+  expect(partial).toHaveLength(2000);
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', partial))).toBe(false);
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 28', partial + 'Error writing trailer: No space left on device\n'))).toBe(true);
+});
