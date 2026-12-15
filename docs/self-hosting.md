@@ -153,6 +153,22 @@ Each tile of `Combined.mp4` carries the person's name (DejaVu Sans, shipped in t
 `TILE_FONT` to another font file to change it). Known limit: ffmpeg's text drawing has no
 right-to-left shaping, so Arabic or Hebrew names render with unjoined letters.
 
+## Direct composition
+
+Set `DIRECT_COMPOSITION=true` in the worker process environment to opt in. Eligible
+renders use CPU H.264 with 720p or 1080p camera exports and a 1080p combined grid.
+They have one to four continuous cameras and at most one separate microphone per
+camera participant. Each original must have its own path and contain one stream.
+Camera names can be drawn on the combined tiles with the usual font and FFmpeg's
+`drawtext` support. Guest videos stay label-free.
+
+With the flag unset, or for other jobs, the worker uses the conventional renderer.
+This includes reconnect pieces or gaps, shortened camera coverage, audio-only
+participants, screen shares, effects and masks, speaker layout, logos, levelled or
+FLAC audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
+direct render returns an FFmpeg error, the worker removes its partial outputs and
+retries conventionally. Cancellation cleans up and ends the render attempt.
+
 ## Using your own S3 (R2, AWS, Backblaze…)
 
 Delete the `seaweedfs` service and the `seaweedfs:` entry under `web`'s `depends_on` (Compose

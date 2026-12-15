@@ -698,8 +698,7 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
   if (process.env.DIRECT_COMPOSITION !== "true" ||
       (opts.videoEncoder ?? "libx264") !== "libx264" || opts.videoHwaccel === "cuda" ||
       opts.videoQuality === "2160p" || opts.combinedLayout === "speaker" || opts.logoPath ||
-      (opts.nameLabels !== false && opts.font !== null) || opts.loudness ||
-      opts.audioFormat === "flac" || opts.guestVideoOnly) return false;
+      opts.loudness || opts.audioFormat === "flac" || opts.guestVideoOnly) return false;
 
   const cameras = tracks.filter((track) => track.kind === "video");
   if (cameras.length < 1 || cameras.length > 4 || buildOutputRecipes(tracks).length !== tracks.length ||
@@ -737,6 +736,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const mappings: string[] = [];
   const outputs: OutputFile[] = [];
   try {
+    const { font, wide } = await labelFonts(opts.nameLabels === false ? null : opts.font);
     for (const [i, recipe] of buildOutputRecipes(tracks).entries()) {
       const track = recipe.pieces[0]!;
       const path = join(workDir, `track-${i}.${recipe.kind === "audio" ? "wav" : "mp4"}`);
@@ -748,8 +748,14 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         mappings.push("-map", `[a${i}]`, "-t", duration, "-c:a", "pcm_s16le", path);
       } else {
         const tileIndex = participants.indexOf(track.participantId);
+        const tile = tiles[tileIndex]!;
+        let label = "";
+        if (font) {
+          const name = tracks.find((source) => source.participantId === track.participantId)!.participantName;
+          label = await nameLabel(fontForName(name, font, wide), name, tile, false, join(workDir, `label-${tileIndex}.txt`));
+        }
         filters.push(`[${i}:v]${aligned},scale=-2:${height},format=yuv420p,trim=duration=${duration},split[v${i}][tile${i}]`,
-          `[tile${i}]${gridTile(tiles[tileIndex]!)}[t${tileIndex}]`);
+          `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
         mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(height, "libx264"),
           "-threads:v", "6", "-r", fps, "-movflags", "+faststart", path);
       }
@@ -1330,6 +1336,13 @@ export const WIDE_FONT_CANDIDATES = [
   "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];
 
+async function labelFonts(configured: string | null | undefined) {
+  if (configured !== undefined) return { font: configured, wide: null };
+  const font = await findFont();
+  // Only automatic selection uses a fallback font for names in other scripts.
+  return { font, wide: font ? await findFont(WIDE_FONT_CANDIDATES) : null };
+}
+
 /** Latin, Greek and Cyrillic letters, digits, punctuation and currency signs: what Inter can write. */
 const NARROW_SCRIPTS = /^[\u0020-\u024F\u0370-\u03FF\u0400-\u04FF\u1E00-\u1EFF\u2000-\u206F\u20A0-\u20CF]*$/;
 
@@ -1394,9 +1407,7 @@ async function renderCombined(
   let input = 0;
   let canvas = "base";
 
-  const font = opts.font === undefined ? await findFont() : opts.font;
-  // A font set by hand is used for every name; found automatically, names in other scripts get a font that has them.
-  const wide = opts.font === undefined && font ? await findFont(WIDE_FONT_CANDIDATES) : null;
+  const { font, wide } = await labelFonts(opts.font);
 
   for (const [i, pid] of participants.entries()) {
     const tile = tiles[i]!;

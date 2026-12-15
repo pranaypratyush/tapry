@@ -45,15 +45,17 @@ async function fixture(cameraSize = "160x90") {
   return { dir, tracks, opts };
 }
 
-async function wrapper(dir: string, mode: "normal" | "failure" | "cancel") {
+async function wrapper(dir: string, mode: "normal" | "failure" | "cancel", captureReport = false) {
   const executable = join(dir, "ffmpeg.cjs");
   const trace = join(dir, "argv.jsonl");
   const marker = join(dir, "real-outputs-written");
+  const report = join(dir, "ffmpeg-report.log");
   await writeFile(executable, `#!/usr/bin/env node
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
+if (${captureReport}) process.env.FFREPORT = ${JSON.stringify(`file=${report}:level=40`)};
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 if (result.status !== 0) process.exit(2);
 if (args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
@@ -61,7 +63,7 @@ if (args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))})))
   ${mode === "cancel" ? "setInterval(() => {}, 1000);" : `process.exit(${mode === "failure" ? 42 : 0});`}
 }
 `, { mode: 0o700 });
-  return { executable, trace, marker };
+  return { executable, trace, marker, report };
 }
 
 async function argv(trace: string) {
@@ -198,13 +200,13 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     }
     vi.stubEnv("DIRECT_COMPOSITION", "false");
     const conventional = await renderRecording(tracks, { ...opts, workDir: join(dir, "reference") });
-    const { executable, trace } = await wrapper(dir, "normal");
+    const { executable, trace, report } = await wrapper(dir, "normal", labelled);
     vi.stubEnv("DIRECT_COMPOSITION", "true");
     const direct = await renderRecording(tracks, { ...opts, ffmpeg: executable });
     const [command] = await argv(trace);
     expect(await argv(trace)).toHaveLength(1);
     expect(command!.flatMap((arg, i) => arg === "-i" ? [command![i + 1]] : [])).toEqual(tracks.map((track) => track.rawPath));
-    const graph = command![command!.indexOf("-filter_complex") + 1];
+    const graph = command![command!.indexOf("-filter_complex") + 1]!;
     expect(graph).toMatch(/split\[.*asplit\[/);
     const scaleChains = graph.split(";").filter((chain) => chain.includes("scale="));
     expect(scaleChains).toHaveLength(4);
@@ -223,6 +225,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect.soft(command!.flatMap((arg, i) => arg === "-threads:v" ? [command![i + 1]] : [])).toEqual(["6", "6", "6"]);
     expect(direct.map((file) => file.fileName)).toEqual(conventional.map((file) => file.fileName));
     const metadata = direct.map((file) => inspect(file.path));
+    expect(metadata).toEqual(conventional.map((file) => inspect(file.path)));
     for (const [i, file] of direct.entries()) {
       const { duration, streams, size, frames } = metadata[i]!;
       expect(Math.abs(duration - 1.5)).toBeLessThanOrEqual(1 / 24);
@@ -250,6 +253,9 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect.soft(candidate, file.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
     }
     if (labelled) {
+      const ffmpegReport = await readFile(report, "utf8");
+      expect(ffmpegReport).toContain("Stream mapping:");
+      expect(ffmpegReport).not.toMatch(/auto_scale/);
       const plain = await renderRecording(tracks, { ...opts, nameLabels: false, workDir: join(dir, "plain") });
       const brightest = (file: string, crop: string) => Number(/YMAX=([\d.]+)/.exec(media("ffmpeg", [
         "-v", "error", "-ss", "1", "-i", file, "-frames:v", "1",
@@ -257,8 +263,11 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       ]))?.[1]);
       // Both cameras are pillarboxed. The tag starts in the dark left margin of each tile.
       for (const crop of ["160:54:4:750", "160:54:964:750"]) {
-        expect(brightest(plain.at(-1)!.path, crop)).toBeLessThan(60);
-        expect(brightest(a, crop)).toBeGreaterThan(180);
+        const unlabelled = brightest(plain.at(-1)!.path, crop);
+        const withLabel = brightest(a, crop);
+        console.info("Tile label crop luma peak", crop, { unlabelled, withLabel });
+        expect(unlabelled).toBeLessThan(60);
+        expect(withLabel).toBeGreaterThan(180);
       }
       const frameHash = (path: string) => media("ffmpeg",
         ["-v", "error", "-ss", "1", "-i", path, "-frames:v", "1", "-an", "-f", "framemd5", "-"]);
