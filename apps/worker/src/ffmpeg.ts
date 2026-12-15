@@ -65,7 +65,8 @@ export function run(
     const rejectAfterCleanup = (error: Error) => {
       if (settled) return;
       settled = true;
-      void Promise.allSettled((paths ?? []).map((path) => rm(path, { force: true }))).then((results) => {
+      if (!paths) return reject(error);
+      void Promise.allSettled(paths.map((path) => rm(path, { force: true }))).then((results) => {
         const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
         reject(errors.length ? new AggregateError([error, ...errors], "FFmpeg failed and output cleanup failed") : error);
       });
@@ -78,6 +79,7 @@ export function run(
     try {
       child = spawn(bin, commandArgs, { detached, stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
+      if (!paths) throw err;
       rejectAfterCleanup(new FfmpegError(`Could not run ${bin}: ${String(err)}`, ""));
       return;
     }

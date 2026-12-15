@@ -66,9 +66,11 @@ async function argv(trace: string) {
 }
 
 function inspect(path: string) {
-  const probe = JSON.parse(media("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=codec_type",
-    "-of", "json", path])) as { format: { duration: string }; streams: { codec_type: string }[] };
-  return { duration: Number(probe.format.duration), streams: probe.streams.map((s) => s.codec_type) };
+  const probe = JSON.parse(media("ffprobe", ["-v", "error", "-count_frames", "-show_entries", "format=duration:stream=codec_type,width,height,nb_read_frames",
+    "-of", "json", path])) as { format: { duration: string }; streams: { codec_type: string; width?: number; height?: number; nb_read_frames: string }[] };
+  const video = probe.streams.find((stream) => stream.codec_type === "video");
+  return { duration: Number(probe.format.duration), streams: probe.streams.map((s) => s.codec_type),
+    size: video && [video.width, video.height], frames: probe.streams.map((stream) => Number(stream.nb_read_frames)) };
 }
 
 function measurements(args: string[]) {
@@ -90,10 +92,14 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const digest = (args: string[][]) => createHash("sha256").update(JSON.stringify(args).replaceAll(dir, "$fixture")).digest("hex");
     expect.soft(digest(commands.slice(0, 2))).toBe("fb59b4ac1c79f5ca5ccd8c6521b4d8cb722bc663dee92e1f95c417f7974fd724");
     expect(digest(commands.slice(2))).toBe("035d92bca6d82119b1339f8d447a9be8aa550bd847b578671161eee4aac7c828");
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const gapped = tracks.map((track) => track.kind === "video" ? { ...track, hasGaps: true } : track);
+    await renderRecording(gapped, { ...opts, ffmpeg: executable, workDir: join(dir, "grid") });
+    expect((await argv(trace)).slice(6)).toEqual(commands.slice(2));
   }, 35000);
 
   it("admits continuous CPU camera grids and declines unsupported tracks, streams and options", async () => {
-    const { tracks, opts } = await fixture();
+    const { dir, tracks, opts } = await fixture();
     const [cam, mic, guest] = tracks as [TrackInput, TrackInput, TrackInput];
     vi.stubEnv("DIRECT_COMPOSITION", "true");
     expect(await canDirectCompose(tracks, opts)).toBe(true);
@@ -102,7 +108,9 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       { font: "font.ttf", nameLabels: true }, { loudness: { lufs: -16, truePeakDb: -1, maxBoostDb: 20 } },
       { audioFormat: "flac" }, { guestVideoOnly: true }, { videoQuality: "2160p" },
     ] as const) expect(await canDirectCompose(tracks, { ...opts, ...config }), JSON.stringify(config)).toBe(false);
-    for (const [label, inputs] of [
+    const embedded = join(dir, "embedded-audio.webm");
+    media("ffmpeg", ["-v", "error", "-i", cam.rawPath, "-i", mic.rawPath, "-c", "copy", embedded]);
+    const unsupported: [string, TrackInput[]][] = [
       ["no camera", [mic]], ["audio-only tile", [mic, guest]], ["screen", [{ ...cam, kind: "screen" }, mic]],
       ["rejoin", [cam, mic, { ...guest, participantId: cam.participantId }]], ["gap", [{ ...cam, hasGaps: true }]],
       ["short track", [{ ...cam, endOffsetMs: 900 }]], ["effects", [{ ...cam, filters: NO_FILTERS }]],
@@ -111,14 +119,17 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       ["timed masks", [{ ...cam, masks: [{ rawPath: "mask", offsetMs: 0 }] }]],
       ["shared original", [cam, { ...guest, rawPath: cam.rawPath }]],
       ["too many cameras", Array.from({ length: 5 }, (_, i) => ({ ...cam, trackId: String(i), participantId: String(i), rawPath: String(i) }))],
-      ["wrong stream", [{ ...cam, rawPath: mic.rawPath }]], ["probe failure", [{ ...cam, rawPath: "absent.webm" }]],
-    ] as const) expect(await canDirectCompose([...inputs], opts), label).toBe(false);
+      ["wrong stream", [{ ...cam, rawPath: mic.rawPath }]], ["embedded audio", [{ ...cam, rawPath: embedded }]],
+      ["probe failure", [{ ...cam, rawPath: "absent.webm" }]],
+    ];
+    for (const [label, inputs] of unsupported) expect(await canDirectCompose(inputs, opts), label).toBe(false);
     vi.stubEnv("DIRECT_COMPOSITION", "false");
     expect(await canDirectCompose(tracks, opts)).toBe(false);
   }, 25000);
 
   it("fans out each original once and preserves streams, timing and luma quality", async () => {
     const { dir, tracks, opts } = await fixture();
+    vi.stubEnv("DIRECT_COMPOSITION", "false");
     const conventional = await renderRecording(tracks, { ...opts, workDir: join(dir, "reference") });
     const { executable, trace } = await wrapper(dir, "normal");
     vi.stubEnv("DIRECT_COMPOSITION", "true");
@@ -128,19 +139,27 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(command!.flatMap((arg, i) => arg === "-i" ? [command![i + 1]] : [])).toEqual(tracks.map((track) => track.rawPath));
     expect(command![command!.indexOf("-filter_complex") + 1]).toMatch(/split\[.*asplit\[/);
     expect(direct.map((file) => file.fileName)).toEqual(conventional.map((file) => file.fileName));
-    for (const file of direct) {
-      const { duration, streams } = inspect(file.path);
+    const metadata = direct.map((file) => inspect(file.path));
+    for (const [i, file] of direct.entries()) {
+      const { duration, streams, size, frames } = metadata[i]!;
       expect(Math.abs(duration - 1.5)).toBeLessThanOrEqual(1 / 24);
       expect(streams).toEqual(file.kind === "combined" ? ["video", "audio"] : [file.kind]);
+      expect(size).toEqual(file.kind === "combined" ? [1920, 1080] : file.kind === "video" ? [1280, 720] : undefined);
+      expect(frames.every((count) => Number.isInteger(count) && count > 0)).toBe(true);
+      if (file.kind !== "audio") expect(frames[0]).toBe(36);
     }
     const a = direct.at(-1)!.path;
     const b = conventional.at(-1)!.path;
     const starts = [audioStart(a), audioStart(b)];
-    expect(Math.abs(starts[0]! - starts[1]!)).toBeLessThanOrEqual(0.020);
-    expect(Math.abs(starts[0]! - 0.237)).toBeLessThanOrEqual(0.020);
+    const wavStarts = [audioStart(direct[1]!.path), audioStart(conventional[1]!.path)];
+    for (const [candidate, reference] of [starts, wavStarts]) {
+      expect(Math.abs(candidate! - reference!)).toBeLessThanOrEqual(0.020);
+      expect(Math.abs(candidate! - 0.237)).toBeLessThanOrEqual(0.020);
+    }
     const log = measurements(["-i", a, "-i", b, "-lavfi", "ssim", "-an", "-f", "null", "-"]);
     const luma = Number(/SSIM Y:([\d.]+)/.exec(log)?.[1]);
-    console.info("Direct/reference combined audio start seconds", starts, "luma SSIM", luma);
+    console.info("Direct output metadata", JSON.stringify(metadata),
+      "direct/reference combined audio start seconds", starts, "WAV", wavStarts, "luma SSIM", luma);
     // Render qualification calls for a luma SSIM delta no greater than 0.005.
     expect(luma).toBeGreaterThanOrEqual(0.995);
   }, 45000);

@@ -693,6 +693,104 @@ export function gridLayout(n: number, width = 1920, height = 1080) {
   }));
 }
 
+/** Only continuous camera grids with independent microphone streams enter the shared graph. */
+export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptions): Promise<boolean> {
+  if (process.env.DIRECT_COMPOSITION !== "true" ||
+      (opts.videoEncoder ?? "libx264") !== "libx264" || opts.videoHwaccel === "cuda" ||
+      opts.videoQuality === "2160p" || opts.combinedLayout === "speaker" || opts.logoPath ||
+      (opts.nameLabels !== false && opts.font !== null) || opts.loudness ||
+      opts.audioFormat === "flac" || opts.guestVideoOnly) return false;
+
+  const cameras = tracks.filter((track) => track.kind === "video");
+  if (cameras.length < 1 || cameras.length > 4 || buildOutputRecipes(tracks).length !== tracks.length ||
+      new Set(tracks.map((track) => track.rawPath)).size !== tracks.length ||
+      tracks.some((track) => track.kind === "screen" || track.hasGaps || track.filters || track.mask ||
+        track.filterSpans?.length || track.masks?.length || !cameras.some((camera) => camera.participantId === track.participantId) ||
+        (track.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs))) return false;
+
+  try {
+    for (const track of tracks) {
+      const streams = await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS);
+      if (streams.length !== 1 || streams[0] !== track.kind) return false;
+    }
+  } catch (err) {
+    if (err instanceof FfmpegError) return false;
+    throw err;
+  }
+  return true;
+}
+
+function gridTile(tile: { w: number; h: number }, label = "") {
+  return `scale=${tile.w}:${tile.h}:force_original_aspect_ratio=decrease,` +
+    `pad=${tile.w}:${tile.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}`;
+}
+
+async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
+  const workDir = await mkdtemp(join(opts.workDir, "direct-"));
+  const duration = sec(opts.durationMs);
+  const fps = rate(opts);
+  const height = videoTier(opts.videoQuality).height;
+  const participants = [...new Set(tracks.map((track) => track.participantId))];
+  const tiles = gridLayout(participants.length);
+  const filters = [`color=c=black:s=1920x1080:r=${fps}:d=${duration}[base]`];
+  const voices: string[] = [];
+  const mappings: string[] = [];
+  const outputs: OutputFile[] = [];
+  try {
+    for (const [i, recipe] of buildOutputRecipes(tracks).entries()) {
+      const track = recipe.pieces[0]!;
+      const path = join(workDir, `track-${i}.${recipe.kind === "audio" ? "wav" : "mp4"}`);
+      const aligned = alignmentFilters(track.kind === "audio" ? "audio" : "video", track.offsetMs, "clone", false, fps);
+      if (recipe.kind === "audio") {
+        // The individual WAV is mono PCM16. Mix the same quantized samples in the composite.
+        filters.push(`[${i}:a]${aligned},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono,atrim=duration=${duration},asplit[a${i}][voice${i}]`);
+        voices.push(`[voice${i}]`);
+        mappings.push("-map", `[a${i}]`, "-t", duration, "-c:a", "pcm_s16le", path);
+      } else {
+        const tileIndex = participants.indexOf(track.participantId);
+        filters.push(`[${i}:v]${aligned},scale=-2:${height},format=yuv420p,trim=duration=${duration},split[v${i}][tile${i}]`,
+          `[tile${i}]${gridTile(tiles[tileIndex]!)}[t${tileIndex}]`);
+        mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(height, "libx264"),
+          "-threads:v", "4", "-r", fps, "-movflags", "+faststart", path);
+      }
+      outputs.push({ kind: recipe.kind, path, participantId: recipe.participantId, trackId: track.trackId,
+        fileName: recipe.fileName, contentType: recipe.contentType, durationMs: null });
+    }
+    let canvas = "base";
+    for (const [i, tile] of tiles.entries()) {
+      filters.push(`[${canvas}][t${i}]overlay=x=${tile.x}:y=${tile.y}:shortest=0[c${i}]`);
+      canvas = `c${i}`;
+    }
+    if (voices.length) {
+      filters.push(voices.length === 1 ? `${voices[0]}anull[a]` :
+        `${voices.join("")}amix=inputs=${voices.length}:normalize=0:dropout_transition=0[a]`);
+    }
+    const path = join(workDir, "combined.mp4");
+    outputs.push({ kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4", durationMs: null });
+    opts.onProgress?.({ done: 0, total: outputs.length, current: "Individual files and side-by-side video" });
+    await run(opts.ffmpeg, [
+      "-y", "-hide_banner", "-nostdin", "-xerror", "-filter_complex_threads", "1",
+      ...tracks.flatMap((track) => [...RAW_INPUT_FLAGS, "-i", track.rawPath]),
+      "-filter_complex", filters.join(";"), ...mappings,
+      "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
+      "-t", duration, ...h264Args("libx264", 23), "-threads:v", "4", "-r", fps,
+      "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
+    ], {
+      timeoutMs: opts.timeoutMs ?? Math.max(120_000, opts.durationMs * 10),
+      watchProgress: true, outputPaths: outputs.map((output) => output.path),
+    });
+    for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path);
+    return outputs;
+  } catch (err) {
+    try {
+      await rm(workDir, { recursive: true, force: true });
+    } catch (cleanup) {
+      throw new AggregateError([err, cleanup], "Direct composition failed and scratch cleanup failed");
+    }
+    throw err;
+  }
+}
+
 /**
  * Render every downloadable file for one recording:
  * per participant a WAV of their audio track and an MP4 of their camera track, plus one
@@ -702,6 +800,11 @@ export function gridLayout(n: number, width = 1920, height = 1080) {
 export async function renderRecording(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
   await mkdir(opts.workDir, { recursive: true });
   const requested = opts.videoEncoder ?? "libx264";
+  if (await canDirectCompose(tracks, opts)) {
+    const outputs = await renderDirect(tracks, opts);
+    reportVideoEncoder(outputs, opts, { requested, actual: "libx264" });
+    return outputs;
+  }
   let fallback: VideoEncoderResult["fallback"];
   if (requested === "h264_nvenc" && tracks.some((track) => track.kind !== "audio")) {
     if (await canEncodeNvenc(opts.ffmpeg)) {
@@ -1282,8 +1385,7 @@ async function renderCombined(
     if (video) {
       addVideoInput(video.path);
       filters.push(
-        `[${input}:v]scale=${tile.w}:${tile.h}:force_original_aspect_ratio=decrease,` +
-          `pad=${tile.w}:${tile.h}:(ow-iw)/2:(oh-ih)/2:color=${TILE_BG},setsar=1${label}[t${i}]`,
+        `[${input}:v]${gridTile(tile, label)}[t${i}]`,
       );
       input++;
     } else {
