@@ -797,7 +797,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       if (!(err instanceof CancelledError)) {
         throw new AggregateError([err, cleanup], "Direct composition failed and scratch cleanup failed");
       }
-      err.cleanupErrors.push(cleanup);
+      (err.cleanupErrors ??= []).push(cleanup);
     }
     throw err;
   }

@@ -13,7 +13,7 @@ export class FfmpegError extends Error {
 
 /** The work was stopped on purpose (the host cancelled it): not a failure of any file. */
 export class CancelledError extends Error {
-  readonly cleanupErrors: unknown[] = [];
+  declare cleanupErrors?: unknown[];
 
   constructor() {
     super("Stopped before it finished");
@@ -71,7 +71,7 @@ export function run(
       void Promise.allSettled(paths.map((path) => rm(path, { force: true }))).then((results) => {
         const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
         if (error instanceof CancelledError) {
-          error.cleanupErrors.push(...errors);
+          if (errors.length) (error.cleanupErrors ??= []).push(...errors);
           return reject(error);
         }
         reject(errors.length ? new AggregateError([error, ...errors], "FFmpeg failed and output cleanup failed") : error);
