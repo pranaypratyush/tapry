@@ -51,13 +51,14 @@ export interface TrackInput {
 
 /** Pre-render settings: validation and fallback may still remove an effect or mask. */
 export type EffectiveEffects =
-  | { mode: "legacy"; filters: TrackFilters | undefined; mask: MaskInput | undefined }
+  | { mode: "legacy"; filters: TrackFilters | undefined; mask: MaskInput | undefined; emptySpans?: true; inactiveMasks?: MaskInput[] }
   | { mode: "timeline"; spans: FilterSpan[]; masks: MaskInput[] | undefined };
 
 export function effectiveEffects(track: Pick<TrackInput, "filters" | "filterSpans" | "mask" | "masks">): EffectiveEffects {
   return track.filterSpans?.length
     ? { mode: "timeline", spans: track.filterSpans, masks: track.masks }
-    : { mode: "legacy", filters: track.filters, mask: track.mask };
+    : { mode: "legacy", filters: track.filters, mask: track.mask,
+        ...(track.filterSpans && { emptySpans: true as const }), ...(track.masks?.length && { inactiveMasks: track.masks }) };
 }
 
 /** A planned per-person file; unreadable pieces may still be skipped during rendering. */
@@ -396,8 +397,9 @@ export function timedLookFilters(spans: FilterSpan[], offsetMs: number): string 
  * recording's timeline: after the blur (the mask is of the camera as it was) and the padding.
  */
 export function mirrorFilter(track: Pick<TrackInput, "filters" | "filterSpans">, durationMs: number): string {
-  if (!track.filterSpans?.length) return track.filters?.mirrored ? "hflip" : "";
-  const ranges = spanRanges(track.filterSpans, (f) => f.mirrored === true, durationMs);
+  const effects = effectiveEffects(track);
+  if (effects.mode === "legacy") return effects.filters?.mirrored ? "hflip" : "";
+  const ranges = spanRanges(effects.spans, (f) => f.mirrored === true, durationMs);
   // hflip takes no settings of its own, so `enable` is its first: "hflip=enable=…".
   return ranges.length ? `hflip=enable='${duringAny(ranges)}'` : "";
 }
@@ -725,15 +727,18 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
       opts.videoQuality === "2160p" || opts.combinedLayout === "speaker" || opts.logoPath ||
       opts.loudness || opts.audioFormat === "flac" || opts.guestVideoOnly) return false;
 
-  const cameras = tracks.filter((track) => track.kind === "video");
-  const participants = new Set(cameras.map((track) => track.participantId));
+  const recipes = buildOutputRecipes(tracks);
+  const recipeByPiece = new Map(recipes.flatMap((recipe) => recipe.pieces.map((piece) => [piece, recipe] as const)));
+  const participants = new Set(recipes.filter((recipe) => recipe.kind === "video").map((recipe) => recipe.participantId));
   // Bound simultaneously open pieces as well as the number of output tiles.
   if (participants.size < 1 || participants.size > 4 || tracks.length > 12 ||
       new Set(tracks.map((track) => track.rawPath)).size !== tracks.length ||
-      tracks.some((track) => track.filters || track.mask ||
-        track.filterSpans?.length || track.masks?.length || !participants.has(track.participantId))) return false;
+      tracks.some((track) => {
+        const effects = effectiveEffects(track);
+        return effects.mode === "timeline" || !!effects.filters || !!effects.mask || !!effects.inactiveMasks?.length || !participants.has(recipeByPiece.get(track)!.participantId);
+      })) return false;
 
-  const screens = tracks.filter((track) => track.kind === "screen");
+  const screens = tracks.filter((track) => recipeByPiece.get(track)!.kind === "screen");
   const windows = screenIntervals(screens, opts.durationMs).sort(([a], [b]) => a - b);
   // FFmpeg's between() includes both endpoints at millisecond precision.
   if (windows.length !== screens.length || windows.some(([start], i) =>
@@ -742,7 +747,7 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
   try {
     for (const track of tracks) {
       const streams = await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS);
-      if (streams.length !== 1 || streams[0] !== (track.kind === "audio" ? "audio" : "video")) return false;
+      if (streams.length !== 1 || streams[0] !== (recipeByPiece.get(track)!.kind === "audio" ? "audio" : "video")) return false;
     }
   } catch (err) {
     if (err instanceof FfmpegError) return false;
@@ -794,8 +799,8 @@ function directPieces(
     checks.push("-map", check);
     filters.push(`[${index}:${audio ? "a" : "v"}]${audio ? "asplit" : "split"}[raw${index}][check${index}]`,
       `[check${index}]${audio ? "atrim=end_sample=1" : "trim=end_frame=1"}${check}`);
-    const plan = planSourceAlignment(piece, true, rate(opts));
-    const aligned = plan.video ? videoAlignmentFilters(plan, plan.video, piece.kind === "screen") : audioAlignmentFilters(plan);
+    const plan = planSourceAlignment({ ...piece, kind: recipe.kind }, true, rate(opts));
+    const aligned = plan.video ? videoAlignmentFilters(plan, plan.video, recipe.kind === "screen") : audioAlignmentFilters(plan);
     const frame = audio ? `${MONO_PCM},atrim=duration=${duration}` :
       `${scale},${pad}${screenBlackout(plan.video?.blackFromMs)},format=yuv420p,trim=duration=${duration}`;
     const output = `[piece${index}]`;
@@ -816,19 +821,20 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const cpuFraction = Math.min(16, (opts.availableParallelism ?? availableParallelism)()) / 16;
   const decodeThreads = String(Math.max(1, Math.floor(4 * cpuFraction)));
   const encodeThreads = String(Math.max(1, Math.floor(6 * cpuFraction)));
-  const participants = [...new Set(tracks.map((track) => track.participantId))];
+  const recipes = buildOutputRecipes(tracks);
+  const participants = [...new Set(recipes.map((recipe) => recipe.participantId))];
   const tiles = gridLayout(participants.length);
   const filters: string[] = [];
   const voices: string[] = [];
   const mappings: string[] = [];
   const outputs: OutputFile[] = [];
   const inputs = new Map(tracks.map((track, i) => [track, i]));
-  const recipes = buildOutputRecipes(tracks);
+  const recipeByPiece = new Map(recipes.flatMap((recipe) => recipe.pieces.map((piece) => [piece, recipe] as const)));
   const sharers = new Set(recipes.filter((recipe) => recipe.kind === "screen").map((recipe) => recipe.participantId));
   const overlayInputs = new Map<string, string>();
   const checks: string[] = [];
   const reconnect = recipes.some((recipe) => recipe.mergePieces) || tracks.some((track) =>
-    track.hasGaps || (track.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
+    track.hasGaps || (recipeByPiece.get(track)!.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
   try {
     const { font, wide } = await labelFonts(opts.nameLabels === false ? null : opts.font);
     for (const [i, recipe] of recipes.entries()) {
@@ -850,14 +856,14 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           filters.push(`${source}split[v${i}]${overlay}`);
           overlayInputs.set(path, overlay);
         } else {
-          const tileIndex = participants.indexOf(track.participantId);
+          const tileIndex = participants.indexOf(recipe.participantId);
           const tile = tiles[tileIndex]!;
           let label = "";
           if (font) {
-            const name = tracks.find((source) => source.participantId === track.participantId)!.participantName;
+            const name = tracks.find((source) => source.participantId === recipe.participantId)!.participantName;
             label = await nameLabel(fontForName(name, font, wide), name, tile, false, join(workDir, `label-${tileIndex}.txt`));
           }
-          const pip = sharers.has(track.participantId) ? `[pip${i}]` : "";
+          const pip = sharers.has(recipe.participantId) ? `[pip${i}]` : "";
           if (pip) overlayInputs.set(path, pip);
           const normalized = recipe.mergePieces ? "" : `scale=-2:${height},format=yuv420p,`;
           filters.push(`${source}${normalized}trim=duration=${duration},split${pip ? "=3" : ""}[v${i}][tile${i}]${pip}`,
@@ -896,7 +902,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       // empty-stream guard leave both damage concealment and skips to conventional rendering.
       ...(reconnect ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
       ...tracks.flatMap((track) => [
-        ...RAW_INPUT_FLAGS, ...(track.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath,
+        ...RAW_INPUT_FLAGS, ...(recipeByPiece.get(track)!.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath,
       ]),
       "-filter_complex", filters.join(";"), ...mappings,
       "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
@@ -1024,41 +1030,42 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     opts.onSkipped?.({ trackId: t.trackId, participantId: t.participantId, participantName: t.participantName, kind: t.kind, reason: failureReason(err) });
   };
   const ORDER = { audio: 0, video: 1, screen: 2 } as const;
-  const audioFirst = [...groups].sort((a, b) => ORDER[a[0]!.kind] - ORDER[b[0]!.kind]);
+  const audioFirst = [...groups].sort((a, b) => ORDER[recipeForGroup.get(a)!.kind] - ORDER[recipeForGroup.get(b)!.kind]);
 
   // One file per person per kind. A person can have several tracks of a kind when they
   // rejoined during the recording (tab crash, reload): those pieces are merged in place.
   for (const [i, pieces] of audioFirst.entries()) {
-    const first = pieces[0]!;
     const recipe = recipeForGroup.get(pieces)!;
+    const first = { ...pieces[0]!, kind: recipe.kind, participantId: recipe.participantId };
     const base = names.get(first.trackId)!;
-    opts.onProgress?.({ done: i, total: groups.length + 1, current: `${base}'s ${first.kind}` });
-    const ext = first.kind === "audio" ? "wav" : "mp4";
+    opts.onProgress?.({ done: i, total: groups.length + 1, current: `${base}'s ${recipe.kind}` });
+    const ext = recipe.kind === "audio" ? "wav" : "mp4";
     const path = join(opts.workDir, `${first.trackId}.${ext}`);
-    const gainDb = first.kind === "video" ? gains.get(first.participantId) : undefined;
+    const gainDb = recipe.kind === "video" ? gains.get(recipe.participantId) : undefined;
     // In a 4K studio a person's video keeps their camera's size: the tallest of their pieces.
     // A shared screen is always a Full HD frame: windows come in every shape.
-    const isScreen = first.kind === "screen";
-    const videoHeight = isScreen ? SCREEN_HEIGHT : first.kind === "video" ? await personVideoHeight(pieces, opts) : undefined;
+    const isScreen = recipe.kind === "screen";
+    const videoHeight = isScreen ? SCREEN_HEIGHT : recipe.kind === "video" ? await personVideoHeight(pieces, opts) : undefined;
     const ctx = { ...shared, videoHeight };
     let hasAudio: boolean;
     try {
       // A screen goes the way of pieces even when it is one: black before and after it was shared.
       if (!recipe.mergePieces) {
-        hasAudio = await renderPiece(first, path, { ...ctx, multi: false, gainDb, noiseFloorDb: floors.get(first.participantId) });
+        hasAudio = await renderPiece(first, path, { ...ctx, multi: false, gainDb, noiseFloorDb: floors.get(recipe.participantId) });
       } else {
         const parts: Array<{ path: string; hasAudio: boolean }> = [];
-        for (const piece of pieces) {
+        for (const originalPiece of pieces) {
+          const piece = { ...originalPiece, kind: recipe.kind, participantId: recipe.participantId };
           const partPath = join(opts.workDir, `${piece.trackId}.part.${ext}`);
           try {
-            parts.push({ path: partPath, hasAudio: await renderPiece(piece, partPath, { ...ctx, multi: true, noiseFloorDb: floors.get(first.participantId) }) });
+            parts.push({ path: partPath, hasAudio: await renderPiece(piece, partPath, { ...ctx, multi: true, noiseFloorDb: floors.get(recipe.participantId) }) });
           } catch (err) {
             if (!(err instanceof FfmpegError)) throw err;
             skip(piece, err);
           }
         }
         if (parts.length === 0) continue;
-        await mergePieces(first.kind === "audio" ? "audio" : "video", parts, path, { ...ctx, gainDb });
+        await mergePieces(recipe.kind === "audio" ? "audio" : "video", parts, path, { ...ctx, gainDb });
         await Promise.all(parts.map((part) => rm(part.path, { force: true })));
         hasAudio = parts.some((p) => p.hasAudio);
       }
@@ -1069,15 +1076,15 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     }
     const durationMs = await probeDurationMs(opts.ffprobe, path);
     // Some decoders exit successfully with a finalized MP4 that contains no packets.
-    if (first.kind === "video" && !durationMs && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
+    if (recipe.kind === "video" && !durationMs && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
       skip(first, new FfmpegError("Camera render contains no video stream", ""));
       await rm(path, { force: true });
       continue;
     }
     const output: OutputFile = {
-      kind: first.kind,
+      kind: recipe.kind,
       trackId: first.trackId,
-      participantId: first.participantId,
+      participantId: recipe.participantId,
       path,
       fileName: recipe.fileName,
       contentType: recipe.contentType,
@@ -1088,14 +1095,16 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     // Noise removal comes before levelling, so the gain is worked out on the cleaned sound.
     // The aligned sound as recorded stays, as a second file, exactly as it would be without filters.
     // Switched on and off during the recording: cleaned only while it was on.
-    const cleanRanges = first.kind === "audio" && first.filterSpans ? spanRanges(first.filterSpans, (f) => f.noiseRemoval, opts.durationMs) : [];
-    const cleaned = first.kind !== "audio" ? undefined : cleanRanges.length ? { ...NO_FILTERS, noiseRemoval: true } : pieces.find((p) => !p.filterSpans && p.filters?.noiseRemoval)?.filters;
+    const firstEffects = effectiveEffects(first);
+    const cleanRanges = recipe.kind === "audio" && firstEffects.mode === "timeline" ? spanRanges(firstEffects.spans, (f) => f.noiseRemoval, opts.durationMs) : [];
+    const legacyClean = pieces.map(effectiveEffects).find((effects) => effects.mode === "legacy" && !effects.emptySpans && effects.filters?.noiseRemoval);
+    const cleaned = recipe.kind !== "audio" ? undefined : cleanRanges.length ? { ...NO_FILTERS, noiseRemoval: true } : legacyClean?.mode === "legacy" ? legacyClean.filters : undefined;
     if (cleaned) {
       const originalPath = join(opts.workDir, `${first.trackId}.original.wav`);
       await rename(path, originalPath);
       try {
         const noiseFloorDb = await measureNoiseFloor(originalPath);
-        floors.set(first.participantId, noiseFloorDb);
+        floors.set(recipe.participantId, noiseFloorDb);
         const whole = audioCleanFilters(cleaned, { noiseFloorDb, delaySamples: await denoiseDelay(ctx) });
         const clean = cleanRanges.length ? timedCleanFilters(whole, cleanRanges) : whole;
         await run(
@@ -1113,9 +1122,9 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
         filterFailed(first);
       }
     }
-    if (opts.loudness && first.kind === "audio") {
+    if (opts.loudness && recipe.kind === "audio") {
       output.gainDb = await levelWav(path, opts.loudness, shared);
-      gains.set(first.participantId, output.gainDb);
+      gains.set(recipe.participantId, output.gainDb);
     } else if (gainDb !== undefined && hasAudio) {
       output.gainDb = gainDb;
     }
@@ -1224,7 +1233,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   // Filters that changed during the recording apply stretch by stretch; one choice, to the whole file.
   const effects = effectiveEffects(track);
   const spans = effects.mode === "timeline" ? effects.spans : null;
-  const look = spans ? timedLookFilters(spans, track.offsetMs) : videoLookFilters(track.filters);
+  const look = effects.mode === "timeline" ? timedLookFilters(effects.spans, track.offsetMs) : videoLookFilters(effects.filters);
   const h = ctx.videoHeight ?? videoTier(opts.videoQuality).height;
   const { scale, pad } = pieceCanvas(h);
   const frame = multi ? `${scale},${pad}` : `scale=-2:${h}`;
@@ -1232,12 +1241,12 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   const shareEnd = screenBlackout(video.blackFromMs);
   const align = videoAlignmentFilters(plan, video, isScreen);
   // Background blur needs a mask that covers this video; without one the file is made without it.
-  const wantsBlur = spans ? spans.some((f) => f.filters.background === "blur") : track.filters?.background === "blur";
-  const mask = wantsBlur && !spans ? await usableMask(track, ctx) : null;
-  const timedBlur = wantsBlur && spans ? await timedMasks(track, spans, ctx) : null;
+  const wantsBlur = effects.mode === "timeline" ? effects.spans.some((f) => f.filters.background === "blur") : effects.filters?.background === "blur";
+  const mask = wantsBlur && effects.mode === "legacy" ? await usableMask(track, effects.mask, ctx) : null;
+  const timedBlur = wantsBlur && effects.mode === "timeline" ? await timedMasks(track, effects.spans, effects.masks, ctx) : null;
   const mirror = isScreen ? "" : mirrorFilter(track, opts.durationMs);
   const cleanRanges = spans ? spanRanges(spans, (f) => f.noiseRemoval, opts.durationMs) : [];
-  const wantsClean = spans ? cleanRanges.length > 0 : !!track.filters?.noiseRemoval;
+  const wantsClean = effects.mode === "timeline" ? cleanRanges.length > 0 : !!effects.filters?.noiseRemoval;
   try {
     let clean = "";
     if (hasAudio && wantsClean) {
@@ -1257,7 +1266,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
           await rm(sound, { force: true });
         }
       }
-      clean = audioCleanFilters(spans ? { ...NO_FILTERS, noiseRemoval: true } : track.filters, { noiseFloorDb, delaySamples: await denoiseDelay(ctx) });
+      clean = audioCleanFilters(effects.mode === "timeline" ? { ...NO_FILTERS, noiseRemoval: true } : effects.filters, { noiseFloorDb, delaySamples: await denoiseDelay(ctx) });
       if (spans) clean = timedCleanFilters(clean, cleanRanges);
     }
     const picture = timedBlur?.masks.length
@@ -1316,7 +1325,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
  * reach is blurred whole, as for a mask that covers the whole file. `missed`: blur was on for
  * longer than that with no mask to make it from, so that part is as recorded and the host is told.
  */
-async function timedMasks(track: TrackInput, spans: FilterSpan[], { opts }: RenderContext): Promise<{ masks: Array<MaskInput & { ranges: Array<[number, number]> }>; missed: boolean }> {
+async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: RenderContext): Promise<{ masks: Array<MaskInput & { ranges: Array<[number, number]> }>; missed: boolean }> {
   const videoStart = Math.max(0, track.offsetMs);
   const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
   const wanted = spanRanges(spans, (f) => f.background === "blur", opts.durationMs)
@@ -1324,7 +1333,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], { opts }: Rend
     .filter(([a, b]) => b > a);
   const masks: Array<MaskInput & { ranges: Array<[number, number]> }> = [];
   let covered = 0;
-  for (const mask of track.masks ?? []) {
+  for (const mask of selectedMasks ?? []) {
     let times: number[];
     try {
       times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS);
@@ -1354,8 +1363,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], { opts }: Rend
  * no more than MASK_MAX_GAP_MS uncovered at the start, the end, or between two of its frames
  * (see there for why). Its frame times are read from the file itself, not taken on trust.
  */
-async function usableMask(track: TrackInput, { opts }: RenderContext): Promise<MaskInput | null> {
-  const mask = track.mask;
+async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts }: RenderContext): Promise<MaskInput | null> {
   if (!mask) return null;
   let times: number[];
   try {
