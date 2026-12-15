@@ -29,15 +29,19 @@ const guests: DeferredGuestVideoSummary[] = [
   { guestId: "ready", name: "Dee", state: "ready", outputId: "out_dee" },
   { guestId: "failed", name: "Eli", state: "failed" },
   { guestId: "stale", name: "Flo", state: "stale" },
+  { guestId: "cancelled", name: "Gia", state: "cancelled" },
 ];
 
+const guestProps = (rawDeleted: boolean, sourceCurrent: boolean, rawRetentionDays: number | null = null) => ({
+  studioId: "std_studio", recordingId: "rec_episode", guests, rawDeleted, sourceCurrent,
+  policy: { immediate: false, rawRetentionDays },
+  processedAt: Date.UTC(2026, 11, 14, 12),
+  onRequest() {},
+  onManage() {},
+});
+
 function guestRows(rawDeleted: boolean, sourceCurrent: boolean, rawRetentionDays: number | null = null) {
-  return renderToStaticMarkup(React.createElement(GuestVideoRows, {
-    studioId: "std_studio", recordingId: "rec_episode", guests, rawDeleted, sourceCurrent,
-    policy: { immediate: false, rawRetentionDays },
-    processedAt: Date.UTC(2026, 11, 14, 12),
-    onRequest() {},
-  }));
+  return renderToStaticMarkup(React.createElement(GuestVideoRows, guestProps(rawDeleted, sourceCurrent, rawRetentionDays)));
 }
 
 it("shows individual deferred states and offers only the relevant action", () => {
@@ -46,6 +50,12 @@ it("shows individual deferred states and offers only the relevant action", () =>
   expect(html).toContain("Make video");
   expect(html).toContain("Queued");
   expect(html).toContain("Making video");
+  expect(html).toContain("Cancel video for Ben");
+  expect(html).toContain("Cancel video for Cai");
+  expect(html).not.toMatch(/Cancel video for (Dee|Eli|Gia)/);
+  expect(html).toContain("Cancelled");
+  expect(html).toContain("Make video for Gia");
+  expect(html).toContain("Delete video for Dee");
   expect(html).toContain("Ready");
   expect(html).toContain("Failed");
   expect(html).toContain("Retry");
@@ -56,11 +66,45 @@ it("shows individual deferred states and offers only the relevant action", () =>
 it("keeps ready downloads visible and refuses actions for removed or superseded sources", () => {
   const expired = guestRows(true, true);
   expect(expired).toContain("original uploads were removed");
+  expect(expired).toMatch(/>Ava<.*?role="status">Not available</);
   expect(expired).not.toMatch(/>Make video<|>Retry</);
   expect(expired).toContain("outputs/out_dee");
+  expect(expired).toContain("Delete video for Dee");
   const newer = guestRows(false, false);
   expect(newer).toContain("newer uploads");
   expect(newer).not.toMatch(/>Make video<|>Retry</);
+});
+
+function deleteButton(node: React.ReactNode): React.ComponentProps<typeof import("../src/components/ui").Button> | undefined {
+  if (!React.isValidElement<{ children?: React.ReactNode; "aria-label"?: string }>(node)) return;
+  if (node.props["aria-label"] === "Delete video for Dee") return node.props;
+  return React.Children.toArray(node.props.children).map(deleteButton).find(Boolean);
+}
+
+it("disables the destructive Delete button while busy", () => {
+  expect(deleteButton(GuestVideoRows({ ...guestProps(false, true), busy: true })))
+    .toMatchObject({ disabled: true, variant: "danger" });
+});
+
+it("requires confirmation that names the guest before deletion", () => {
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const onManage = vi.fn();
+  vi.stubGlobal("confirm", confirm);
+  const button = deleteButton(GuestVideoRows({ ...guestProps(true, true), onManage }))!;
+  button.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+  expect(onManage).not.toHaveBeenCalled();
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Dee.*can't be made again/));
+  button.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+  expect(onManage).toHaveBeenCalledTimes(1);
+  expect(onManage).toHaveBeenCalledWith("ready", { action: "delete", outputId: "out_dee" });
+});
+
+it("shows stopping without offering restart or cancel", () => {
+  const html = renderToStaticMarkup(React.createElement(GuestVideoRows, {
+    ...guestProps(false, true), guests: [{ guestId: "stopping", name: "Hal", state: "stopping" }],
+  }));
+  expect(html).toContain("Stopping…");
+  expect(html).not.toMatch(/Make video|Cancel video/);
 });
 
 it("shows when originals become eligible for removal using the configured days", () => {

@@ -666,4 +666,6 @@ CREATE INDEX deferred_guest_video_cleanup_due ON deferred_guest_video_cleanup (r
   `ALTER TABLE deferred_guest_video_work ADD COLUMN claimed_at timestamptz;`,
   `ALTER TABLE deferred_guest_video_cleanup ADD COLUMN retired_at timestamptz NOT NULL DEFAULT now();`,
   `ALTER TABLE recordings ADD COLUMN queued_export_recipe jsonb;`,
+  `ALTER TABLE deferred_guest_video_work DROP CONSTRAINT deferred_guest_video_work_state_check,
+    ADD CHECK (state IN ('queued', 'running', 'done', 'failed', 'stale', 'cancelled'));`,
 ];

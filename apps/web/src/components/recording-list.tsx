@@ -19,7 +19,7 @@ type Recording = RecordingSummary;
 /** Nothing more will change without someone acting: no polling needed. */
 export const settled = (e: Recording) =>
   (e.processing === "ready" || e.processing === "failed") && e.transcript !== "queued" && e.transcript !== "processing" &&
-  !e.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running");
+  !e.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running" || guest.state === "stopping");
 
 /** A studio's recordings, newest first. The newest is open; click a row to open or close it. */
 export function RecordingList({

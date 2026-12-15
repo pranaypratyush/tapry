@@ -33,6 +33,7 @@ export const ROUTES: ReadonlyArray<readonly ["GET" | "POST" | "PUT" | "PATCH" | 
   ["DELETE", "/api/studios/[studioId]/recordings/[recordingId]", "deleteRecording"],
   ["POST", "/api/studios/[studioId]/recordings/[recordingId]/process", "processRecording"],
   ["POST", "/api/studios/[studioId]/recordings/[recordingId]/guests/[guestId]/video", "requestDeferredGuestVideo"],
+  ["PATCH", "/api/studios/[studioId]/recordings/[recordingId]/guests/[guestId]/video", "manageDeferredGuestVideo"],
   ["DELETE", "/api/studios/[studioId]/recordings/[recordingId]/process", "cancelProcessing"],
   ["GET", "/api/studios/[studioId]/recordings/[recordingId]/outputs/[outputId]", "downloadOutput"],
   ["GET", "/api/studios/[studioId]/recordings/[recordingId]/zip", "downloadZip"],

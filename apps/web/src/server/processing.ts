@@ -27,8 +27,10 @@ export interface DeferredGuestVideoWork {
   expected_revision: number;
   guest_id: string;
   recipe: PublishedGuestVideoRecipe & { selection: ExportSelection };
-  state: "queued" | "running" | "done" | "failed" | "stale";
+  state: "queued" | "running" | "done" | "failed" | "stale" | "cancelled";
 }
+
+export type DeferredGuestVideoAction = { action: "cancel" } | { action: "delete"; outputId: string };
 
 export interface QueuedExportRecipe {
   settings: Partial<StudioSettings>;
@@ -38,7 +40,7 @@ export interface QueuedExportRecipe {
 export interface DeferredGuestVideoSummary {
   guestId: string;
   name: string;
-  state: "available" | "queued" | "running" | "ready" | "failed" | "stale";
+  state: "available" | "queued" | "running" | "ready" | "failed" | "stale" | "cancelled" | "stopping";
   outputId?: string;
 }
 
@@ -187,25 +189,30 @@ export class ProcessingService {
     return notify !== null;
   }
 
+  private async lockGuestVideoRecording(tx: Queryable, owner: User, studioId: string, recordingId: string) {
+    if (owner.viewer || owner.apiKey || owner.id !== owner.accountId) {
+      throw new ApiError(403, "forbidden", "Only the studio owner can manage guest videos");
+    }
+    // Raw purge and revision publication take this same lock.
+    await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
+    const [recording] = await tx.query<{
+      revision: number; session_id: string; processed_at: Date | null; raw_deleted_at: Date | null; source_current: boolean;
+      published_guest_video_recipe: PublishedGuestVideoRecipe | null;
+    }>(
+      `SELECT r.revision, r.session_id, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe,
+              r.media_version = r.published_media_version AS source_current
+       FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
+       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
+      [recordingId, studioId, owner.accountId],
+    );
+    if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
+    return recording;
+  }
+
   /** Register work against the host's published revision. */
   async enqueueDeferredGuestVideo(owner: User, studioId: string, recordingId: string, expectedRevision: number, guestId: string, retry = false) {
-    if (owner.viewer || owner.apiKey || owner.id !== owner.accountId) {
-      throw new ApiError(403, "forbidden", "Only the studio owner can request guest videos");
-    }
     const work = await this.db.transaction(async (tx) => {
-      // Raw purge and revision publication take this same lock.
-      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE", [recordingId]);
-      const [recording] = await tx.query<{
-        revision: number; processed_at: Date | null; raw_deleted_at: Date | null; source_current: boolean;
-        published_guest_video_recipe: PublishedGuestVideoRecipe | null;
-      }>(
-        `SELECT r.revision, r.processed_at, r.raw_deleted_at, r.published_guest_video_recipe,
-                r.media_version = r.published_media_version AS source_current
-         FROM recordings r JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
-         WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
-        [recordingId, studioId, owner.accountId],
-      );
-      if (!recording) throw new ApiError(404, "recording_not_found", "Recording not found");
+      const recording = await this.lockGuestVideoRecording(tx, owner, studioId, recordingId);
       if (recording.raw_deleted_at) throw originalsRemoved();
       if (!recording.processed_at || recording.revision === 0 || recording.revision !== expectedRevision || !recording.source_current) {
         throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
@@ -223,14 +230,16 @@ export class ProcessingService {
         key,
       );
       if (existing) {
-        if (!retry || existing.state !== "failed") return existing;
+        if (existing.state !== "cancelled" && (!retry || existing.state !== "failed")) return existing;
         const [requeued] = await tx.query<DeferredGuestVideoWork>(
           `UPDATE deferred_guest_video_work SET state = 'queued', attempts = 0, locked_until = NULL, run_after = now()
-           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state = 'failed'
+           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3 AND state IN ('failed', 'cancelled')
+             AND coalesce(locked_until, '-infinity') <= clock_timestamp()
            RETURNING expected_revision, guest_id, recipe, state`,
           key,
         );
-        return requeued ?? existing;
+        if (!requeued) throw new ApiError(409, "guest_video_stopping", "The previous guest video is still stopping. Try again shortly.");
+        return requeued;
       }
 
       const [guest] = await tx.query(
@@ -251,6 +260,45 @@ export class ProcessingService {
     });
     if (work.state === "queued") this.onEnqueue();
     return work;
+  }
+
+  async manageDeferredGuestVideo(
+    owner: User, studioId: string, recordingId: string, revision: number, guestId: string, action: DeferredGuestVideoAction,
+  ) {
+    const sessionId = await this.db.transaction(async (tx) => {
+      const recording = await this.lockGuestVideoRecording(tx, owner, studioId, recordingId);
+      if (recording.revision !== revision) throw new ApiError(409, "revision_changed", "The requested recording revision is no longer available");
+      const recipe = recording.published_guest_video_recipe;
+      if (recipe?.selection?.mode !== "combined-first" || !recipe.deferredGuestIds?.includes(guestId)) {
+        throw new ApiError(409, "guest_video_not_deferred", "This video is not part of a combined-first export");
+      }
+
+      const key = [recordingId, revision, guestId];
+      if (action.action === "cancel") {
+        // Revoke publication immediately. Raw retention still honors the old lease until cleanup.
+        const [cancelled] = await tx.query(
+          `UPDATE deferred_guest_video_work SET state = 'cancelled'
+           WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3
+             AND state IN ('queued', 'running', 'cancelled') RETURNING guest_id`, key,
+        );
+        if (!cancelled) throw new ApiError(409, "guest_video_not_processing", "This guest video is no longer being made");
+      } else {
+        // Only remove the file the host selected. A delayed request must never remove its replacement.
+        const [removed] = await tx.query<{ storage_key: string }>(
+          `DELETE FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = $3 AND o.id = $4 AND o.kind = 'video'
+             AND EXISTS (SELECT 1 FROM deferred_guest_video_work WHERE recording_id = $1
+                         AND expected_revision = $2 AND guest_id = $3 AND state = 'done')
+           RETURNING o.storage_key`, [...key, action.outputId],
+        );
+        if (!removed) throw new ApiError(409, "guest_video_changed", "This guest video has changed. Refresh and try again.");
+        await tx.query("INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+          [removed.storage_key, recordingId]);
+        await tx.query("DELETE FROM deferred_guest_video_work WHERE recording_id = $1 AND expected_revision = $2 AND guest_id = $3", key);
+      }
+      return recording.session_id;
+    });
+    this.onChange(sessionId);
+    this.onEnqueue();
   }
 
   private async endMaskWait(tx: Queryable, recordingId: string) {
@@ -473,9 +521,11 @@ export class ProcessingService {
           r.published_guest_video_recipe.deferredGuestIds?.length).map((r) => r.id)
       : [];
     const deferredWork = deferredIds.length ? await this.db.query<{
-      recording_id: string; expected_revision: number; guest_id: string; state: DeferredGuestVideoWork["state"];
+      recording_id: string; expected_revision: number; guest_id: string; state: DeferredGuestVideoWork["state"]; stopping: boolean | null;
     }>(
-      "SELECT recording_id, expected_revision, guest_id, state FROM deferred_guest_video_work WHERE recording_id = ANY($1::text[])",
+      `SELECT recording_id, expected_revision, guest_id, state,
+              state = 'cancelled' AND locked_until > clock_timestamp() AS stopping
+       FROM deferred_guest_video_work WHERE recording_id = ANY($1::text[])`,
       [deferredIds],
     ) : [];
     return rows.map((r) => ({
@@ -511,10 +561,10 @@ export class ProcessingService {
           .filter((p) => p.recording_id === r.id && r.published_guest_video_recipe!.deferredGuestIds!.includes(p.participant_id))
           .map((p): DeferredGuestVideoSummary => {
             const output = outputs.find((o) => o.recording_id === r.id && o.participant_id === p.participant_id && o.kind === "video");
-            const state = deferredWork.find((w) => w.recording_id === r.id && w.expected_revision === r.revision && w.guest_id === p.participant_id)?.state;
+            const work = deferredWork.find((w) => w.recording_id === r.id && w.expected_revision === r.revision && w.guest_id === p.participant_id);
             return {
               guestId: p.participant_id, name: p.display_name,
-              state: output ? "ready" : state === "done" ? "stale" : state ?? "available",
+              state: output ? "ready" : work?.stopping ? "stopping" : work?.state === "done" ? "stale" : work?.state ?? "available",
               ...(output && { outputId: output.id }),
             };
           }),
