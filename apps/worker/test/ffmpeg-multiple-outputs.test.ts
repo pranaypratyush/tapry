@@ -55,3 +55,17 @@ describe("watched FFmpeg output arguments", () => {
     for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
+
+it("keeps the original synchronous spawn error for undeclared outputs", async () => {
+  await expect(run("invalid\0binary", [])).rejects.toMatchObject({ code: "ERR_INVALID_ARG_VALUE" });
+});
+
+it("rejects undeclared pre-aborts without waiting for output cleanup", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let received: unknown;
+  const settled = withCancel(controller.signal, () => run(process.execPath, [])).catch((err: unknown) => { received = err; });
+  await Promise.resolve();
+  expect(received).toBeInstanceOf(CancelledError);
+  await settled;
+});
