@@ -95,7 +95,8 @@ it("requires confirmation that names the guest before deletion", () => {
   expect(onManage).not.toHaveBeenCalled();
   expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Dee.*can't be made again/));
   button.onClick!({} as React.MouseEvent<HTMLButtonElement>);
-  expect(onManage).toHaveBeenCalledExactlyOnceWith("ready", { action: "delete", outputId: "out_dee" });
+  expect(onManage).toHaveBeenCalledTimes(1);
+  expect(onManage).toHaveBeenCalledWith("ready", { action: "delete", outputId: "out_dee" });
 });
 
 it("shows stopping without offering restart or cancel", () => {
