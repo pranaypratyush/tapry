@@ -13,6 +13,8 @@ export class FfmpegError extends Error {
 
 /** The work was stopped on purpose (the host cancelled it): not a failure of any file. */
 export class CancelledError extends Error {
+  readonly cleanupErrors: unknown[] = [];
+
   constructor() {
     super("Stopped before it finished");
   }
@@ -51,7 +53,7 @@ export function withCancel<T>(signal: AbortSignal, work: () => Promise<T>): Prom
 export function run(
   bin: string,
   args: string[],
-  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean; watchProgress?: boolean; outputPaths?: readonly string[] } = {},
+  opts: { timeoutMs?: number; maxOutputBytes?: number; stderr?: boolean; watchProgress?: boolean; onOutputTime?: (microseconds: number) => void; outputPaths?: readonly string[] } = {},
 ): Promise<string> {
   const cancel = cancelScope.getStore();
   return new Promise((resolve, reject) => {
@@ -68,6 +70,10 @@ export function run(
       if (!paths) return reject(error);
       void Promise.allSettled(paths.map((path) => rm(path, { force: true }))).then((results) => {
         const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (error instanceof CancelledError) {
+          error.cleanupErrors.push(...errors);
+          return reject(error);
+        }
         reject(errors.length ? new AggregateError([error, ...errors], "FFmpeg failed and output cleanup failed") : error);
       });
     };
@@ -100,6 +106,7 @@ export function run(
     let stdoutBytes = 0;
     let stderr = "";
     let failure: string | undefined;
+    let childError: FfmpegError | undefined;
     const fail = (message: string) => {
       if (failure || cancel?.aborted) return;
       failure = message;
@@ -139,6 +146,11 @@ export function run(
           // deadline in charge until the encoder has actually moved past time zero.
           if (watchdog) watchdog.refresh();
           else watchdog = setTimeout(() => fail(`${bin} output time did not advance for ${stallMs} ms`), stallMs);
+          try {
+            opts.onOutputTime?.(outputTime);
+          } catch (err) {
+            fail(`FFmpeg progress callback failed: ${String(err)}`);
+          }
         }
       }
     });
@@ -151,14 +163,21 @@ export function run(
       cancel?.removeEventListener("abort", stop);
     };
     child.on("error", (err) => {
+      const error = new FfmpegError(`Could not run ${bin}: ${err.message}`, "");
+      // A signalling error does not necessarily mean the child has stopped writing.
+      if (paths) {
+        childError ??= error;
+        return;
+      }
       cleanup();
-      rejectAfterCleanup(new FfmpegError(`Could not run ${bin}: ${err.message}`, ""));
+      rejectAfterCleanup(error);
     });
     child.on("close", (code, signal) => {
       cleanup();
       if (!PROGRESS_LINE.test(pendingLine)) keepStderr(pendingLine);
       // Killed because the work was cancelled: said as that, so nothing treats it as a bad file.
       if (cancel?.aborted) return rejectAfterCleanup(new CancelledError());
+      if (childError) return rejectAfterCleanup(childError);
       if (failure) return rejectAfterCleanup(new FfmpegError(failure, stderr.slice(-2000)));
       if (code === 0) {
         if (!settled) { settled = true; resolve(opts.stderr ? stderr : stdout); }

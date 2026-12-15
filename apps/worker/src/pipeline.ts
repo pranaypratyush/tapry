@@ -6,7 +6,7 @@ import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs
 import { join } from "node:path";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
-import { FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run } from "./ffmpeg.js";
+import { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run, throwIfCancelled } from "./ffmpeg.js";
 import { canEncodeNvenc, h264Args, runVideo, VideoEncodeError, type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
 
 export interface TrackInput {
@@ -767,9 +767,11 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     }
     const path = join(workDir, "combined.mp4");
     outputs.push({ kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4", durationMs: null });
-    opts.onProgress?.({ done: 0, total: outputs.length, current: "Individual files and side-by-side video" });
+    let done = 0;
+    const progress = () => opts.onProgress?.({ done, total: outputs.length, current: "Individual files and side-by-side video" });
+    progress();
     await run(opts.ffmpeg, [
-      "-y", "-hide_banner", "-nostdin", "-xerror", "-filter_complex_threads", "1",
+      "-y", "-hide_banner", "-nostdin", "-filter_complex_threads", "1",
       ...tracks.flatMap((track) => [...RAW_INPUT_FLAGS, "-i", track.rawPath]),
       "-filter_complex", filters.join(";"), ...mappings,
       "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
@@ -777,7 +779,14 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
     ], {
       timeoutMs: opts.timeoutMs ?? Math.max(120_000, opts.durationMs * 10),
-      watchProgress: true, outputPaths: outputs.map((output) => output.path),
+      watchProgress: true,
+      onOutputTime: (time) => {
+        const next = Math.min(outputs.length - 1, Math.floor(time * outputs.length / (opts.durationMs * 1000)));
+        if (next <= done) return;
+        done = next;
+        progress();
+      },
+      outputPaths: outputs.map((output) => output.path),
     });
     for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path);
     return outputs;
@@ -785,7 +794,10 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     try {
       await rm(workDir, { recursive: true, force: true });
     } catch (cleanup) {
-      throw new AggregateError([err, cleanup], "Direct composition failed and scratch cleanup failed");
+      if (!(err instanceof CancelledError)) {
+        throw new AggregateError([err, cleanup], "Direct composition failed and scratch cleanup failed");
+      }
+      err.cleanupErrors.push(cleanup);
     }
     throw err;
   }
@@ -800,10 +812,21 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
 export async function renderRecording(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
   await mkdir(opts.workDir, { recursive: true });
   const requested = opts.videoEncoder ?? "libx264";
+  let conventionalOpts = opts;
   if (await canDirectCompose(tracks, opts)) {
-    const outputs = await renderDirect(tracks, opts);
-    reportVideoEncoder(outputs, opts, { requested, actual: "libx264" });
-    return outputs;
+    let outputs: OutputFile[] | undefined;
+    try {
+      outputs = await renderDirect(tracks, opts);
+    } catch (err) {
+      if (!(err instanceof FfmpegError)) throw err;
+      throwIfCancelled();
+      console.warn(`Direct composition failed; retrying with conventional rendering: ${err.message}`);
+      conventionalOpts = { ...opts, workDir: await mkdtemp(join(opts.workDir, "conventional-")) };
+    }
+    if (outputs) {
+      reportVideoEncoder(outputs, opts, { requested, actual: "libx264" });
+      return outputs;
+    }
   }
   let fallback: VideoEncoderResult["fallback"];
   if (requested === "h264_nvenc" && tracks.some((track) => track.kind !== "audio")) {
@@ -832,7 +855,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
       fallback = "probe_failed";
     }
   }
-  const outputs = await renderWithEncoder(tracks, opts, "libx264");
+  const outputs = await renderWithEncoder(tracks, conventionalOpts, "libx264");
   reportVideoEncoder(outputs, opts, { requested, actual: "libx264", ...(fallback && { fallback }) });
   return outputs;
 }
