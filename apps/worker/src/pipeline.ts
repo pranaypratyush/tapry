@@ -368,10 +368,21 @@ export function videoLookFilters(filters: TrackFilters | undefined): string {
   return chain.join(",");
 }
 
+/** FFmpeg rejects trees deeper than 100. Keep short expressions byte-for-byte stable. */
+function sumEnableTerms(terms: readonly string[]): string {
+  if (terms.length <= 100) return terms.join("+");
+  const balancedSum = (start: number, end: number): string => {
+    if (end - start === 1) return terms[start]!;
+    const middle = Math.floor((start + end) / 2);
+    return `(${balancedSum(start, middle)}+${balancedSum(middle, end)})`;
+  };
+  return balancedSum(0, terms.length);
+}
+
 /** A stretch of time as ffmpeg's `enable` takes it, in seconds. */
 const during = (fromMs: number, toMs: number) => `between(t,${sec(Math.max(0, fromMs))},${sec(Math.max(0, toMs))})`;
 /** True during any of these stretches ([from, to] in ms). */
-const duringAny = (ranges: Array<[number, number]>) => ranges.map(([a, b]) => during(a, b)).join("+");
+const duringAny = (ranges: Array<[number, number]>) => sumEnableTerms(ranges.map(([a, b]) => during(a, b)));
 /** Far past the end of any recording: a stretch that runs to the end. */
 const TO_THE_END_MS = 7 * 86_400_000;
 
@@ -721,7 +732,7 @@ export function gridLayout(n: number, width = 1920, height = 1080) {
   }));
 }
 
-// Limit timed speaker expressions to at most 720 minimum-length shots.
+// Bound speaker planning and graph size to at most 720 minimum-length shots.
 const MAX_DIRECT_SPEAKER_MS = 30 * 60_000;
 
 /** Camera layouts with separate microphones enter the shared graph. */
@@ -780,7 +791,7 @@ function addTimedOverlay(
     input = `[${label}]`;
   }
   const output = `c${label}`;
-  const when = active.map(([start, end]) => `between(t,${start},${end})`).join("+");
+  const when = sumEnableTerms(active.map(([start, end]) => `between(t,${start},${end})`));
   filters.push(`[${canvas}]${input}overlay=x=${rect.x}:y=${rect.y}:shortest=0:enable='${when}'[${output}]`);
   return output;
 }
