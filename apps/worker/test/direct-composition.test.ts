@@ -220,6 +220,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     ] as const) expect(await canDirectCompose(tracks, { ...opts, ...config }), JSON.stringify(config)).toBe(false);
     const embedded = join(dir, "embedded-audio.webm");
     media("ffmpeg", ["-v", "error", "-i", cam.rawPath, "-i", mic.rawPath, "-c", "copy", embedded]);
+    const zeroPath = join(dir, "zero-screen.webm");
+    await copyFile(cam.rawPath, zeroPath);
+    const zeroScreen: TrackInput = { ...cam, trackId: "zero", kind: "screen", rawPath: zeroPath, offsetMs: 500, endOffsetMs: 500 };
+    expect(await canDirectCompose([cam, mic, guest, zeroScreen], opts)).toBe(false);
     const oversized = await Promise.all(Array.from({ length: 13 }, async (_, i) => {
       const rawPath = join(dir, `piece-${i}.webm`);
       await copyFile(cam.rawPath, rawPath);

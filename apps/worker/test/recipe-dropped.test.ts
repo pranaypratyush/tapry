@@ -3,12 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { FfmpegError, run } from '../src/ffmpeg.js';
-import { buildOutputRecipes, renderRecording, type SkippedTrack, type TrackInput } from '../src/pipeline.js';
+import { NO_FILTERS } from '@tapry/shared';
+import { buildOutputRecipes, effectiveEffects, renderRecording, type SkippedTrack, type TrackInput } from '../src/pipeline.js';
 
 vi.mock('../src/ffmpeg.js', async (original) => ({
   ...await original<typeof import('../src/ffmpeg.js')>(),
   probeStreams: async () => ['video'],
   probeDurationMs: async () => 4000,
+  probeFrameTimesMs: async () => Array.from({ length: 9 }, (_, i) => i * 500),
   probeVideoHeight: async () => null,
   run: vi.fn<typeof run>(),
 }));
@@ -38,4 +40,27 @@ it('reports an unreadable overlapping piece and merges both remaining recipe pie
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+it('renders the legacy mask selected by the effects contract', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tapry-contract-mask-'));
+  try {
+    const track: TrackInput = { trackId: 'cam', participantId: 'p', participantName: 'P', kind: 'video',
+      rawPath: 'cam.webm', offsetMs: 0, filters: { ...NO_FILTERS, background: 'blur' },
+      mask: { rawPath: 'mask.webm', offsetMs: 0 } };
+    const selected = effectiveEffects(track);
+    const ffmpeg = vi.mocked(run);
+    ffmpeg.mockReset();
+    ffmpeg.mockImplementation(async (_bin, args) => {
+      const output = args.at(-1);
+      if (output?.startsWith(dir)) await writeFile(output, '');
+      return '';
+    });
+    await renderRecording([track], { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', workDir: dir,
+      durationMs: 4000, videoQuality: '720p', font: null });
+    const camera = ffmpeg.mock.calls.find(([, args]) => args.includes('cam.webm'))![1];
+    expect(camera.includes('mask.webm')).toBe(selected.mode === 'legacy' && !!selected.mask);
+    expect(camera.includes('-filter_complex')).toBe(selected.mode === 'legacy' && !!selected.mask);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
