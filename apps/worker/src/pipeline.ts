@@ -745,13 +745,24 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
   const recipes = buildOutputRecipes(tracks);
   const recipeByPiece = new Map(recipes.flatMap((recipe) => recipe.pieces.map((piece) => [piece, recipe] as const)));
   const participants = new Set(recipes.filter((recipe) => recipe.kind === "video").map((recipe) => recipe.participantId));
-  // Bound simultaneously open pieces as well as the number of output tiles.
-  if (participants.size < 1 || participants.size > 4 || tracks.length > 12 ||
-      new Set(tracks.map((track) => track.rawPath)).size !== tracks.length ||
-      tracks.some((track) => {
-        const effects = effectiveEffects(track);
-        return effects.mode === "timeline" || !!effects.filters || !!effects.mask || !!effects.inactiveMasks?.length || !participants.has(recipeByPiece.get(track)!.participantId);
-      })) return false;
+  if (participants.size < 1 || participants.size > 4) return false;
+
+  // Count masks too. Reused input paths would require another decoder or explicit fan-out.
+  const originals = tracks.map((track) => track.rawPath);
+  for (const track of tracks) {
+    const recipe = recipeByPiece.get(track)!;
+    if (!participants.has(recipe.participantId)) return false;
+    const effects = effectiveEffects(track);
+    if (effects.mode === "legacy" && effects.inactiveMasks?.length) return false;
+    const settings = effects.mode === "timeline" ? effects.spans.map((span) => span.filters) :
+      effects.filters ? [effects.filters] : [];
+    const masks = effects.mode === "timeline" ? effects.masks ?? [] : effects.mask ? [effects.mask] : [];
+    if ((settings.length || masks.length) && (recipe.kind !== "video" || recipe.mergePieces)) return false;
+    if (settings.some((filter) => filter.noiseRemoval) ||
+        (masks.length && !settings.some((filter) => filter.background === "blur"))) return false;
+    originals.push(...masks.map((mask) => mask.rawPath));
+  }
+  if (originals.length > 12 || new Set(originals).size !== originals.length) return false;
 
   if (opts.combinedLayout === "speaker" && (opts.durationMs > MAX_DIRECT_SPEAKER_MS ||
       recipes.some((recipe) => recipe.kind === "audio" && recipe.mergePieces))) return false;
@@ -829,6 +840,37 @@ function directPieces(
   return `[${prefix}]`;
 }
 
+async function directCameraPicture(
+  track: TrackInput, index: number, inputCount: number, height: number, fps: string, opts: PipelineOptions,
+  graph: string[], maskInputs: string[], unfiltered: TrackInput[],
+): Promise<string> {
+  const effects = effectiveEffects(track);
+  const align = alignmentFilters("video", track.offsetMs, "clone", track.hasGaps, fps);
+  const look = effects.mode === "timeline" ? timedLookFilters(effects.spans, track.offsetMs) : videoLookFilters(effects.filters);
+  const mirror = mirrorFilter(track, opts.durationMs);
+  const scale = `scale=-2:${height}`;
+  const wantsBlur = effects.mode === "timeline" ? effects.spans.some((span) => span.filters.background === "blur") :
+    effects.filters?.background === "blur";
+  const mask = wantsBlur && effects.mode === "legacy" ? await usableMask(track, effects.mask, { opts }) : null;
+  const timed = wantsBlur && effects.mode === "timeline" ? await timedMasks(track, effects.spans, effects.masks, { opts }) : null;
+  if (effects.mode === "timeline" ? timed?.missed : wantsBlur && !mask) unfiltered.push(track);
+
+  const picture = { look, align, scale, frame: "", height, fps, mirror };
+  const masks = timed?.masks ?? (mask ? [mask] : []);
+  if (!masks.length) return `[${index}:v]${[look, align, scale, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
+
+  const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
+    timedBlurGraph({ ...picture, masks: timed!.masks.map((entry) => ({ maskOffsetMs: entry.offsetMs, ranges: entry.ranges })) });
+  const firstMask = inputCount + maskInputs.length;
+  maskInputs.push(...masks.map((entry) => entry.rawPath));
+  const inputs = [index, ...masks.map((_, i) => firstMask + i)];
+  // Keep the conventional blur graph's own pads local to this camera.
+  const prefix = `fx${index}_`;
+  graph.push(blur.replace(/\[(?:(\d+):v|(\w+))\]/g, (_, input, name) =>
+    input === undefined ? `[${prefix}${name}]` : `[${inputs[Number(input)]}:v]`));
+  return `[${prefix}v]`;
+}
+
 async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
   const workDir = await mkdtemp(join(opts.workDir, "direct-"));
   const duration = sec(opts.durationMs);
@@ -850,6 +892,8 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const sharers = new Set(recipes.filter((recipe) => recipe.kind === "screen").map((recipe) => recipe.participantId));
   const overlayInputs = new Map<string, string>();
   const checks: string[] = [];
+  const maskInputs: string[] = [];
+  const unfiltered: TrackInput[] = [];
   const reconnect = recipes.some((recipe) => recipe.mergePieces) || tracks.some((track) =>
     track.hasGaps || (recipeByPiece.get(track)!.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
   try {
@@ -903,8 +947,9 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           if (pip) overlayInputs.set(`pip:${path}`, pip);
           if (full) overlayInputs.set(`speaker:${path}`, full);
           const splitCount = 2 + Number(!!pip) + Number(!!full);
-          const normalized = recipe.mergePieces ? "" : `scale=-2:${height},format=yuv420p,`;
-          filters.push(`${source}${normalized}trim=duration=${duration},split${splitCount > 2 ? `=${splitCount}` : ""}[v${i}][tile${i}]${pip}${full}`,
+          const picture = recipe.mergePieces ? source :
+            await directCameraPicture(track, inputs.get(track)!, tracks.length, height, fps, opts, filters, maskInputs, unfiltered);
+          filters.push(`${picture}trim=duration=${duration},split${splitCount > 2 ? `=${splitCount}` : ""}[v${i}][tile${i}]${pip}${full}`,
             `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
         }
         mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(screen ? SCREEN_HEIGHT : height, "libx264"),
@@ -943,13 +988,14 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       "-y", "-hide_banner", "-nostdin", "-filter_complex_threads", "1",
       // Truncated packets can exit 0 at the default error rate. Strict decoding and the
       // empty-stream guard leave both damage concealment and skips to conventional rendering.
-      ...(reconnect ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
+      ...(reconnect || maskInputs.length ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
       ...tracks.flatMap((track) => {
         const recipe = recipeByPiece.get(track)!;
         const wav = recipe.kind === "audio" && stagedAudio.get(recipe.participantId);
         return wav ? ["-i", wav] :
           [...RAW_INPUT_FLAGS, ...(recipe.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath];
       }),
+      ...maskInputs.flatMap((path) => [...RAW_INPUT_FLAGS, "-threads", decodeThreads, "-i", path]),
       "-filter_complex", filters.join(";"), ...mappings,
       "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, ...h264Args("libx264", 23), "-threads:v", encodeThreads, "-r", fps,
@@ -968,6 +1014,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         .map((output) => output.path),
     });
     for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path);
+    for (const track of unfiltered) opts.onFilterFailed?.({ participantId: track.participantId, name: track.participantName, kind: "video" });
     return outputs;
   } catch (err) {
     try {
@@ -1383,7 +1430,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
  * reach is blurred whole, as for a mask that covers the whole file. `missed`: blur was on for
  * longer than that with no mask to make it from, so that part is as recorded and the host is told.
  */
-async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: RenderContext): Promise<{ masks: Array<MaskInput & { ranges: Array<[number, number]> }>; missed: boolean }> {
+async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">): Promise<{ masks: Array<MaskInput & { ranges: Array<[number, number]> }>; missed: boolean }> {
   const videoStart = Math.max(0, track.offsetMs);
   const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
   const wanted = spanRanges(spans, (f) => f.background === "blur", opts.durationMs)
@@ -1421,7 +1468,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
  * no more than MASK_MAX_GAP_MS uncovered at the start, the end, or between two of its frames
  * (see there for why). Its frame times are read from the file itself, not taken on trust.
  */
-async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts }: RenderContext): Promise<MaskInput | null> {
+async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts }: Pick<RenderContext, "opts">): Promise<MaskInput | null> {
   if (!mask) return null;
   let times: number[];
   try {

@@ -146,7 +146,7 @@ async function reconnectFixture() {
 }
 
 async function wrapper(
-  dir: string, mode: "normal" | "failure" | "cancel" | "broken look", captureReport = false,
+  dir: string, mode: "normal" | "failure" | "cancel" | "broken look" | "broken mask", captureReport = false,
   stage: "graph" | "staging" | "speech" = "graph",
 ) {
   const executable = join(dir, "ffmpeg.cjs");
@@ -159,9 +159,10 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
 if (${captureReport}) process.env.FFREPORT = ${JSON.stringify(`file=${report}:level=40`)};
-if (${mode === "broken look"}) {
-  const graph = args.findIndex((arg) => arg.includes("eq=brightness="));
-  if (graph >= 0) args[graph] = args[graph].replace("eq=brightness=", "unavailable_filter=brightness=");
+const unavailable = ${JSON.stringify(mode === "broken look" ? "eq=brightness=" : mode === "broken mask" ? "scale2ref=" : "")};
+if (unavailable) {
+  const graph = args.findIndex((arg) => arg.includes(unavailable));
+  if (graph >= 0) args[graph] = args[graph].replace(unavailable, "unavailable_filter=");
 }
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 if (result.status !== 0) process.exit(result.status ?? 2);
@@ -313,6 +314,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       ["timed noise removal", [{ ...cam, filterSpans: [{ fromMs: 0, toMs: 500, filters: { ...NO_FILTERS, noiseRemoval: true } }] }]],
       ["mask", [{ ...cam, mask: { rawPath: "mask", offsetMs: 0 } }]],
       ["timed masks", [{ ...cam, masks: [{ rawPath: "mask", offsetMs: 0 }] }]],
+      ["reused mask input", [{ ...cam, filters: BLUR, mask: { rawPath: cam.rawPath, offsetMs: 0 } }]],
+      ["effects on a rejoin", [{ ...cam, filters: LOOK }, { ...guest, participantId: cam.participantId }]],
       ["shared original", [cam, { ...guest, rawPath: cam.rawPath }]],
       ["too many inputs", oversized],
       ["too many cameras", Array.from({ length: 5 }, (_, i) => ({ ...cam, trackId: String(i), participantId: String(i), rawPath: String(i) }))],
@@ -331,13 +334,14 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const fallback = vi.fn(), filterFailed = vi.fn();
     const options = { ...opts, onDirectCompositionFallback: fallback, onFilterFailed: filterFailed };
     vi.stubEnv("DIRECT_COMPOSITION", "false");
-    const before = await renderRecording(tracks, { ...options, workDir: join(dir, "conventional") });
+    const before = await renderRecording(tracks, { ...options, ffmpeg: executable, workDir: join(dir, "conventional") });
+    const baseCalls = await argv(trace);
     vi.stubEnv("DIRECT_COMPOSITION", "true");
     expect(await canDirectCompose(tracks, opts)).toBe(true);
     const after = await renderRecording(tracks, { ...options, ffmpeg: executable });
     expect(fallback).not.toHaveBeenCalled();
     expect(filterFailed).not.toHaveBeenCalled();
-    const calls = await argv(trace);
+    const calls = (await argv(trace)).slice(baseCalls.length);
     expect(calls).toHaveLength(1);
     const command = calls[0]!;
     const camera = tracks[0]!;
@@ -346,11 +350,21 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       .toEqual([...tracks, ...masks].map((source) => source.rawPath));
     expect(command[command.indexOf("-filter_complex") + 1]!.match(/\[0:v\]/g)).toHaveLength(1);
     expect(outputContract(after)).toEqual(outputContract(before));
-    for (const [i, file] of after.entries()) {
+    // Replay the conventional effect chain from the originals with lossless outputs.
+    // The same lossless camera pictures feed the reference program layout.
+    const refs = new Map<string, string>();
+    for (const [i, file] of before.entries()) {
       if (file.kind === "audio") continue;
-      const quality = lumaSsim(file.path, before[i]!.path);
-      console.info("Camera effects SSIM", { shape, kind: file.kind, quality });
-      expect(quality, file.fileName).toBeGreaterThanOrEqual(0.995);
+      const path = join(dir, `effect-reference-${i}.nut`);
+      const recorded = baseCalls.find((entry) => entry.at(-1) === file.path)!;
+      const stop = recorded.indexOf(file.kind === "combined" ? "-c:a" : "-c:v");
+      expect(stop).toBeGreaterThan(0);
+      media("ffmpeg", [...recorded.slice(0, stop).map((arg) => refs.get(arg) ?? arg),
+        "-t", "1.5", "-c:v", "ffv1", "-c:a", "pcm_s16le", path]);
+      refs.set(file.path, path);
+      const baseline = lumaSsim(file.path, path), candidate = lumaSsim(after[i]!.path, path);
+      console.info("Camera effects SSIM", { shape, file: file.fileName, baseline, candidate });
+      expect(candidate, file.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
     }
 
     const indices = [5, 11, 12, 23, 24, 25, 30];
@@ -387,25 +401,35 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     }
   }, 60000);
 
-  it.each(["missing mask", "broken filter"] as const)("keeps the file and reports %s once", async (failure) => {
-    const { dir, tracks, opts } = await effectsFixture(failure === "missing mask" ? "blur" : "look");
+  it.each(["missing mask", "broken filter", "broken mask graph"] as const)("keeps the file and reports %s once", async (failure) => {
+    const { dir, tracks, opts } = await effectsFixture(failure === "broken filter" ? "look" : "blur");
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "prior export");
-    const { executable, trace } = await wrapper(dir, failure === "broken filter" ? "broken look" : "normal");
+    const retry = failure !== "missing mask";
+    const { executable, trace } = await wrapper(dir, failure === "broken filter" ? "broken look" : retry ? "broken mask" : "normal");
     if (failure === "missing mask") tracks[0]!.mask!.rawPath = join(dir, "missing-mask.webm");
+    if (failure === "broken mask graph") tracks[0]!.filters = { ...LOOK, background: "blur" };
     const filterFailed = vi.fn(), fallback = vi.fn();
+    vi.stubEnv("DIRECT_COMPOSITION", "false");
+    const conventional = await renderRecording(tracks, { ...opts, ffmpeg: executable, workDir: join(dir, "control"), onFilterFailed: filterFailed });
+    const events = [...filterFailed.mock.calls];
+    filterFailed.mockClear();
     vi.stubEnv("DIRECT_COMPOSITION", "true");
     expect(await canDirectCompose(tracks, opts)).toBe(true);
     const files = await renderRecording(tracks, { ...opts, ffmpeg: executable, workDir: join(dir, "render"),
       onFilterFailed: filterFailed, onDirectCompositionFallback: fallback });
     expect(files).toHaveLength(4);
+    expect(outputContract(files)).toEqual(outputContract(conventional));
+    expect(filterFailed.mock.calls).toEqual(events);
     expect(filterFailed).toHaveBeenCalledTimes(1);
     expect(filterFailed).toHaveBeenCalledWith({ participantId: "a", name: "Host", kind: "video" });
-    expect(fallback).toHaveBeenCalledTimes(failure === "broken filter" ? 1 : 0);
-    expect((await argv(trace)).at(-1)!.join(" ")).not.toContain("eq=brightness=");
-    expect(files[0]!.path.includes("/conventional-")).toBe(failure === "broken filter");
-    expect((await readdir(join(dir, "render"))).filter((name) => name.startsWith("direct-")))
-      .toHaveLength(failure === "broken filter" ? 0 : 1);
+    expect(fallback).toHaveBeenCalledTimes(retry ? 1 : 0);
+    const camera = (await argv(trace)).filter((args) =>
+      args.some((arg, i) => arg === files[0]!.path && args[i - 1] !== "-i")).at(-1)!.join(" ");
+    expect(camera).not.toContain("scale2ref=");
+    expect(camera.includes("eq=brightness=")).toBe(failure === "broken mask graph");
+    expect(files[0]!.path.includes("/conventional-")).toBe(retry);
+    expect((await readdir(join(dir, "render"))).filter((name) => name.startsWith("direct-"))).toHaveLength(retry ? 0 : 1);
     expect(await readFile(prior, "utf8")).toBe("prior export");
   }, 35000);
 

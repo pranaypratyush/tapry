@@ -175,6 +175,11 @@ later screen layer and its picture-in-picture cover earlier layers, including at
 a shared endpoint. Each screen export is black outside its share windows. The
 speaker or grid layout resumes after the last inclusive screen interval.
 
+A camera with a single original can use static or timed picture looks, mirroring
+and background blur. Usable masks join the graph as separate inputs and count
+toward the 12-input limit. The worker uses the conventional mask timing checks
+and reports missed blur to the host.
+
 Thread limits use the worker process's available logical CPUs, capped at 16.
 Per video input, the decoder uses `max(1, floor(4 × CPUs / 16))` threads. Each
 x264 output uses `max(1, floor(6 × CPUs / 16))`. Hosts with 16 or more available
@@ -182,9 +187,9 @@ CPUs keep four decoder and six encoder threads respectively.
 
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
 This includes larger input sets, participants without cameras, invalid screen
-windows, speaker jobs over 30 minutes or with microphone rejoins, effects and
-masks, logos, levelled or FLAC audio, guest-only exports, 4K and hardware decoding
-or encoding. If an admitted
+windows, speaker jobs over 30 minutes or with microphone rejoins, picture effects
+on rejoined cameras or non-camera tracks, noise removal, logos, levelled or FLAC
+audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
 retries conventionally. The conventional renderer decides which unreadable pieces
 to skip. The worker logs a `direct_composition_fallback` JSON line with the reason,
