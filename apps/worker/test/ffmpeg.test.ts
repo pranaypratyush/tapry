@@ -208,3 +208,9 @@ it("returns the restored audio when probing the cleaned WAV fails", async () => 
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+it.each(["No space left on device", "Disk quota exceeded", "ENOSPC", "EDQUOT"])("classifies storage exhaustion in a FFmpeg message: %s", async (reason) => {
+  const { isStorageFailure } = await import("../src/ffmpeg.js");
+  expect(isStorageFailure(new FfmpegError(reason, ""))).toBe(true);
+  expect(isStorageFailure(new FfmpegError("unreadable", "bad packet"))).toBe(false);
+});

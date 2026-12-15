@@ -125,3 +125,24 @@ it.each([
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("does not retry a video without its filter after an ENOSPC encode", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tapry-filter-disk-"));
+  try {
+    const track: TrackInput = { trackId: "cam", participantId: "p", participantName: "P", kind: "video", rawPath: "cam.webm", offsetMs: 0,
+      filters: { ...NO_FILTERS, brightness: 1 } };
+    const ffmpeg = vi.mocked(run);
+    ffmpeg.mockReset();
+    ffmpeg.mockImplementation(async (_bin, args) => {
+      if (args.includes("cam.webm") && args.some((arg) => arg.includes("eq="))) throw new FfmpegError("ffmpeg exited", "No space left on device");
+      const path = args.at(-1);
+      if (path?.startsWith(dir)) await writeFile(path, "");
+      return "";
+    });
+    const skipped: SkippedTrack[] = [];
+    await expect(renderRecording([track], { ffmpeg: "ffmpeg", ffprobe: "ffprobe", workDir: dir, durationMs: 4000,
+      videoQuality: "720p", font: null, onSkipped: (value) => skipped.push(value) })).rejects.toMatchObject({ stderrTail: "No space left on device" });
+    expect(skipped).toEqual([]);
+    expect(ffmpeg.mock.calls.filter(([, args]) => args.includes("cam.webm"))).toHaveLength(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
