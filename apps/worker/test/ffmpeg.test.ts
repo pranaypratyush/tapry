@@ -214,3 +214,12 @@ it.each(["No space left on device", "Disk quota exceeded", "ENOSPC", "EDQUOT"])(
   expect(isStorageFailure(new FfmpegError(reason, ""))).toBe(true);
   expect(isStorageFailure(new FfmpegError("unreadable", "bad packet"))).toBe(false);
 });
+
+it.each(["probe", "encode"] as const)("does not treat disk exhaustion as an NVENC %s fallback", async (stage) => {
+  const { canEncodeNvenc, runVideo } = await import("../src/video-encoder.js");
+  const child = stubChild();
+  const result = stage === "probe" ? canEncodeNvenc("ffmpeg") : runVideo("ffmpeg", ["-y", "out.mp4"], "h264_nvenc", 10000);
+  child.stderr.emit("data", Buffer.from("No space left on device\n"));
+  child.emit("close", 28, null);
+  await expect(result).rejects.toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
+});
