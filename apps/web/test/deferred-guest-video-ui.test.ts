@@ -37,6 +37,7 @@ function guestRows(rawDeleted: boolean, sourceCurrent: boolean, rawRetentionDays
     policy: { immediate: false, rawRetentionDays },
     processedAt: Date.UTC(2026, 11, 14, 12),
     onRequest() {},
+    onManage() {},
   }));
 }
 
@@ -46,6 +47,9 @@ it("shows individual deferred states and offers only the relevant action", () =>
   expect(html).toContain("Make video");
   expect(html).toContain("Queued");
   expect(html).toContain("Making video");
+  expect(html).toContain("Cancel video for Ben");
+  expect(html).toContain("Cancel video for Cai");
+  expect(html).toContain("Delete video for Dee");
   expect(html).toContain("Ready");
   expect(html).toContain("Failed");
   expect(html).toContain("Retry");
@@ -58,6 +62,7 @@ it("keeps ready downloads visible and refuses actions for removed or superseded 
   expect(expired).toContain("original uploads were removed");
   expect(expired).not.toMatch(/>Make video<|>Retry</);
   expect(expired).toContain("outputs/out_dee");
+  expect(expired).toContain("Delete video for Dee");
   const newer = guestRows(false, false);
   expect(newer).toContain("newer uploads");
   expect(newer).not.toMatch(/>Make video<|>Retry</);

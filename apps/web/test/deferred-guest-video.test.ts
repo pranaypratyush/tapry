@@ -1003,6 +1003,64 @@ describe("deferred guest video", () => {
 
   const removeRecording = () => t.hostBrowser.del(`/studios/${t.studio.id}/recordings/${t.recordingId}`);
 
+  it("cancels a running guest video before publication and allows an explicit new request", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    const recipe = { ...standardRecipe, selection: combinedFirst, deferredGuestIds: [t.guest.participantId] };
+    await published("original video", false, recipe);
+    await expectOk(t.hostBrowser.post(requestPath(), { revision: 1 }));
+    const cancel = { revision: 1, action: "cancel" };
+    expect((await t.hostBrowser.patch(requestPath(), { ...cancel, revision: 2 })).status).toBe(409);
+    stagedRender();
+    const head = storage.head.bind(storage);
+    let cancelled: number | undefined;
+    let key: string | undefined;
+    vi.spyOn(storage, "head").mockImplementationOnce(async (object) => {
+      key = object;
+      cancelled = (await t.hostBrowser.patch(requestPath(), cancel)).status;
+      return head(object);
+    });
+    await deferredRunner().drain();
+    expect(cancelled).toBe(204);
+    expect(await work()).toEqual([expect.objectContaining({ state: "cancelled", recipe })]);
+    expect((await outputs()).map((output) => output.kind)).toEqual(["combined"]);
+    expect(key).toBeDefined();
+    expect(storage.objects.has(key!)).toBe(false);
+    await expectOk(t.hostBrowser.post(requestPath(), { revision: 1 }));
+    expect(await work()).toEqual([expect.objectContaining({ state: "queued", recipe })]);
+  });
+
+  it("deletes only the requested published guest export after expiry and keeps its siblings", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    const recipe = { ...standardRecipe, selection: combinedFirst, deferredGuestIds: [t.guest.participantId] };
+    await published("original video", false, recipe);
+    await expectOk(t.hostBrowser.post(requestPath(), { revision: 1 }));
+    stagedRender();
+    await deferredRunner().drain();
+    const files = await outputs();
+    const video = files.find((file) => file.kind === "video")!;
+    const action = { revision: 1, action: "delete", outputId: video.id };
+    expect((await t.client().patch(requestPath(), action)).status).toBe(401);
+    expect((await t.hostBrowser.patch(requestPath(), { ...action, outputId: "combined" })).status).toBe(409);
+    await t.db.query("UPDATE recordings SET raw_deleted_at = now() WHERE id = $1", [t.recordingId]);
+    expect((await t.hostBrowser.patch(requestPath(), action)).status).toBe(204);
+    expect(await outputs()).toEqual(files.filter((file) => file.kind !== "video"));
+    expect((await t.hostBrowser.get(`/studios/${t.studio.id}/recordings/${t.recordingId}/outputs/${video.id}`)).status).toBe(404);
+    await deferredRunner().drain();
+    expect(storage.objects.has(video.storage_key)).toBe(false);
+    expect(storage.objects.has(files.find((file) => file.kind === "combined")!.storage_key)).toBe(true);
+    expect((await t.hostBrowser.post(requestPath(), { revision: 1, retry: true })).status).toBe(409);
+  });
+
+  it("refuses to delete a legacy full export via the deferred controls", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await published("original video", true, null);
+    expect((await t.hostBrowser.patch(requestPath(), { revision: 1, action: "delete", outputId: "video" })).status).toBe(409);
+    expect((await outputs()).map((output) => output.kind)).toEqual(["combined", "video"]);
+  });
+
   it("cannot publish a staged guest video after the recording is deleted", async () => {
     await published("original video", false);
     await enqueue(await owner());
