@@ -304,6 +304,7 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 
 ## Known limits (v1)
 
+- Very long speaker-layout recordings with roughly 5,000 or more speaker changes can exceed the operating system's command argument limit and fail rendering.
 - TURN relays the call through your server: budget bandwidth for guests who need it
   (≈ 1 Mbit/s each way per relayed guest at the call's 360p).
 - Run exactly one job runner per deployment. In Docker Compose, keep `WORKER_REPLICAS=1` and
