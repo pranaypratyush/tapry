@@ -382,8 +382,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
 
     const hostRef = join(dir, "reference-rejoin.mkv");
     media("ffmpeg", ["-v", "error", ...pieces.flatMap((piece) => ["-i", piece.rawPath]), "-filter_complex",
-      "[0:v]scale=1280:720,tpad=stop_duration=1[a];[1:v]scale=1280:720,tpad=start_duration=0.875:stop_duration=0.25[b];" +
-      "[2:v]scale=1280:720,tpad=start_duration=1.125[c];" +
+      "[0:v]fps=24,scale=1280:720,tpad=stop_duration=1[a];[1:v]fps=24,scale=1280:720,tpad=start_duration=0.875:stop_duration=0.25[b];" +
+      "[2:v]fps=24,scale=1280:720,tpad=start_duration=1.125[c];" +
       "[a][b]blend=all_mode=lighten[d];[d][c]blend=all_mode=lighten[v]",
       "-map", "[v]", "-c:v", "ffv1", hostRef]);
     const references = await sourceReferences(dir, [{ ...pieces[0]!, rawPath: hostRef }, guest]);
@@ -419,9 +419,15 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const silence = (path: string, time: string) => Number(/max_volume: (-?[\d.]+)/.exec(measurements([
       "-ss", time, "-i", path, "-t", "0.08", "-af", "volumedetect", "-vn", "-f", "null", "-",
     ]))?.[1]);
-    for (const outputs of [conventional, direct]) {
-      expect(silence(outputs.find((file) => file.fileName === "Host - audio.wav")!.path, "0.55")).toBeLessThan(-80);
-      expect(silence(outputs.find((file) => file.fileName === "Guest - audio.wav")!.path, "0.65")).toBeLessThan(-80);
+    for (const [renderer, outputs] of [["conventional", conventional], ["direct", direct]] as const) {
+      for (const [name, gap] of [["Host", "0.55"], ["Guest", "0.65"]]) {
+        const path = outputs.find((file) => file.fileName === `${name} - audio.wav`)!.path;
+        const gapPeak = silence(path, gap!);
+        const resumedPeak = silence(path, "0.96");
+        console.info("Reconnect mic peak dBFS", renderer, name, { gapPeak, resumedPeak });
+        expect(gapPeak).toBeLessThan(-80);
+        expect(resumedPeak).toBeGreaterThan(-50);
+      }
     }
   }, 60000);
 

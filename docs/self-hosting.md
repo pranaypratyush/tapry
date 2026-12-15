@@ -157,17 +157,20 @@ right-to-left shaping, so Arabic or Hebrew names render with unjoined letters.
 
 Set `DIRECT_COMPOSITION=true` in the worker process environment to opt in. Eligible
 renders use CPU H.264 with 720p or 1080p camera exports and a 1080p combined grid.
-They have one to four continuous cameras and at most one separate microphone per
-camera participant. Each original must have its own path and contain one stream.
+They have one to four camera participants and at most 12 camera and microphone
+inputs, including reconnect pieces. Each original must have its own path and contain
+one stream. Reconnect gaps use black and silence, and overlapping camera pieces use
+the conventional lighten blend. A shortened single camera holds its final frame.
 Camera names can be drawn on the combined tiles with the usual font and FFmpeg's
 `drawtext` support. Guest videos stay label-free.
 
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
-This includes reconnect pieces or gaps, shortened camera coverage, audio-only
-participants, screen shares, effects and masks, speaker layout, logos, levelled or
-FLAC audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
+This includes larger input sets, audio-only participants, screen shares, effects
+and masks, speaker layout, logos, levelled or FLAC audio, guest-only exports, 4K
+and hardware decoding or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
-retries conventionally. Cancellation cleans up and ends the render attempt.
+retries conventionally. The conventional renderer decides which unreadable pieces
+to skip. Cancellation cleans up and ends the render attempt.
 
 ## Using your own S3 (R2, AWS, Backblaze…)
 
