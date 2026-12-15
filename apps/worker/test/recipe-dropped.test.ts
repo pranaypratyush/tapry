@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -128,6 +128,8 @@ it.each([
 
 it("does not retry a video without its filter after an ENOSPC encode", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tapry-filter-disk-"));
+  const old = process.env.DIRECT_COMPOSITION;
+  delete process.env.DIRECT_COMPOSITION;
   try {
     const track: TrackInput = { trackId: "cam", participantId: "p", participantName: "P", kind: "video", rawPath: "cam.webm", offsetMs: 0,
       filters: { ...NO_FILTERS, brightness: 1 } };
@@ -144,5 +146,42 @@ it("does not retry a video without its filter after an ENOSPC encode", async () 
       videoQuality: "720p", font: null, onSkipped: (value) => skipped.push(value) })).rejects.toMatchObject({ stderrTail: "No space left on device" });
     expect(skipped).toEqual([]);
     expect(ffmpeg.mock.calls.filter(([, args]) => args.includes("cam.webm"))).toHaveLength(1);
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally {
+    if (old === undefined) delete process.env.DIRECT_COMPOSITION; else process.env.DIRECT_COMPOSITION = old;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+it("retries a direct storage failure once conventionally with its filter intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tapry-filter-direct-disk-"));
+  const old = process.env.DIRECT_COMPOSITION;
+  process.env.DIRECT_COMPOSITION = "true";
+  try {
+    const track: TrackInput = { trackId: "cam", participantId: "p", participantName: "P", kind: "video", rawPath: "cam.webm", offsetMs: 0,
+      filters: { ...NO_FILTERS, brightness: 1 } };
+    const ffmpeg = vi.mocked(run);
+    ffmpeg.mockReset();
+    ffmpeg.mockImplementation(async (_bin, args) => {
+      if (args.includes("cam.webm") && args.some((arg) => arg.includes("eq="))) throw new FfmpegError("ffmpeg exited", "No space left on device");
+      const path = args.at(-1);
+      if (path?.startsWith(dir)) await writeFile(path, "");
+      return "";
+    });
+    const skipped: SkippedTrack[] = [], fallback = vi.fn();
+    await expect(renderRecording([track], { ffmpeg: "ffmpeg", ffprobe: "ffprobe", workDir: dir, durationMs: 4000,
+      videoQuality: "720p", font: null, availableParallelism: () => 16,
+      onSkipped: (value) => skipped.push(value), onDirectCompositionFallback: fallback })).rejects.toMatchObject({ stderrTail: "No space left on device" });
+    const calls = ffmpeg.mock.calls.map(([, args]) => args).filter((args) => args.includes("cam.webm"));
+    expect(calls).toHaveLength(2);
+    expect(calls.every((args) => args.some((arg) => arg.includes("eq=brightness=")))).toBe(true);
+    expect(calls[0]!.some((arg) => arg.includes("/direct-"))).toBe(true);
+    expect(calls[1]!.some((arg) => arg.includes("/conventional-"))).toBe(true);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(skipped).toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
+  } finally {
+    if (old === undefined) delete process.env.DIRECT_COMPOSITION; else process.env.DIRECT_COMPOSITION = old;
+    await rm(dir, { recursive: true, force: true });
+  }
 });
