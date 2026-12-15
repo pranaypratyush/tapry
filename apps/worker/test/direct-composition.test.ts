@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -40,7 +40,7 @@ async function fixture(cameraSize = "160x90") {
   ];
   const opts: PipelineOptions = {
     ffmpeg: "ffmpeg", ffprobe: "ffprobe", workDir: dir, videoQuality: "720p", frameRate: "24",
-    durationMs: 1500, nameLabels: false, font: null,
+    durationMs: 1500, nameLabels: false, font: null, availableParallelism: () => 16,
   };
   return { dir, tracks, opts };
 }
@@ -84,7 +84,7 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
 if (${captureReport}) process.env.FFREPORT = ${JSON.stringify(`file=${report}:level=40`)};
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
-if (result.status !== 0) process.exit(2);
+if (result.status !== 0) process.exit(result.status ?? 2);
 if (args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
   fs.writeFileSync(${JSON.stringify(marker)}, "ready");
   ${mode === "cancel" ? "setInterval(() => {}, 1000);" : `process.exit(${mode === "failure" ? 42 : 0});`}
@@ -95,6 +95,16 @@ if (args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))})))
 
 async function argv(trace: string) {
   return (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
+}
+
+function directDigest(command: string[], dir: string) {
+  return createHash("sha256").update(JSON.stringify(command).replaceAll(dir, "$fixture").replace(/direct-[^/]+(?=\/)/g, "direct-attempt")).digest("hex");
+}
+
+async function replay(dir: string, command: string[], omitted: string[]) {
+  await mkdir(join(dir, "replay"));
+  const args = command.filter((arg) => !omitted.includes(arg)).map((arg) => arg.replace(/\/direct-[^/]+\//g, "/replay/"));
+  return spawnSync("ffmpeg", args, { timeout: 25000, encoding: "utf8" });
 }
 
 function inspect(path: string) {
@@ -374,6 +384,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(graph.split(`[${i}:${track.kind === "audio" ? "a" : "v"}]`)).toHaveLength(2);
     }
     expect(graph.match(/blend=all_mode=lighten/g)).toHaveLength(2);
+    expect(directDigest(command, dir)).toBe("a5342ea9223d10fba2f0711445f7e0038ea57c9eb059890237a6da7dcc3c7c9a");
     expect(graph).toContain("aresample=48000:async=1:first_pts=0");
     expect(command.slice(-3)).toEqual(["-f", "null", "-"]);
     expect(outputContract(direct)).toEqual(outputContract(conventional));
@@ -461,6 +472,77 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     }
   }, 40000);
 
+  it.each([[2, "1", "1"], [4, "1", "1"], [8, "2", "3"], [16, "4", "6"], [32, "4", "6"]] as const)(
+    "bounds direct video threads with %i available CPUs", async (cpus, decode, encode) => {
+      const { dir, tracks, opts } = await fixture();
+      const { executable, trace } = await wrapper(dir, "normal");
+      vi.stubEnv("DIRECT_COMPOSITION", "true");
+      await renderRecording([tracks[0]!], { ...opts, ffmpeg: executable, availableParallelism: () => cpus });
+      const commands = await argv(trace);
+      expect(commands).toHaveLength(1);
+      const command = commands[0]!;
+      expect(command[command.indexOf("-threads") + 1]).toBe(decode);
+      expect(command.flatMap((arg, i) => arg === "-threads:v" ? [command[i + 1]] : [])).toEqual([encode, encode]);
+      if (cpus >= 16) expect(directDigest(command, dir)).toBe("2b93680929df9e6d0a0483e30e4233c9fc23d4f0b80b0b4a0adabbcc7126fd57");
+    },
+  );
+
+  it("requires strict decoding to catch a truncated reconnect packet that otherwise exits successfully", async () => {
+    const { dir, tracks, pieces, opts } = await reconnectFixture();
+    const cut = join(dir, "truncated.mp4");
+    media("ffmpeg", ["-v", "error", "-i", pieces[2]!.rawPath, "-c:v", "libx264", "-movflags", "+faststart", cut]);
+    const { packets } = JSON.parse(media("ffprobe", ["-v", "error", "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", cut]));
+    const { pos, size } = packets[1];
+    await writeFile(cut, (await readFile(cut)).subarray(0, Number(pos) + Math.floor(Number(size) / 2)));
+    pieces[2]!.rawPath = cut;
+    const { executable, trace } = await wrapper(dir, "normal");
+    const onSkipped = vi.fn();
+    vi.stubEnv("DIRECT_COMPOSITION", "false");
+    const conventional = await renderRecording(tracks, { ...opts, onSkipped, workDir: join(dir, "baseline") });
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const fallback = vi.fn();
+    const result = await renderRecording(tracks, { ...opts, ffmpeg: executable, onSkipped, onDirectCompositionFallback: fallback });
+    expect(onSkipped).not.toHaveBeenCalled();
+    expect(outputContract(result)).toEqual(outputContract(conventional));
+    const command = (await argv(trace))[0]!;
+    const loose = await replay(dir, command, ["-xerror"]);
+    expect(loose.status, loose.stderr).toBe(0);
+    expect(loose.stderr).toMatch(/Invalid NAL|Error splitting/i);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    const strict = fallback.mock.calls[0]![0].ffmpegExitCode;
+    expect(strict).toBeGreaterThan(0);
+    console.info("Truncated reconnect FFmpeg exits", { strict, loose: loose.status });
+  }, 45000);
+
+  it("falls back and skips a shortened camera with a readable header and zero frames", async () => {
+    const { dir, tracks, opts } = await fixture();
+    const empty = join(dir, "empty.mov");
+    media("ffmpeg", ["-v", "error", "-i", tracks[0]!.rawPath, "-c:v", "rawvideo", "-pix_fmt", "uyvy422", "-tag:v", "2vuy",
+      "-movflags", "+frag_keyframe+empty_moov+default_base_moof", empty]);
+    const mov = await readFile(empty);
+    const fragment = mov.indexOf("moof");
+    expect(fragment).toBeGreaterThan(4);
+    await writeFile(empty, mov.subarray(0, fragment - 4));
+    expect(media("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", empty]).trim()).toBe("video");
+    tracks[0] = { ...tracks[0]!, rawPath: empty, endOffsetMs: 500 };
+    const { executable, trace } = await wrapper(dir, "normal");
+    const onSkipped = vi.fn();
+    const fallback = vi.fn();
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const result = await renderRecording(tracks, { ...opts, ffmpeg: executable, onSkipped, onDirectCompositionFallback: fallback });
+    expect(result.map((file) => file.fileName)).toEqual(["Host - audio.wav", "Guest - video.mp4", "Combined.mp4"]);
+    expect(onSkipped).toHaveBeenCalledTimes(1);
+    expect(onSkipped).toHaveBeenCalledWith(expect.objectContaining({ trackId: "cam" }));
+    const command = (await argv(trace))[0]!;
+    const unchecked = await replay(dir, command, ["-xerror", "-abort_on", "empty_output_stream"]);
+    expect(unchecked.status, unchecked.stderr).toBe(0);
+    expect(inspect(join(dir, "replay", "track-0.mp4")).streams).toEqual([]);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(fallback.mock.calls[0]![0].ffmpegExitCode).toBeGreaterThan(0);
+    console.info("Empty shortened camera FFmpeg exits", { guarded: fallback.mock.calls[0]![0].ffmpegExitCode, unchecked: unchecked.status });
+    expect((await readdir(dir)).some((entry) => entry.startsWith("direct-"))).toBe(false);
+  }, 45000);
+
   it("retries conventionally and reports a reconnect piece with readable headers and undecodable packets", async () => {
     const { dir, tracks, pieces, opts } = await reconnectFixture();
     const broken = join(dir, "broken.mp4");
@@ -481,7 +563,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, opts)).toBe(true);
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     const recovered = await renderRecording(tracks, { ...opts, ffmpeg: executable, onSkipped });
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining("retrying with conventional rendering"));
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(warning.mock.calls[0]![0]))).toMatchObject({
+      event: "direct_composition_fallback", ffmpegExitCode: expect.any(Number),
+    });
     expect((await argv(trace))[0]).toContain(broken);
     expect(onSkipped).toHaveBeenCalledTimes(1);
     expect(onSkipped).toHaveBeenCalledWith(expect.objectContaining({ trackId: "overlap" }));
@@ -508,6 +593,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     if (reconnect) expect(await canDirectCompose(tracks, opts)).toBe(true);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const progress = vi.fn();
+    const fallback = vi.fn();
+    if (shape === "labelled") opts.onDirectCompositionFallback = fallback;
     const controller = new AbortController();
     const result = withCancel(controller.signal, () => renderRecording(tracks, { ...opts, ffmpeg: executable, onProgress: progress }));
     const settled = result.catch((err: unknown) => err);
@@ -532,6 +619,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         expect(await settled).toBeInstanceOf(CancelledError);
         expect(commands).toHaveLength(1);
         expect(warn).not.toHaveBeenCalled();
+        expect(fallback).not.toHaveBeenCalled();
       } else {
         const outputs = await result;
         expect(outputs.map((output) => output.fileName))
@@ -539,7 +627,22 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
             ...(reconnect ? ["Guest - audio.wav"] : []), "Combined.mp4"]);
         for (const output of outputs) expect(inspect(output.path).duration).toBe(1.5);
         expect(commands).toHaveLength(reconnect ? 11 : 5);
-        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Direct composition.*exited with 42/));
+        const event = {
+          event: "direct_composition_fallback", reason: expect.stringContaining("exited with 42"),
+          ffmpegExitCode: 42, elapsedMs: expect.any(Number),
+        };
+        if (shape === "labelled") {
+          expect(fallback).toHaveBeenCalledTimes(1);
+          expect(fallback).toHaveBeenCalledWith(event);
+          expect(fallback.mock.calls[0]![0].elapsedMs).toBeGreaterThan(0);
+          expect(warn).not.toHaveBeenCalled();
+        } else {
+          expect(warn).toHaveBeenCalledTimes(1);
+          const line = String(warn.mock.calls[0]![0]);
+          expect(line).not.toContain("\n");
+          expect(JSON.parse(line)).toEqual(event);
+          expect(JSON.parse(line).elapsedMs).toBeGreaterThan(0);
+        }
       }
       const graph = commands[0]![commands[0]!.indexOf("-filter_complex") + 1]!;
       expect(graph.match(/drawtext=/g) ?? []).toHaveLength(shape === "labelled" ? 2 : 0);

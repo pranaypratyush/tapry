@@ -426,6 +426,40 @@ describe("recording processing", () => {
     };
     const runner = (maxAttempts = 3) => new JobRunner(t.db, storage, { ffmpeg, ffprobe, maxAttempts });
 
+    it("logs one structured direct fallback with the recording ID and still publishes", async () => {
+      const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { levelLoudness: false, nameLabels: false } });
+      expect(settings.status).toBe(200);
+      const camera = join(dir, "camera.webm");
+      execFileSync(ffmpeg, ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1",
+        "-c:v", "libvpx", camera]);
+      await uploadTrack([readFileSync(camera)], { kind: "video" });
+      t.tick(1000);
+      await stop();
+      const wrapper = join(dir, "ffmpeg.cjs");
+      writeFileSync(wrapper, `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args.some((arg) => arg.includes("/direct-"))) process.exit(42);
+process.exit(spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" }).status ?? 1);
+`, { mode: 0o700 });
+      vi.stubEnv("DIRECT_COMPOSITION", "true");
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await new JobRunner(t.db, storage, { ffmpeg: wrapper, ffprobe }).drain();
+        expect(await processing()).toBe("ready");
+        const lines = warning.mock.calls.flat().map(String).filter((line) => line.includes("direct_composition_fallback"));
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).not.toContain("\n");
+        expect(JSON.parse(lines[0]!)).toEqual({
+          event: "direct_composition_fallback", recordingId: t.recordingId,
+          ffmpegExitCode: 42, reason: expect.stringContaining("exited with 42"), elapsedMs: expect.any(Number),
+        });
+      } finally {
+        warning.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
+
     describe("track completion replay", () => {
       const recordingPath = () => `/studios/${t.studio.id}/recordings/${t.recordingId}`;
       const clipsPath = () => `${recordingPath()}/clips`;
