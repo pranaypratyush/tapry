@@ -45,6 +45,18 @@ async function fixture(cameraSize = "160x90") {
   return { dir, tracks, opts };
 }
 
+async function screenFixture(repeated = false) {
+  const { dir, tracks, opts } = await fixture("80x90");
+  const windows = repeated ? [[500, 1125], [1250, 1375]] : [[500, 1125]];
+  const shares: TrackInput[] = windows.map(([offsetMs, endOffsetMs], i) => {
+    const rawPath = join(dir, `share-${i}.webm`);
+    media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${i ? "white" : "gray"}:s=160x90:r=12:d=0.25`,
+      "-c:v", "libvpx-vp9", rawPath]);
+    return { ...tracks[0]!, kind: "screen", trackId: `share-${i}`, rawPath, offsetMs: offsetMs!, endOffsetMs };
+  });
+  return { dir, tracks: [...tracks, ...shares], opts, shares };
+}
+
 async function reconnectFixture() {
   const { dir, tracks, opts } = await fixture();
   const [camera, mic, guest] = tracks as [TrackInput, TrackInput, TrackInput];
@@ -575,12 +587,99 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect((await readdir(dir)).some((path) => path.startsWith("direct-"))).toBe(false);
   }, 45000);
 
+  it.each([false, true])("matches conventional share intervals, crops and streams (repeated=%s)", async (repeated) => {
+    const { dir, tracks, opts, shares } = await screenFixture(repeated);
+    const font = (await findFont())!;
+    expect(font).toBeTruthy();
+    const { executable, trace } = await wrapper(dir, "normal");
+    const labelledOpts = { ...opts, font, nameLabels: true };
+    vi.stubEnv("DIRECT_COMPOSITION", "false");
+    const conventional = await renderRecording(tracks, { ...labelledOpts, workDir: join(dir, "conventional") });
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const direct = await renderRecording(tracks, { ...labelledOpts, ffmpeg: executable });
+    const commands = await argv(trace);
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    expect(command.flatMap((arg, i) => arg === "-i" ? [command[i + 1]] : [])).toEqual(tracks.map((track) => track.rawPath));
+    expect(command.flatMap((arg, i) => arg === "-threads" ? [command[i + 1]] : [])).toEqual(Array(tracks.length - 1).fill("4"));
+    expect(command.flatMap((arg, i) => arg === "-threads:v" ? [command[i + 1]] : [])).toEqual(["6", "6", "6", "6"]);
+    const graph = command[command.indexOf("-filter_complex") + 1]!;
+    expect(graph.match(/scale=1920:1080/g)).toHaveLength(shares.length);
+    expect(graph.match(/scale=352:198/g)).toHaveLength(1);
+    for (const [i, track] of tracks.entries()) {
+      expect(graph.split(`[${i}:${track.kind === "audio" ? "a" : "v"}]`)).toHaveLength(2);
+    }
+    expect(outputContract(direct)).toEqual(outputContract(conventional));
+    const screen = direct.find((file) => file.kind === "screen")!;
+    const combined = direct.at(-1)!;
+    const intervals = repeated ? [[0.5, 1.125], [1.25, 1.375]] : [[0.5, 1.125]];
+    expect(screen.intervals).toEqual(intervals);
+    expect(inspect(screen.path)).toEqual({ duration: 1.5, streams: ["video"], size: [1920, 1080], frames: [36] });
+    expect(inspect(combined.path)).toMatchObject({ duration: 1.5, streams: ["video", "audio"], size: [1920, 1080], frames: [36, expect.any(Number)] });
+
+    const [host, guest, grid] = await sourceReferences(dir, tracks, font);
+    const screenRef = join(dir, "screen-reference.mkv");
+    const stages = intervals.map(([start, end], i) =>
+      `[${i}:v]fps=24,tpad=start_duration=${start}:stop_duration=1.5:stop_mode=clone,scale=1920:1080,` +
+      `drawbox=c=black:t=fill:enable='gte(t,${end})'[share${i}]`);
+    const screenMap = repeated ? "[screen]" : "[share0]";
+    if (repeated) stages.push("[share0][share1]blend=all_mode=lighten[screen]");
+    media("ffmpeg", ["-v", "error", "-filter_complex_threads", "1", ...shares.flatMap((s) => ["-i", s.rawPath]),
+      "-filter_complex", stages.join(";"), "-map", screenMap, "-t", "1.5", "-c:v", "ffv1", screenRef]);
+    const programRef = join(dir, "program-reference.mkv");
+    const visible = intervals.map(([start, end]) => `between(t,${start},${end})`).join("+");
+    media("ffmpeg", ["-v", "error", "-filter_complex_threads", "1", "-i", grid!, "-i", screenRef, "-i", host!,
+      "-filter_complex", `[2:v]scale=352:198:force_original_aspect_ratio=decrease,pad=352:198:(ow-iw)/2:(oh-ih)/2:color=0x202020,setsar=1[pip];` +
+        `[0:v][1:v]overlay=enable='${visible}'[stage];[stage][pip]overlay=x=1540:y=854:enable='${visible}'[program]`,
+      "-map", "[program]", "-c:v", "ffv1", programRef]);
+    const videos = direct.filter((file) => file.kind !== "audio");
+    for (const [i, reference] of [host!, guest!, screenRef, programRef].entries()) {
+      const video = videos[i]!;
+      const baseline = lumaSsim(conventional.find((file) => file.fileName === video.fileName)!.path, reference);
+      const candidate = lumaSsim(video.path, reference);
+      console.info("Screen-share SSIM", video.kind, { repeated, baseline, candidate });
+      expect(candidate, video.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
+    }
+    for (const file of direct.filter((file) => file.kind === "audio" || file.kind === "combined")) {
+      const candidate = audioStart(file.path);
+      const baseline = audioStart(conventional.find((output) => output.fileName === file.fileName)!.path);
+      console.info("Screen-share audio onset", file.kind, { baseline, candidate });
+      expect(Math.abs(candidate - baseline)).toBeLessThanOrEqual(0.020);
+    }
+
+    const crop = (path: string, frame: number, area: string, stat = "YAVG") => Number(
+      new RegExp(`${stat}=([\\d.]+)`).exec(media("ffmpeg", ["-v", "error", "-i", path, "-frames:v", "1",
+        "-vf", `select=eq(n\\,${frame}),crop=${area},signalstats,metadata=print:key=lavfi.signalstats.${stat}:file=-`,
+        "-an", "-f", "null", "-"]))?.[1],
+    );
+    const oldCombined = conventional.at(-1)!;
+    for (const [frame, scene, pip] of [[11, 16, 16], [12, 126, 43], [13, 126, 43], [26, 126, 43], [27, 16, 43], [28, 16, 16],
+      ...(repeated ? [[29, 16, 16], [30, 235, 43], [32, 235, 43], [33, 16, 43], [34, 16, 16]] : [])]) {
+      const baseline = [crop(oldCombined.path, frame!, "16:16:100:100"), crop(oldCombined.path, frame!, "16:16:1550:864")];
+      const candidate = [crop(combined.path, frame!, "16:16:100:100"), crop(combined.path, frame!, "16:16:1550:864")];
+      console.info("Share boundary frame", { repeated, frame, baseline, candidate });
+      for (const [i, target] of [scene!, pip!].entries()) {
+        expect(Math.abs(baseline[i]! - target)).toBeLessThan(4);
+        expect(Math.abs(candidate[i]! - baseline[i]!)).toBeLessThan(4);
+      }
+      expect(Math.abs(crop(screen.path, frame!, "16:16:100:100") - scene!)).toBeLessThan(4);
+    }
+    expect(crop(combined.path, 11, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
+    expect(crop(combined.path, 12, "110:50:4:755", "YMAX")).toBeLessThan(140);
+    expect(crop(combined.path, 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
+    if (repeated) {
+      shares[1]!.offsetMs = 1125;
+      expect(await canDirectCompose(tracks, opts)).toBe(false);
+    }
+  }, 60000);
+
   it.each([
     ["failure", "plain"], ["cancel", "plain"], ["failure", "labelled"], ["cancel", "labelled"],
-    ["failure", "reconnect"], ["cancel", "reconnect"],
+    ["failure", "reconnect"], ["cancel", "reconnect"], ["failure", "screen"], ["cancel", "screen"],
   ] as const)("cleans direct outputs on %s and only falls back on failure (%s)", async (mode, shape) => {
     const reconnect = shape === "reconnect";
-    const { dir, tracks, opts } = await (reconnect ? reconnectFixture() : fixture());
+    const screen = shape === "screen";
+    const { dir, tracks, opts } = await (reconnect ? reconnectFixture() : screen ? screenFixture() : fixture());
     const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
@@ -591,7 +690,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       opts.nameLabels = true;
       expect(await canDirectCompose(tracks, opts)).toBe(true);
     }
-    if (reconnect) expect(await canDirectCompose(tracks, opts)).toBe(true);
+    if (reconnect || screen) expect(await canDirectCompose(tracks, opts)).toBe(true);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const progress = vi.fn();
     const fallback = vi.fn();
@@ -606,7 +705,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         expect(scratch).toBeDefined();
         expect((await readdir(join(dir, scratch!))).sort()).toEqual([
           "combined.mp4", ...(shape === "labelled" ? ["label-0.txt", "label-1.txt"] : []),
-          "track-0.mp4", "track-1.wav", "track-2.mp4", ...(reconnect ? ["track-3.wav"] : []),
+          "track-0.mp4", "track-1.wav", "track-2.mp4", ...(reconnect ? ["track-3.wav"] : screen ? ["track-3.mp4"] : []),
         ]);
         expect.soft(progress.mock.calls.some(([event]) => event.done > 0 && event.done < event.total)).toBe(true);
       }
@@ -625,9 +724,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         const outputs = await result;
         expect(outputs.map((output) => output.fileName))
           .toEqual(["Host - video.mp4", "Host - audio.wav", "Guest - video.mp4",
-            ...(reconnect ? ["Guest - audio.wav"] : []), "Combined.mp4"]);
+            ...(reconnect ? ["Guest - audio.wav"] : screen ? ["Host - screen.mp4"] : []), "Combined.mp4"]);
+        if (screen) expect(outputs.find((output) => output.kind === "screen")!.intervals).toEqual([[0.5, 1.125]]);
         for (const output of outputs) expect(inspect(output.path).duration).toBe(1.5);
-        expect(commands).toHaveLength(reconnect ? 11 : 5);
+        expect(commands).toHaveLength(reconnect ? 11 : screen ? 7 : 5);
         const event = {
           event: "direct_composition_fallback", reason: expect.stringMatching(/^Direct composition failed:.*exited with 42$/),
           ffmpegExitCode: 42, elapsedMs: expect.any(Number),
@@ -648,7 +748,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       const graph = commands[0]![commands[0]!.indexOf("-filter_complex") + 1]!;
       expect(graph.match(/drawtext=/g) ?? []).toHaveLength(shape === "labelled" ? 2 : 0);
       const paths = commands[0]!.filter((arg) => arg.startsWith(join(dir, "direct-")));
-      expect(paths).toHaveLength(reconnect ? 5 : 4);
+      expect(paths).toHaveLength(reconnect || screen ? 5 : 4);
       for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
       expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
       expect(await readFile(prior, "utf8")).toBe("previous export");
