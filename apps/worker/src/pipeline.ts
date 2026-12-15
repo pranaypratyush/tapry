@@ -732,7 +732,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const height = videoTier(opts.videoQuality).height;
   const participants = [...new Set(tracks.map((track) => track.participantId))];
   const tiles = gridLayout(participants.length);
-  const filters = [`color=c=black:s=1920x1080:r=${fps}:d=${duration}[base]`];
+  const filters: string[] = [];
   const voices: string[] = [];
   const mappings: string[] = [];
   const outputs: OutputFile[] = [];
@@ -751,16 +751,16 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         filters.push(`[${i}:v]${aligned},scale=-2:${height},format=yuv420p,trim=duration=${duration},split[v${i}][tile${i}]`,
           `[tile${i}]${gridTile(tiles[tileIndex]!)}[t${tileIndex}]`);
         mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(height, "libx264"),
-          "-threads:v", "4", "-r", fps, "-movflags", "+faststart", path);
+          "-threads:v", "6", "-r", fps, "-movflags", "+faststart", path);
       }
       outputs.push({ kind: recipe.kind, path, participantId: recipe.participantId, trackId: track.trackId,
         fileName: recipe.fileName, contentType: recipe.contentType, durationMs: null });
     }
-    let canvas = "base";
-    for (const [i, tile] of tiles.entries()) {
-      filters.push(`[${canvas}][t${i}]overlay=x=${tile.x}:y=${tile.y}:shortest=0[c${i}]`);
-      canvas = `c${i}`;
-    }
+    const { x, y } = tiles[0]!;
+    const layout = tiles.map((tile) => `${tile.x - x}_${tile.y - y}`).join("|");
+    const stack = tiles.length === 1 ? "[t0]null" :
+      `${tiles.map((_, i) => `[t${i}]`).join("")}xstack=inputs=${tiles.length}:layout=${layout}:fill=black`;
+    filters.push(`${stack},pad=1920:1080:${x}:${y}:black[canvas]`);
     if (voices.length) {
       filters.push(voices.length === 1 ? `${voices[0]}anull[a]` :
         `${voices.join("")}amix=inputs=${voices.length}:normalize=0:dropout_transition=0[a]`);
@@ -772,10 +772,12 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     progress();
     await run(opts.ffmpeg, [
       "-y", "-hide_banner", "-nostdin", "-filter_complex_threads", "1",
-      ...tracks.flatMap((track) => [...RAW_INPUT_FLAGS, "-i", track.rawPath]),
+      ...tracks.flatMap((track) => [
+        ...RAW_INPUT_FLAGS, ...(track.kind === "video" ? ["-threads", "4"] : []), "-i", track.rawPath,
+      ]),
       "-filter_complex", filters.join(";"), ...mappings,
-      "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
-      "-t", duration, ...h264Args("libx264", 23), "-threads:v", "4", "-r", fps,
+      "-map", "[canvas]", ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
+      "-t", duration, ...h264Args("libx264", 23), "-threads:v", "6", "-r", fps,
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
     ], {
       timeoutMs: opts.timeoutMs ?? Math.max(120_000, opts.durationMs * 10),

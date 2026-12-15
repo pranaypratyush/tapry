@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -187,7 +187,13 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const [command] = await argv(trace);
     expect(await argv(trace)).toHaveLength(1);
     expect(command!.flatMap((arg, i) => arg === "-i" ? [command![i + 1]] : [])).toEqual(tracks.map((track) => track.rawPath));
-    expect(command![command!.indexOf("-filter_complex") + 1]).toMatch(/split\[.*asplit\[/);
+    const graph = command![command!.indexOf("-filter_complex") + 1];
+    expect(graph).toMatch(/split\[.*asplit\[/);
+    expect.soft(graph).toContain("xstack=inputs=2:layout=0_0|960_0:fill=black,pad=1920:1080:0:270:black[canvas]");
+    expect.soft(graph).not.toContain("overlay=");
+    const decoderThreads = command!.flatMap((arg, i) => arg === "-threads" ? [command!.slice(i + 1, i + 4)] : []);
+    expect.soft(decoderThreads).toEqual(tracks.filter((track) => track.kind === "video").map((track) => ["4", "-i", track.rawPath]));
+    expect.soft(command!.flatMap((arg, i) => arg === "-threads:v" ? [command![i + 1]] : [])).toEqual(["6", "6", "6"]);
     expect(direct.map((file) => file.fileName)).toEqual(conventional.map((file) => file.fileName));
     const metadata = direct.map((file) => inspect(file.path));
     for (const [i, file] of direct.entries()) {
@@ -219,6 +225,34 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     console.info("Direct output metadata", JSON.stringify(metadata),
       "direct/reference combined audio start seconds", starts, "WAV", wavStarts);
   }, 45000);
+
+  it.each([
+    [1, "[t0]null,pad=1920:1080:0:0:black[canvas]"],
+    [3, "xstack=inputs=3:layout=0_0|960_0|0_540:fill=black,pad=1920:1080:0:0:black[canvas]"],
+  ])("composes a %i-camera grid at the expected positions", async (count, tileGraph) => {
+    const { dir, tracks, opts } = await fixture();
+    const inputs = tracks.slice(0, 2);
+    if (count === 3) {
+      const camera = tracks[2]!;
+      const rawPath = join(dir, "third.webm");
+      await copyFile(camera.rawPath, rawPath);
+      inputs.push(camera, { ...camera, rawPath, trackId: "third", participantId: "c", participantName: "Third" });
+    }
+    const { executable, trace } = await wrapper(dir, "normal");
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const outputs = await renderRecording(inputs, { ...opts, ffmpeg: executable });
+    const commands = await argv(trace);
+    expect(commands).toHaveLength(1);
+    const [command] = commands;
+    expect.soft(command![command!.indexOf("-filter_complex") + 1]).toContain(tileGraph);
+    const combined = outputs.at(-1)!;
+    expect(combined.kind).toBe("combined");
+    expect(inspect(combined.path)).toMatchObject({ duration: 1.5, size: [1920, 1080], frames: [36, expect.any(Number)] });
+    if (count === 3) {
+      expect(measurements(["-i", combined.path, "-frames:v", "1", "-vf",
+        "crop=64:64:1440:810,signalstats,metadata=print", "-an", "-f", "null", "-"])).toMatch(/lavfi\.signalstats\.YAVG=16\b/);
+    }
+  }, 25000);
 
   it("publishes the same files as conventional with recoverable packet damage", async () => {
     const { dir, tracks, opts } = await fixture();
