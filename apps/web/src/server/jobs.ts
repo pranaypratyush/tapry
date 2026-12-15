@@ -779,7 +779,7 @@ export class JobRunner {
          FROM deferred_guest_video_work w JOIN recordings r ON r.id = w.recording_id
          WHERE (w.state = 'running' AND coalesce(w.locked_until, '-infinity') <= clock_timestamp())
             OR (w.state = 'queued' AND w.run_after <= now())
-            OR (w.state IN ('stale', 'failed', 'done') AND w.staged_key IS NOT NULL AND w.run_after <= now()
+            OR (w.state IN ('stale', 'failed', 'done', 'cancelled') AND w.staged_key IS NOT NULL AND w.run_after <= now()
                 AND coalesce(w.locked_until, '-infinity') <= clock_timestamp())
          ORDER BY w.run_after LIMIT 1 FOR UPDATE OF r, w SKIP LOCKED`,
       );
@@ -914,6 +914,11 @@ export class JobRunner {
         }
       } finally {
         if (interrupted) await this.releaseDeferredAttempt(job, true);
+        await this.db.query(
+          `UPDATE deferred_guest_video_work SET locked_until = NULL
+           WHERE ${DEFERRED_WORK_KEY} AND state = 'cancelled' AND attempts = $4 AND claimed_at = $5::timestamptz`,
+          key,
+        );
       }
     }
     return true;
@@ -955,7 +960,7 @@ export class JobRunner {
       const retired = await tx.query<Pick<DeferredGuestVideoJob, "id" | "expected_revision" | "guest_id"> & { staged_key: string }>(
         `SELECT w.recording_id AS id, w.expected_revision, w.guest_id, w.staged_key
          FROM recordings r JOIN deferred_guest_video_work w ON w.recording_id = r.id
-         WHERE w.state IN ('stale', 'failed', 'done') AND w.staged_key IS NOT NULL
+         WHERE w.state IN ('stale', 'failed', 'done', 'cancelled') AND w.staged_key IS NOT NULL
            AND coalesce(w.locked_until, '-infinity') <= clock_timestamp()
          ORDER BY w.run_after LIMIT 50 FOR UPDATE OF r, w SKIP LOCKED`,
       );
@@ -1076,7 +1081,7 @@ export class JobRunner {
                  OR EXISTS (
                    SELECT 1 FROM deferred_guest_video_work w WHERE w.recording_id = r.id
                      AND (($2::boolean AND w.state IN ('queued', 'running'))
-                       OR (w.state = 'running' AND w.locked_until > clock_timestamp()))
+                       OR (w.state IN ('running', 'cancelled') AND w.locked_until > clock_timestamp()))
                  )) AS busy
          FROM recordings r WHERE r.id = $1`,
         [job.recording_id, this.opts.deferredGuestVideo ?? false],

@@ -252,6 +252,14 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   Originals are also kept after a refused or failed processing attempt, or when newer uploads
   are not yet in the files. Retention resumes after successful processing; deleting the whole
   recording also removes them. The originals are the best-quality copies: keep them if you edit from the raw video.
+- **When guest video generation expires**. With combined-first exports, hosts can make or retry a
+  guest video while the original uploads are available. The recording page shows when the originals
+  become eligible for removal under `RAW_RETENTION_DAYS`. Actual removal waits for active work and
+  successful verification of the published outputs. Immediate raw purge disables combined-first.
+  Once the originals are removed, published guest videos can still be downloaded until the host
+  deletes them or the recording expires. **Cancel** stops pending guest work. **Delete** removes
+  that guest video from downloads and ZIPs and schedules storage cleanup. To make it again, the
+  current revision must still have its original uploads.
 - **Rolling back combined-first exports:** If the deployment enabled `DEFERRED_GUEST_VIDEO`,
   set it to `false` in the web and worker environments, then recreate or restart those services
   with the updated environment. Published revisions keep their current files. Guest video controls
