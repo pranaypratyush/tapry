@@ -452,7 +452,7 @@ process.exit(spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" }).st
         expect(lines[0]).not.toContain("\n");
         expect(JSON.parse(lines[0]!)).toEqual({
           event: "direct_composition_fallback", recordingId: t.recordingId,
-          ffmpegExitCode: 42, reason: expect.stringContaining("exited with 42"), elapsedMs: expect.any(Number),
+          ffmpegExitCode: 42, reason: expect.stringMatching(/^Direct composition failed:.*exited with 42$/), elapsedMs: expect.any(Number),
         });
       } finally {
         warning.mockRestore();

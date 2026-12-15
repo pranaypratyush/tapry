@@ -7,6 +7,7 @@ export {
   gridLayout,
   renderRecording,
   videoLookFilters,
+  type DirectCompositionFallback,
   type FilterFailure,
   type MaskInput,
   type OutputFile,

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { availableParallelism } from "node:os";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
 import { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run, throwIfCancelled } from "./ffmpeg.js";
@@ -108,6 +109,13 @@ export interface FilterFailure {
   kind: "audio" | "video";
 }
 
+export interface DirectCompositionFallback {
+  event: "direct_composition_fallback";
+  reason: string;
+  ffmpegExitCode: number | null;
+  elapsedMs: number;
+}
+
 export interface PipelineOptions {
   /** A track was left out and the rest rendered without it. */
   onSkipped?: (skipped: SkippedTrack) => void;
@@ -130,6 +138,10 @@ export interface PipelineOptions {
   videoHwaccel?: "none" | "cuda";
   /** Encoder used for the completed video files. Omitted for audio-only output. */
   onVideoEncoder?: (result: VideoEncoderResult) => void;
+  /** One event when a failed direct attempt is about to retry conventionally. */
+  onDirectCompositionFallback?: (event: DirectCompositionFallback) => void;
+  /** Override the logical CPU budget used by the direct graph. */
+  availableParallelism?: () => number;
   /** Frames a second of every video file. Left out: 30. */
   frameRate?: FrameRate;
   /** Per ffmpeg invocation. Default: 10× real time, at least 2 minutes. */
@@ -761,6 +773,9 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const duration = sec(opts.durationMs);
   const fps = rate(opts);
   const height = videoTier(opts.videoQuality).height;
+  const cpuFraction = Math.min(16, (opts.availableParallelism ?? availableParallelism)()) / 16;
+  const decodeThreads = String(Math.max(1, Math.floor(4 * cpuFraction)));
+  const encodeThreads = String(Math.max(1, Math.floor(6 * cpuFraction)));
   const participants = [...new Set(tracks.map((track) => track.participantId))];
   const tiles = gridLayout(participants.length);
   const filters: string[] = [];
@@ -797,7 +812,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
         filters.push(`${source}${normalized}trim=duration=${duration},split[v${i}][tile${i}]`,
           `[tile${i}]${gridTile(tile, label)}[t${tileIndex}]`);
         mappings.push("-map", `[v${i}]`, "-t", duration, ...cappedVideo(height, "libx264"),
-          "-threads:v", "6", "-r", fps, "-movflags", "+faststart", path);
+          "-threads:v", encodeThreads, "-r", fps, "-movflags", "+faststart", path);
       }
       outputs.push({ kind: recipe.kind, path, participantId: recipe.participantId, trackId: track.trackId,
         fileName: recipe.fileName, contentType: recipe.contentType, durationMs: null });
@@ -818,14 +833,15 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     progress();
     await run(opts.ffmpeg, [
       "-y", "-hide_banner", "-nostdin", "-filter_complex_threads", "1",
-      // A bad reconnect source must leave the skip decision to the conventional renderer.
+      // Truncated packets can exit 0 at the default error rate. Strict decoding and the
+      // empty-stream guard leave both damage concealment and skips to conventional rendering.
       ...(reconnect ? ["-xerror", "-abort_on", "empty_output_stream"] : []),
       ...tracks.flatMap((track) => [
-        ...RAW_INPUT_FLAGS, ...(track.kind === "video" ? ["-threads", "4"] : []), "-i", track.rawPath,
+        ...RAW_INPUT_FLAGS, ...(track.kind === "video" ? ["-threads", decodeThreads] : []), "-i", track.rawPath,
       ]),
       "-filter_complex", filters.join(";"), ...mappings,
       "-map", "[canvas]", ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
-      "-t", duration, ...h264Args("libx264", 23), "-threads:v", "6", "-r", fps,
+      "-t", duration, ...h264Args("libx264", 23), "-threads:v", encodeThreads, "-r", fps,
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
       ...(checks.length ? [...checks, "-f", "null", "-"] : []),
     ], {
@@ -865,13 +881,20 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
   const requested = opts.videoEncoder ?? "libx264";
   let conventionalOpts = opts;
   if (await canDirectCompose(tracks, opts)) {
+    const startedAt = performance.now();
     let outputs: OutputFile[] | undefined;
     try {
       outputs = await renderDirect(tracks, opts);
     } catch (err) {
       if (!(err instanceof FfmpegError)) throw err;
       throwIfCancelled();
-      console.warn(`Direct composition failed; retrying with conventional rendering: ${err.message}`);
+      const event: DirectCompositionFallback = {
+        // Keep the reason prefix recognized by the qualification runner's warning classifier.
+        event: "direct_composition_fallback", reason: `Direct composition failed: ${err.message}`,
+        ffmpegExitCode: err.exitCode, elapsedMs: Math.round(performance.now() - startedAt),
+      };
+      if (opts.onDirectCompositionFallback) opts.onDirectCompositionFallback(event);
+      else console.warn(JSON.stringify(event));
       conventionalOpts = { ...opts, workDir: await mkdtemp(join(opts.workDir, "conventional-")) };
     }
     if (outputs) {
@@ -985,6 +1008,13 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       skip(first, err);
       continue;
     }
+    const durationMs = await probeDurationMs(opts.ffprobe, path);
+    // Some decoders exit successfully with a finalized MP4 that contains no packets.
+    if (first.kind === "video" && !durationMs && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
+      skip(first, new FfmpegError("Camera render contains no video stream", ""));
+      await rm(path, { force: true });
+      continue;
+    }
     const output: OutputFile = {
       kind: first.kind,
       trackId: first.trackId,
@@ -992,7 +1022,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       path,
       fileName: recipe.fileName,
       contentType: recipe.contentType,
-      durationMs: await probeDurationMs(opts.ffprobe, path),
+      durationMs,
       ...(isScreen && { intervals: pieces.map((p): [number, number] => [Math.max(0, p.offsetMs) / 1000, Math.min(opts.durationMs, p.endOffsetMs ?? opts.durationMs) / 1000]).filter(([a, b]) => b > a) }),
     };
     const files = [output];

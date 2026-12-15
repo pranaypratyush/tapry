@@ -535,7 +535,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(onSkipped).toHaveBeenCalledWith(expect.objectContaining({ trackId: "cam" }));
     const command = (await argv(trace))[0]!;
     const unchecked = await replay(dir, command, ["-xerror", "-abort_on", "empty_output_stream"]);
-    expect(unchecked.status, unchecked.stderr).toBe(0);
+    expect(unchecked.error).toBeUndefined();
+    expect(unchecked.status).not.toBeNull();
     expect(inspect(join(dir, "replay", "track-0.mp4")).streams).toEqual([]);
     expect(fallback).toHaveBeenCalledTimes(1);
     expect(fallback.mock.calls[0]![0].ffmpegExitCode).toBeGreaterThan(0);
@@ -628,7 +629,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         for (const output of outputs) expect(inspect(output.path).duration).toBe(1.5);
         expect(commands).toHaveLength(reconnect ? 11 : 5);
         const event = {
-          event: "direct_composition_fallback", reason: expect.stringContaining("exited with 42"),
+          event: "direct_composition_fallback", reason: expect.stringMatching(/^Direct composition failed:.*exited with 42$/),
           ffmpegExitCode: 42, elapsedMs: expect.any(Number),
         };
         if (shape === "labelled") {

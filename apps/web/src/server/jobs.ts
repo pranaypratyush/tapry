@@ -1830,6 +1830,7 @@ export class JobRunner {
       onVideoEncoder: ({ requested, actual, fallback }) => {
         if (requested !== "libx264") console.info(`[worker] ${rec.id}: video encoder ${actual}${fallback ? ` (${fallback})` : ""}`);
       },
+      onDirectCompositionFallback: (event) => console.warn(JSON.stringify({ ...event, recordingId: rec.id })),
       workDir: join(work, "out"),
       durationMs: Math.max(1000, (rec.stopped_at ?? lastEnd) - rec.started_at),
       videoQuality: settings.videoQuality,

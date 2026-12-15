@@ -164,13 +164,20 @@ the conventional lighten blend. A shortened single camera holds its final frame.
 Camera names can be drawn on the combined tiles with the usual font and FFmpeg's
 `drawtext` support. Guest videos stay label-free.
 
+Thread limits use the worker process's available logical CPUs, capped at 16.
+Per video input, the decoder uses `max(1, floor(4 × CPUs / 16))` threads. Each
+x264 output uses `max(1, floor(6 × CPUs / 16))`. Hosts with 16 or more available
+CPUs keep four decoder and six encoder threads respectively.
+
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
 This includes larger input sets, audio-only participants, screen shares, effects
 and masks, speaker layout, logos, levelled or FLAC audio, guest-only exports, 4K
 and hardware decoding or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
 retries conventionally. The conventional renderer decides which unreadable pieces
-to skip. Cancellation cleans up and ends the render attempt.
+to skip. The worker logs a `direct_composition_fallback` JSON line with the reason,
+exit code when available, and elapsed milliseconds through direct cleanup.
+Cancellation cleans up and ends the render attempt.
 
 ## Using your own S3 (R2, AWS, Backblaze…)
 

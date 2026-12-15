@@ -6,6 +6,7 @@ export class FfmpegError extends Error {
   constructor(
     message: string,
     readonly stderrTail: string,
+    readonly exitCode: number | null = null,
   ) {
     super(message);
   }
@@ -178,10 +179,10 @@ export function run(
       // Killed because the work was cancelled: said as that, so nothing treats it as a bad file.
       if (cancel?.aborted) return rejectAfterCleanup(new CancelledError());
       if (childError) return rejectAfterCleanup(childError);
-      if (failure) return rejectAfterCleanup(new FfmpegError(failure, stderr.slice(-2000)));
+      if (failure) return rejectAfterCleanup(new FfmpegError(failure, stderr.slice(-2000), code));
       if (code === 0) {
         if (!settled) { settled = true; resolve(opts.stderr ? stderr : stdout); }
-      } else rejectAfterCleanup(new FfmpegError(`${bin} exited with ${signal ?? code}`, stderr.slice(-2000)));
+      } else rejectAfterCleanup(new FfmpegError(`${bin} exited with ${signal ?? code}`, stderr.slice(-2000), code));
     });
   });
 }
