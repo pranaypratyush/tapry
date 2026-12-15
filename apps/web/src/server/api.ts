@@ -247,6 +247,8 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     manageDeferredGuestVideo: asUser(async (svc, user, req, params) => {
       const change = await parseBody(req, deferredGuestVideoAction);
       await svc.processing.manageDeferredGuestVideo(user, params.studioId!, params.recordingId!, change.revision, params.guestId!, change);
+      const target = await svc.activity.describe(user, params);
+      await svc.activity.record(user, change.action === "cancel" ? "Cancelled a guest video" : "Deleted a guest video", target);
       return new Response(null, { status: 204 });
     }, { enabled: (svc) => svc.deferredGuestVideo }),
     /** Stop making this recording's files or transcript. The uploads stay; it can be processed again. */

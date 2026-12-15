@@ -29,6 +29,7 @@ const statusLabel = {
   failed: "Failed",
   stale: "Superseded",
   cancelled: "Cancelled",
+  stopping: "Stopping…",
 } satisfies Record<DeferredGuestVideoSummary["state"], string>;
 
 export function GuestVideoRows({
@@ -56,7 +57,7 @@ export function GuestVideoRows({
           <li key={guest.guestId} className="flex flex-wrap items-center justify-between gap-2 border-t border-divider py-2.5">
             <span className="min-w-0 break-words text-sm">{guest.name}</span>
             <span className="flex items-center gap-2 text-sm text-muted">
-              <span role="status">{statusLabel[guest.state]}</span>
+              <span role="status">{rawDeleted && guest.state === "available" ? "Not available" : statusLabel[guest.state]}</span>
               {guest.outputId && (
                 <a className="underline underline-offset-3" href={outputUrl(studioId, recordingId, guest.outputId)} aria-label={`Download video for ${guest.name}`}>
                   Download
@@ -69,11 +70,11 @@ export function GuestVideoRows({
                 </Button>
               )}
               {guest.outputId && (
-                <Button variant="secondary" size="sm" disabled={busy} aria-label={`Delete video for ${guest.name}`}
+                <Button variant="danger" size="sm" disabled={busy} aria-label={`Delete video for ${guest.name}`}
                   onClick={() => {
                     const question = rawDeleted
-                      ? "Delete this video? The original uploads were removed, so it can't be made again."
-                      : "Delete this guest video?";
+                      ? `Delete the video for ${guest.name}? The original uploads were removed, so it can't be made again.`
+                      : `Delete the video for ${guest.name}?`;
                     if (confirm(question)) onManage(guest.guestId, { action: "delete", outputId: guest.outputId! });
                   }}>
                   Delete

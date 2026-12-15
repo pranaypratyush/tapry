@@ -267,6 +267,14 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   combined-first revisions with deferred guest videos. To get the full exports, use **Process
   again** while the original uploads are still available. Once purged, the server cannot regenerate
   those files.
+  When rolling back to binaries that predate guest-video cancellation, stop web and worker services
+  before running this SQL. Older binaries treat cancelled work as terminal. Reset those rows so
+  hosts can retry after re-enabling the feature, provided the original uploads are still available.
+
+  ```sql
+  UPDATE deferred_guest_video_work SET state = 'failed', locked_until = NULL WHERE state = 'cancelled';
+  ```
+
 - **Processing recovery:** if a worker loses its lock, another can pick up the job. Processing,
   transcription, notes, and clips are marked failed once the lock expires at the attempt limit
   (three attempts by default). Hosts can try processing again from the original uploads.

@@ -40,7 +40,7 @@ export interface QueuedExportRecipe {
 export interface DeferredGuestVideoSummary {
   guestId: string;
   name: string;
-  state: "available" | "queued" | "running" | "ready" | "failed" | "stale" | "cancelled";
+  state: "available" | "queued" | "running" | "ready" | "failed" | "stale" | "cancelled" | "stopping";
   outputId?: string;
 }
 
@@ -521,9 +521,11 @@ export class ProcessingService {
           r.published_guest_video_recipe.deferredGuestIds?.length).map((r) => r.id)
       : [];
     const deferredWork = deferredIds.length ? await this.db.query<{
-      recording_id: string; expected_revision: number; guest_id: string; state: DeferredGuestVideoWork["state"];
+      recording_id: string; expected_revision: number; guest_id: string; state: DeferredGuestVideoWork["state"]; stopping: boolean | null;
     }>(
-      "SELECT recording_id, expected_revision, guest_id, state FROM deferred_guest_video_work WHERE recording_id = ANY($1::text[])",
+      `SELECT recording_id, expected_revision, guest_id, state,
+              state = 'cancelled' AND locked_until > clock_timestamp() AS stopping
+       FROM deferred_guest_video_work WHERE recording_id = ANY($1::text[])`,
       [deferredIds],
     ) : [];
     return rows.map((r) => ({
@@ -559,10 +561,10 @@ export class ProcessingService {
           .filter((p) => p.recording_id === r.id && r.published_guest_video_recipe!.deferredGuestIds!.includes(p.participant_id))
           .map((p): DeferredGuestVideoSummary => {
             const output = outputs.find((o) => o.recording_id === r.id && o.participant_id === p.participant_id && o.kind === "video");
-            const state = deferredWork.find((w) => w.recording_id === r.id && w.expected_revision === r.revision && w.guest_id === p.participant_id)?.state;
+            const work = deferredWork.find((w) => w.recording_id === r.id && w.expected_revision === r.revision && w.guest_id === p.participant_id);
             return {
               guestId: p.participant_id, name: p.display_name,
-              state: output ? "ready" : state === "done" ? "stale" : state ?? "available",
+              state: output ? "ready" : work?.stopping ? "stopping" : work?.state === "done" ? "stale" : work?.state ?? "available",
               ...(output && { outputId: output.id }),
             };
           }),

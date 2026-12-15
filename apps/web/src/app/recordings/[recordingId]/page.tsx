@@ -146,7 +146,7 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
         )}
 
         <DeferredGuestVideos studioId={r.studioId} recording={r} policy={guestVideoPolicy(services, user)} />
-        <RefreshWhile active={r.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running") ?? false} />
+        <RefreshWhile active={r.deferredGuestVideos?.some((guest) => guest.state === "queued" || guest.state === "running" || guest.state === "stopping") ?? false} />
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))] items-start gap-4">
           <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] py-1">
