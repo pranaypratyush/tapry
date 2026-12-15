@@ -892,6 +892,34 @@ async function directCameraPicture(
   return `[${prefix}v]`;
 }
 
+class FilterScriptStorageError extends FfmpegError {}
+
+async function filterScriptProbe(ffmpeg: string, args: string[]): Promise<string> {
+  try { return await run(ffmpeg, args, { timeoutMs: 10_000, maxOutputBytes: 1_000_000 }); }
+  catch (err) {
+    if (err instanceof FfmpegError && isStorageFailure(err)) throw new FilterScriptStorageError(err.message, err.stderrTail, err.exitCode);
+    throw err;
+  }
+}
+
+async function complexFilterArgs(graph: string, ffmpeg: string, workDir: string): Promise<string[]> {
+  if (Buffer.byteLength(graph) <= 100_000) return ["-filter_complex", graph];
+  const script = join(workDir, "combined-filter.txt");
+  await writeFile(script, graph);
+  let legacy: string | undefined;
+  try {
+    const help = await filterScriptProbe(ffmpeg, ["-hide_banner", "-h", "long"]);
+    legacy = help.match(/^\s*-filter_complex_script\b[^\n]*/m)?.[0];
+  } catch (err) {
+    if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
+  }
+  if (legacy) return [!/deprecated/i.test(legacy) ? "-filter_complex_script" : "-/filter_complex", script];
+  const version = await filterScriptProbe(ffmpeg, ["-version"]);
+  const major = version.match(/ffmpeg version\s+n?(\d+)/i)?.[1];
+  if (!major) throw new Error("Cannot determine FFmpeg version for filter script");
+  return [Number(major) < 7 ? "-filter_complex_script" : "-/filter_complex", script];
+}
+
 async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promise<OutputFile[]> {
   const workDir = await mkdtemp(join(opts.workDir, "direct-"));
   const duration = sec(opts.durationMs);
@@ -1025,7 +1053,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           [...RAW_INPUT_FLAGS, ...(recipe.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath];
       }),
       ...maskInputs.flatMap((path) => [...RAW_INPUT_FLAGS, "-threads", decodeThreads, "-i", path]),
-      "-filter_complex", filters.join(";"), ...mappings,
+      ...await complexFilterArgs(filters.join(";"), opts.ffmpeg, workDir), ...mappings,
       "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, ...h264Args("libx264", 23), "-threads:v", encodeThreads, "-r", fps,
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
@@ -1074,7 +1102,7 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
     try {
       outputs = await renderDirect(tracks, opts);
     } catch (err) {
-      if (!(err instanceof FfmpegError)) throw err;
+      if (!(err instanceof FfmpegError) || err instanceof FilterScriptStorageError) throw err;
       throwIfCancelled();
       const event: DirectCompositionFallback = {
         // Keep the reason prefix recognized by the qualification runner's warning classifier.
@@ -1822,17 +1850,7 @@ async function renderCombined(
 
   const path = join(opts.workDir, "combined.mp4");
   const prefix = ["-y", "-hide_banner", "-nostdin"];
-  const graph = filters.join(";");
-  let filterArgs = ["-filter_complex", graph];
-  // Linux limits each argument to 128 KiB even when the total command is much smaller.
-  if (Buffer.byteLength(graph) > 100_000) {
-    const script = join(opts.workDir, "combined-filter.txt");
-    await writeFile(script, graph);
-    const help = await run(opts.ffmpeg, ["-hide_banner", "-h", "long"], { timeoutMs: 10_000, maxOutputBytes: 1_000_000 });
-    const legacy = help.match(/^\s*-filter_complex_script\b[^\n]*/m)?.[0];
-    // FFmpeg 5.1 needs the legacy option; newer versions deprecate and remove it.
-    filterArgs = [legacy && !/deprecated/i.test(legacy) ? "-filter_complex_script" : "-/filter_complex", script];
-  }
+  const filterArgs = await complexFilterArgs(filters.join(";"), opts.ffmpeg, opts.workDir);
   const compositeArgs = [
     ...prefix, ...args, ...filterArgs, "-map", `[${canvas}]`,
     ...(mixAudio ? ["-map", "[a]", ...AAC_ARGS] : []),

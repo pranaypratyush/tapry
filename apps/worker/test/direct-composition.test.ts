@@ -491,6 +491,48 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await readFile(prior, "utf8")).toBe("prior export");
   }, 35000);
 
+  it("reports an unusable mask once when direct rendering fails", async () => {
+    const { dir, tracks, opts } = await effectsFixture("blur");
+    tracks[0]!.mask!.rawPath = join(dir, "missing.webm");
+    const { executable } = await wrapper(dir, "failure");
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const failed = vi.fn(), fallback = vi.fn();
+    await renderRecording(tracks, { ...opts, ffmpeg: executable, onFilterFailed: failed, onDirectCompositionFallback: fallback });
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(failed).toHaveBeenCalledWith({ participantId: "a", name: "Host", kind: "video" });
+  }, 60000);
+
+  it("reports a missing timed blur mask once after direct rendering", async () => {
+    const { dir, tracks, opts } = await effectsFixture("timed blur");
+    tracks[0]!.masks![0]!.rawPath = join(dir, "missing.webm");
+    tracks[0]!.filterSpans = [{ fromMs: 0, toMs: null, filters: BLUR }];
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const failed = vi.fn(), fallback = vi.fn();
+    const files = await renderRecording(tracks, { ...opts, onFilterFailed: failed, onDirectCompositionFallback: fallback });
+    expect(files.at(-1)!.path).toContain("/direct-");
+    expect(fallback).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(failed).toHaveBeenCalledWith({ participantId: "a", name: "Host", kind: "video" });
+  }, 60000);
+
+  it("declines thirteen inputs including masks and screen effects", async () => {
+    const { dir, tracks, opts } = await fixture();
+    const camera = tracks[0]!;
+    const originals = await Promise.all(Array.from({ length: 11 }, async (_, i) => {
+      const rawPath = join(dir, `budget-${i}.webm`);
+      await copyFile(camera.rawPath, rawPath);
+      return { ...camera, trackId: `budget-${i}`, rawPath, ...(i < 2 ? { filters: BLUR, mask: { rawPath: join(dir, `mask-${i}.webm`), offsetMs: 0 } } : {}) };
+    }));
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    expect(await canDirectCompose(originals, opts)).toBe(false);
+    const screenPath = join(dir, "screen-only.webm");
+    await copyFile(camera.rawPath, screenPath);
+    const screen = { ...camera, kind: "screen" as const, trackId: "share", rawPath: screenPath, endOffsetMs: 1000 };
+    expect(await canDirectCompose([camera, { ...screen, filters: LOOK }], opts)).toBe(false);
+    expect(await canDirectCompose([camera, { ...screen, filters: BLUR, mask: { rawPath: join(dir, "screen-mask.webm"), offsetMs: 0 } }], opts)).toBe(false);
+  }, 30000);
+
   it.each(["plain", "labelled"] as const)("fans out each original once and preserves streams, timing and luma quality (%s)", async (shape) => {
     const labelled = shape === "labelled";
     const { dir, tracks, opts } = await fixture(labelled ? "80x90" : undefined);
@@ -956,6 +998,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     if (rejoin) {
       const mic = (files: OutputFile[]) => files.find((file) => file.kind === "audio" && file.participantId === "a")!.path;
       const staged = mic(direct);
+      expect((await readdir(dirname(staged))).filter((name) => name.includes(".part."))).toEqual([]);
       expect(await readFile(staged)).toEqual(await readFile(mic(conventional)));
       expect(commands.filter((args) => args.includes(staged))).toHaveLength(3); // Merge, detection, final mix.
       const merge = commands.find((args) => args.at(-1) === staged)!;

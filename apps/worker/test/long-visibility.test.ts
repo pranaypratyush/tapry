@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { CancelledError, withCancel } from "../src/ffmpeg.js";
 import { combinedOverlays } from "../src/combined-visibility.js";
 import { canDirectCompose, renderRecording, type TrackInput } from "../src/pipeline.js";
 import { detectSpeech, speakerShots, type Interval } from "../src/speaker.js";
@@ -33,7 +34,7 @@ const hasFfmpeg = (() => {
   } catch { return false; }
 })();
 
-async function fixture(legacyHelp = false) {
+async function fixture(legacyHelp: boolean | "deprecated" | "failed" | "missing" | "storage" | "cancel" = false) {
   const dir = await mkdtemp(join(tmpdir(), "tapry-long-visibility-"));
   dirs.push(dir);
   const tracks: TrackInput[] = [];
@@ -51,8 +52,18 @@ async function fixture(legacyHelp = false) {
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 require("node:fs").appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
-if (${legacyHelp} && args.includes("-h")) { process.stdout.write("-filter_complex_script filename read graph from file\\n"); process.exit(0); }
-if (${legacyHelp} && args.includes("-filter_complex_script")) args[args.indexOf("-filter_complex_script")] = "-/filter_complex";
+const helpMode = ${JSON.stringify(legacyHelp)};
+if (args.includes("-h") && helpMode === true) { process.stdout.write("-filter_complex_script filename read graph from file\\n"); process.exit(0); }
+if (args.includes("-h") && helpMode === "deprecated") { process.stdout.write("-filter_complex_script filename deprecated, use -/filter_complex instead\\n"); process.exit(0); }
+if (args.includes("-h") && (helpMode === "storage" || helpMode === "cancel")) {
+  require("node:fs").writeFileSync(${JSON.stringify(join(dir, "help-entered"))}, "ready");
+  if (helpMode === "storage") { process.stderr.write("No space left on device\\n"); process.exit(28); }
+  setInterval(() => {}, 1000); return;
+}
+if (args.includes("-h") && helpMode === "failed") process.exit(1);
+if (args.includes("-h") && helpMode === "missing") { process.stdout.write("no options\\n"); process.exit(0); }
+if (args.includes("-version") && (helpMode === "failed" || helpMode === "missing")) { process.stdout.write("ffmpeg version 5.1.9\\n"); process.exit(0); }
+if ((helpMode === true || helpMode === "failed" || helpMode === "missing") && args.includes("-filter_complex_script")) args[args.indexOf("-filter_complex_script")] = "-/filter_complex";
 for (let i = 0; i < args.length - 1; i++) if (args[i] === "-t") args[i + 1] = "5.25";
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 process.exit(result.status ?? 2);
@@ -144,7 +155,7 @@ it.skipIf(!hasFfmpeg)("renders a conventional screen and PiP with 101 intervals"
     graphBytes: Buffer.byteLength(command[command.indexOf("-filter_complex") + 1]!) }));
 }, 60000);
 
-it.skipIf(!hasFfmpeg).each([false, true])("renders a 6000-shot conventional speaker graph from a file (legacy help: %s)", async (legacyHelp) => {
+it.skipIf(!hasFfmpeg).each([false, true, "deprecated", "failed", "missing"] as const)("renders a 6000-shot conventional speaker graph from a file (legacy help: %s)", async (legacyHelp) => {
   const { dir, opts, tracks, commands } = await fixture(legacyHelp);
   const turns = 6000;
   const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
@@ -159,14 +170,77 @@ it.skipIf(!hasFfmpeg).each([false, true])("renders a 6000-shot conventional spea
   const command = calls.at(-1)!;
   const optionIndex = Math.max(command.indexOf("-filter_complex_script"), command.indexOf("-/filter_complex"));
   expect(optionIndex).toBeGreaterThan(-1);
-  expect(command[optionIndex]).toBe(legacyHelp ? "-filter_complex_script" : "-/filter_complex");
+  expect(command[optionIndex]).toBe(legacyHelp === true || legacyHelp === "failed" || legacyHelp === "missing" ? "-filter_complex_script" : "-/filter_complex");
   expect(command).not.toContain("-filter_complex");
   const scriptPath = command[optionIndex + 1]!;
   expect(scriptPath.startsWith(`${dir}/`)).toBe(true);
   const graph = await readFile(scriptPath, "utf8");
   expect(Buffer.byteLength(graph)).toBeGreaterThan(131071);
   expect((graph.match(/between\(t,/g) ?? [])).toHaveLength(turns);
+  if (legacyHelp === false && process.env.R6_F2_EVIDENCE) {
+    const evidence = process.env.R6_F2_EVIDENCE;
+    await mkdir(evidence, { recursive: true });
+    await copyFile(scriptPath, join(evidence, "combined-filter.txt"));
+    for (let i = 0; i < command.length - 1; i++) if (command[i] === "-i") {
+      const input = command[i + 1]!;
+      await copyFile(input, join(evidence, input.split("/").at(-1)!));
+    }
+    await writeFile(join(evidence, "argv.json"), JSON.stringify(command, null, 2));
+  }
   expect(luma(files.at(-1)!.path)([59, 60, 61, 119, 120, 121])).toEqual([71, 167, 167, 167, 167, 71]);
   await rm(dir, { recursive: true, force: true });
   await expect(readFile(scriptPath)).rejects.toMatchObject({ code: "ENOENT" });
 }, 120000);
+
+it.skipIf(!hasFfmpeg)("uses a script for an oversized direct graph", async () => {
+  const { opts, tracks, commands } = await fixture();
+  let mic = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => mic++ % 2 ? [[3, 6.25]] : [[0, 3]]);
+  const actual = await vi.importActual<typeof import("../src/combined-visibility.js")>("../src/combined-visibility.js");
+  vi.mocked(combinedOverlays).mockImplementationOnce((shots, sources, pip) => {
+    const overlays = actual.combinedOverlays(shots, sources, pip);
+    expect(overlays.length).toBeGreaterThan(0);
+    return overlays.map((overlay, index) => index ? overlay : { ...overlay, active: Array.from({ length: 6000 }, (_, i) => [i * 2.5, (i + 1) * 2.5] as const) });
+  });
+  vi.stubEnv("DIRECT_COMPOSITION", "true");
+  const fallback = vi.fn();
+  const files = await renderRecording(tracks, { ...opts, durationMs: 6250, combinedLayout: "speaker", onDirectCompositionFallback: fallback });
+  expect(fallback).not.toHaveBeenCalled();
+  expect(files.at(-1)!.path).toContain("/direct-");
+  const calls = await commands();
+  expect(calls.some((args) => args.includes("-/filter_complex"))).toBe(true);
+}, 120000);
+
+it.skipIf(!hasFfmpeg).each(["storage", "cancel"] as const)("propagates %s during long-graph capability detection", async (mode) => {
+  const { dir, opts, tracks } = await fixture(mode);
+  const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
+  for (let i = 0; i < 6000; i++) speech.get(i % 2 ? "b" : "a")!.push([i * 2.5, (i + 1) * 2.5]);
+  let mic = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => speech.get(mic++ % 2 ? "b" : "a")!);
+  vi.stubEnv("DIRECT_COMPOSITION", undefined);
+  const controller = new AbortController();
+  const settled = withCancel(controller.signal, () => renderRecording(tracks, { ...opts, durationMs: 15_000_000, combinedLayout: "speaker" })).catch((err: unknown) => err);
+  try {
+    await vi.waitFor(async () => expect(await readFile(join(dir, "help-entered"), "utf8")).toBe("ready"), { timeout: 15000 });
+  } finally { if (mode === "cancel") controller.abort(); }
+  const error = await settled;
+  if (mode === "cancel") expect(error).toBeInstanceOf(CancelledError);
+  else expect(error).toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
+}, 60000);
+
+it.skipIf(!hasFfmpeg)("propagates storage failure during direct graph script detection", async () => {
+  const { opts, tracks } = await fixture("storage");
+  let mic = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => mic++ % 2 ? [[3, 6.25]] : [[0, 3]]);
+  const actual = await vi.importActual<typeof import("../src/combined-visibility.js")>("../src/combined-visibility.js");
+  vi.mocked(combinedOverlays).mockImplementationOnce((shots, sources, pip) => {
+    const overlays = actual.combinedOverlays(shots, sources, pip);
+    expect(overlays.length).toBeGreaterThan(0);
+    return overlays.map((overlay, index) => index ? overlay : { ...overlay, active: Array.from({ length: 6000 }, (_, i) => [i * 2.5, (i + 1) * 2.5] as const) });
+  });
+  vi.stubEnv("DIRECT_COMPOSITION", "true");
+  const fallback = vi.fn();
+  await expect(renderRecording(tracks, { ...opts, durationMs: 6250, combinedLayout: "speaker", onDirectCompositionFallback: fallback }))
+    .rejects.toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
+  expect(fallback).not.toHaveBeenCalled();
+}, 60000);

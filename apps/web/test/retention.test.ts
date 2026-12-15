@@ -120,6 +120,42 @@ describe("raw upload retention", () => {
     ]);
   });
 
+  it("preserves committed output objects when publication returns an ambiguous error", async () => {
+    await uploadTrack(["original"]);
+    await processed("present", false);
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+    vi.mocked(renderRecording).mockImplementation(async ([track], opts) => {
+      const path = join(opts.workDir, "render.wav");
+      await mkdir(opts.workDir, { recursive: true });
+      await writeFile(path, "new rendered data");
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+    const transaction = t.db.transaction.bind(t.db);
+    const query = t.db.query.bind(t.db);
+    let publishing = false, ambiguous = false;
+    const spy = vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction(async (tx) => {
+      const txQuery = tx.query.bind(tx);
+      tx.query = ((sql: string, ...args: unknown[]) => {
+        if (sql.includes("DELETE FROM outputs WHERE recording_id")) publishing = true;
+        return txQuery(sql, ...args as [unknown[]]);
+      }) as typeof tx.query;
+      return fn(tx);
+    }).then((value) => { if (publishing && !ambiguous) { ambiguous = true; throw new Error("commit reply lost"); } return value; }));
+    const querySpy = vi.spyOn(t.db, "query").mockImplementation(((sql: string, ...args: unknown[]) => {
+      if (ambiguous && sql.includes("SELECT 1 FROM outputs WHERE recording_id")) return Promise.resolve([]);
+      return query(sql, ...args as [unknown[]]);
+    }) as typeof t.db.query);
+    await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+    spy.mockRestore(); querySpy.mockRestore();
+    expect(ambiguous).toBe(true);
+    const outputs = await t.db.query<{ storage_key: string; kind: string }>("SELECT storage_key, kind FROM outputs WHERE recording_id = $1 ORDER BY kind", [t.recordingId]);
+    expect(outputs.map((o) => o.kind)).toEqual(["audio", "combined"]);
+    expect(outputs.every((o) => storage.objects.get(o.storage_key)?.data.toString() === "new rendered data")).toBe(true);
+  });
+
   it("keeps the previous revision and removes unpublished files after publication fails, then retries without duplicates", async () => {
     await uploadTrack(["original"]);
     await processed("present", false);

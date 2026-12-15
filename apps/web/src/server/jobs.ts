@@ -1215,6 +1215,7 @@ export class JobRunner {
       levelLoudness: settings.levelLoudness,
       applyFilters: render.apply_filters,
     };
+    let bodyDone = false;
     const { replaced, rerun } = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean; published_media_version: number }>(
@@ -1291,8 +1292,13 @@ export class JobRunner {
       // Other software is told once the files are really there (not when they are about to be redone).
       if (!rerun) await emitWebhook(tx, rec.id, "recording.ready");
       throwIfCancelled();
+      bodyDone = true;
       return { replaced: old.map((o) => o.storage_key), rerun };
     }).catch(async (err) => {
+      if (bodyDone) {
+        console.error("[worker] publication outcome ambiguous; retained output keys:", outputs.map((output) => output.key));
+        throw err;
+      }
       // A commit can succeed even when the database connection reports failure.
       // Only remove keys that are confirmed absent from the published manifest.
       for (const output of outputs) {
