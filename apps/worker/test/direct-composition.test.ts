@@ -147,7 +147,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
 
   it.each(["failure", "cancel"] as const)("cleans real multi-output files on %s without touching prior exports", async (mode) => {
     const { dir, tracks, opts } = await fixture();
-    const { executable, marker } = await wrapper(dir, mode);
+    const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
     vi.stubEnv("DIRECT_COMPOSITION", "true");
@@ -166,6 +166,11 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       await settled;
     }
     expect(await settled).toBeInstanceOf(mode === "cancel" ? CancelledError : FfmpegError);
+    const commands = await argv(trace);
+    expect(commands).toHaveLength(1);
+    const paths = commands[0]!.filter((arg) => arg.startsWith(join(dir, "direct-")));
+    expect(paths).toHaveLength(4);
+    for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
     expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
     expect(await readFile(prior, "utf8")).toBe("previous export");
   }, 35000);
