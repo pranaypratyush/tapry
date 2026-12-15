@@ -120,6 +120,49 @@ describe("raw upload retention", () => {
     ]);
   });
 
+  it("keeps the previous revision and removes unpublished files after publication fails, then retries without duplicates", async () => {
+    await uploadTrack(["original"]);
+    await processed("present", false);
+    const outputs = () => t.db.query<{ storage_key: string; kind: string }>("SELECT storage_key, kind FROM outputs WHERE recording_id = $1 ORDER BY kind", [t.recordingId]);
+    const prior = await outputs();
+    const priorKeys = [...storage.objects.keys()].sort();
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+    vi.mocked(renderRecording).mockImplementation(async ([track], opts) => {
+      const path = join(opts.workDir, "render.wav");
+      await mkdir(opts.workDir, { recursive: true });
+      await writeFile(path, "new rendered data");
+      return [
+        { kind: "audio", path, fileName: "Guest - audio.wav", contentType: "audio/wav", durationMs: 1000, trackId: track!.trackId, participantId: track!.participantId },
+        { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav", durationMs: 1000 },
+      ];
+    });
+    const transaction = t.db.transaction.bind(t.db);
+    let injected = false;
+    const spy = vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction(async (tx) => {
+      const query = tx.query.bind(tx);
+      tx.query = ((sql: string, ...args: unknown[]) => {
+        if (!injected && sql.includes("DELETE FROM outputs WHERE recording_id")) {
+          injected = true;
+          throw new Error("injected publication failure");
+        }
+        return query(sql, ...args as [unknown[]]);
+      }) as typeof tx.query;
+      return fn(tx);
+    }));
+    await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+    spy.mockRestore();
+    expect(injected).toBe(true);
+    expect(await outputs()).toEqual(prior);
+    expect([...storage.objects.keys()].sort()).toEqual(priorKeys);
+    await expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+    await new JobRunner(t.db, storage, { ffmpeg: "unused", ffprobe: "unused", maxAttempts: 1 }).drain();
+    const current = await outputs();
+    expect(current.map((o) => o.kind)).toEqual(["audio", "combined"]);
+    expect(current.every((o) => storage.objects.get(o.storage_key)?.data.toString() === "new rendered data")).toBe(true);
+    expect([...storage.objects.keys()].filter((key) => key.startsWith(`outputs/${t.sessionId}/${t.recordingId}/`)).sort())
+      .toEqual(current.map((o) => o.storage_key).sort());
+  });
+
   it("removes the original uploads and keeps the processed files", async () => {
     const trackId = await uploadTrack(["abc", "defg"]);
     const output = await processed();

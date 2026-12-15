@@ -215,31 +215,32 @@ export function run(
 
 const METADATA_PROBE_LIMITS = { timeoutMs: 60_000, maxOutputBytes: 64 * 1024 };
 const PACKET_PROBE_LIMITS = { timeoutMs: 15 * 60_000, maxOutputBytes: 32 * 1024 * 1024 };
+const probeTimeout = (limit: number, requested?: number) => requested && requested > 0 ? Math.min(limit, requested) : limit;
 const MAX_FRAME_PACKETS = 2_000_000;
 const MAX_PACKETS_PER_SECOND = 120;
 
 /** Container duration in ms, or null if ffprobe can't tell (e.g. unfinalized WebM). */
-export async function probeDurationMs(ffprobe: string, file: string): Promise<number | null> {
-  const out = await run(ffprobe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], METADATA_PROBE_LIMITS);
+export async function probeDurationMs(ffprobe: string, file: string, timeoutMs?: number): Promise<number | null> {
+  const out = await run(ffprobe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { ...METADATA_PROBE_LIMITS, timeoutMs: probeTimeout(METADATA_PROBE_LIMITS.timeoutMs, timeoutMs) });
   const seconds = Number.parseFloat(out.trim());
   return Number.isFinite(seconds) ? Math.round(seconds * 1000) : null;
 }
 
 /** Stream kinds present in a file, e.g. ["video", "audio"]. */
-export async function probeStreams(ffprobe: string, file: string, formatWhitelist?: string): Promise<string[]> {
+export async function probeStreams(ffprobe: string, file: string, formatWhitelist?: string, timeoutMs?: number): Promise<string[]> {
   const out = await run(ffprobe, [
     "-v", "error", ...(formatWhitelist ? ["-format_whitelist", formatWhitelist] : []),
     "-show_entries", "stream=codec_type", "-of", "csv=p=0", file,
-  ], METADATA_PROBE_LIMITS);
+  ], { ...METADATA_PROBE_LIMITS, timeoutMs: probeTimeout(METADATA_PROBE_LIMITS.timeoutMs, timeoutMs) });
   return out.split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
 /** The height of a file's first video stream in pixels; null when it has none or doesn't say. */
-export async function probeVideoHeight(ffprobe: string, file: string, formatWhitelist?: string): Promise<number | null> {
+export async function probeVideoHeight(ffprobe: string, file: string, formatWhitelist?: string, timeoutMs?: number): Promise<number | null> {
   const out = await run(ffprobe, [
     "-v", "error", ...(formatWhitelist ? ["-format_whitelist", formatWhitelist] : []),
     "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", file,
-  ], METADATA_PROBE_LIMITS);
+  ], { ...METADATA_PROBE_LIMITS, timeoutMs: probeTimeout(METADATA_PROBE_LIMITS.timeoutMs, timeoutMs) });
   const height = Number.parseInt(out.trim().split("\n")[0] ?? "", 10);
   return Number.isFinite(height) && height > 0 ? height : null;
 }
@@ -248,11 +249,11 @@ export async function probeVideoHeight(ffprobe: string, file: string, formatWhit
  * When each video frame of a file is shown (ms, in order), read from its packets: works on
  * MediaRecorder's unfinished WebM, which has no container duration. This scans one track.
  */
-export async function probeFrameTimesMs(ffprobe: string, file: string, formatWhitelist?: string): Promise<number[]> {
+export async function probeFrameTimesMs(ffprobe: string, file: string, formatWhitelist?: string, timeoutMs?: number): Promise<number[]> {
   const out = await run(ffprobe, [
     "-v", "error", ...(formatWhitelist ? ["-format_whitelist", formatWhitelist] : []),
     "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", file,
-  ], PACKET_PROBE_LIMITS);
+  ], { ...PACKET_PROBE_LIMITS, timeoutMs: probeTimeout(PACKET_PROBE_LIMITS.timeoutMs, timeoutMs) });
   const times: number[] = [];
   let first = Infinity;
   let last = -Infinity;

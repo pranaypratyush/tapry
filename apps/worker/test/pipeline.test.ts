@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { FfmpegError, run } from "../src/ffmpeg.js";
+import { FfmpegError, run, withCancel } from "../src/ffmpeg.js";
 import {
   alignmentFilters,
   audioCleanFilters,
@@ -739,6 +739,74 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       expect(run.skipped).toEqual([expect.objectContaining({ trackId: "bad", participantName: "Bad", kind: "audio", reason: expect.any(String) })]);
     });
 
+    it.each([
+      ["empty camera", "video", "empty"],
+      ["empty mic", "audio", "empty"],
+      ["empty screen", "screen", "empty"],
+      ["audio-only camera", "video", "audio"],
+      ["video-only mic", "audio", "video"],
+    ] as const)("skips %s while preserving a readable track", async (_label, kind, source) => {
+      const empty = join(dir, "zero-byte.webm");
+      writeFileSync(empty, "");
+      const videoOnly = join(dir, "video-only.webm");
+      if (source === "video") await run(ffmpeg, ["-y", "-i", videoWebm, "-an", "-c:v", "copy", videoOnly]);
+      const rawPath = source === "empty" ? empty : source === "audio" ? audioWebm : videoOnly;
+      const result = render([track({}), track({ trackId: "bad", participantId: "bad", participantName: "Bad", kind, rawPath })], `failure-${kind}-${source}`);
+      expect((await result.outputs).map((o) => o.fileName)).toEqual(["Good - audio.wav", "Combined.wav"]);
+      expect(result.skipped).toEqual([expect.objectContaining({ trackId: "bad", kind, reason: expect.any(String) })]);
+    });
+
+    it.each(["unreadable", "storage"] as const)("handles %s output stream probe failure", async (failure) => {
+      const executable = join(dir, `probe-${failure}`);
+      writeFileSync(executable, `#!/bin/sh\ncase "$*" in *stream=codec_type*cam.mp4*) echo "${failure === "storage" ? "No space left on device" : "probe failed"}" >&2; exit 1;; esac\nexec "${ffprobe}" "$@"\n`);
+      chmodSync(executable, 0o700);
+      const skipped: SkippedTrack[] = [];
+      const promise = renderRecording([track({ trackId: "cam", kind: "video", rawPath: videoWebm })], {
+        ffmpeg, ffprobe: executable, workDir: join(dir, `probe-output-${failure}`), durationMs: 1000, videoQuality: "720p", font: null,
+        onSkipped: (item) => skipped.push(item),
+      });
+      if (failure === "storage") await expect(promise).rejects.toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
+      else {
+        expect((await promise).map((o) => o.kind)).toEqual(["video", "combined"]);
+        expect(skipped).toEqual([]);
+      }
+    });
+
+    it("bounds a hung raw track probe by the configured timeout", async () => {
+      const executable = join(dir, "hung-probe");
+      const marker = join(dir, "hung-probe-entered");
+      writeFileSync(executable, `#!/bin/sh\ncase "$*" in *stream=codec_type*video.webm*) touch "${marker}"; sleep 10;; esac\nexec "${ffprobe}" "$@"\n`);
+      chmodSync(executable, 0o700);
+      const controller = new AbortController();
+      const settled = withCancel(controller.signal, () => renderRecording([track({ kind: "video", rawPath: videoWebm })], {
+        ffmpeg, ffprobe: executable, workDir: join(dir, "hung-output"), durationMs: 1000, timeoutMs: 200, videoQuality: "720p", font: null,
+      })).then(() => new Error("unexpected success"), (error: unknown) => error);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([settled, new Promise<string>((resolve) => { timer = setTimeout(() => resolve("hung"), 1200); })]);
+        expect(existsSync(marker)).toBe(true);
+        expect(result).toBeInstanceOf(FfmpegError);
+        expect((result as Error).message).toContain("timed out after 200 ms");
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
+        await settled;
+      }
+    });
+
+    it.each(["video", "audio"] as const)("skips %s MP4 missing its moov box", async (kind) => {
+      const path = join(dir, `missing-moov-${kind}.mp4`);
+      const source = kind === "video" ? "testsrc2=size=160x90:rate=24:duration=1" : "sine=frequency=440:duration=1";
+      await run(ffmpeg, ["-y", "-f", "lavfi", "-i", source, ...(kind === "video" ? ["-c:v", "mpeg4"] : ["-c:a", "aac"]), path]);
+      const bytes = readFileSync(path);
+      const moov = bytes.lastIndexOf(Buffer.from("moov"));
+      expect(moov).toBeGreaterThan(4);
+      writeFileSync(path, bytes.subarray(0, moov - 4));
+      const result = render([track({}), track({ trackId: "bad", participantId: "bad", participantName: "Bad", kind, rawPath: path })], `missing-moov-${kind}`);
+      expect((await result.outputs).map((output) => output.fileName)).toEqual(["Good - audio.wav", "Combined.wav"]);
+      expect(result.skipped).toEqual([expect.objectContaining({ trackId: "bad", kind, reason: expect.any(String) })]);
+    });
+
     it("keeps the readable piece when one of a person's pieces is damaged", async () => {
       const run = render([track({ trackId: "a" }), track({ trackId: "b", rawPath: junk() })], "one-piece");
       expect((await run.outputs).map((o) => o.fileName)).toEqual(["Good - audio.wav", "Combined.wav"]);
@@ -1215,6 +1283,29 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           expect(out.video.durationMs).toBe(asRecorded.video.durationMs);
           return out;
         }
+
+        it.each(["unset", "true"] as const)("falls back when an admitted mask disappears (direct %s)", async (direct) => {
+          const mask = join(dir, `vanishing-mask-${direct}.webm`);
+          const bin = join(dir, `vanishing-mask-${direct}.sh`);
+          const marker = join(dir, `vanishing-mask-${direct}.marker`);
+          writeFileSync(mask, readFileSync(leftMask));
+          writeFileSync(bin, `#!/bin/sh\ncase "$*" in *alphamerge*) rm -f "${mask}"; touch "${marker}";; esac\nexec "${ffmpeg}" "$@"\n`);
+          chmodSync(bin, 0o700);
+          vi.stubEnv("DIRECT_COMPOSITION", direct === "true" ? "true" : undefined);
+          const failed: FilterFailure[] = [];
+          const skipped: SkippedTrack[] = [];
+          try {
+            const outputs = await renderRecording([camera({ mask: { rawPath: mask, offsetMs: 0 } })], {
+              ffmpeg: bin, ffprobe, workDir: join(dir, `vanishing-output-${direct}`), durationMs: 3000,
+              videoQuality: "720p", font: null, onFilterFailed: (item) => failed.push(item), onSkipped: (item) => skipped.push(item),
+            });
+            expect(existsSync(marker)).toBe(true);
+            expect(existsSync(mask)).toBe(false);
+            expect(outputs.map((output) => output.kind)).toEqual(["video", "combined"]);
+            expect(failed).toEqual(SAM_VIDEO);
+            expect(skipped).toEqual([]);
+          } finally { vi.unstubAllEnvs(); }
+        });
 
         it("no mask at all", async () => {
           await expectUnblurred("blur-missing", camera());

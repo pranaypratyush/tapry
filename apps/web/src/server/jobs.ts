@@ -1293,9 +1293,16 @@ export class JobRunner {
       throwIfCancelled();
       return { replaced: old.map((o) => o.storage_key), rerun };
     }).catch(async (err) => {
-      if (!(err instanceof ProcessingClaimLost) && !(err instanceof CancelledError)) throw err;
-      // Each attempt wrote fresh keys. The rejected attempt owns only these files.
-      await discardUnpublished();
+      // A commit can succeed even when the database connection reports failure.
+      // Only remove keys that are confirmed absent from the published manifest.
+      for (const output of outputs) {
+        try {
+          const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [rec.id, output.key]);
+          if (!published) await this.storage.delete([output.key]);
+        } catch (cleanupError) {
+          console.error("[worker] could not verify or remove unpublished file:", String(cleanupError));
+        }
+      }
       throw err;
     });
     await this.removeReplaced(replaced);
