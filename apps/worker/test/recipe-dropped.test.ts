@@ -64,3 +64,30 @@ it('renders the legacy mask selected by the effects contract', async () => {
     expect(camera.includes('-filter_complex')).toBe(selected.mode === 'legacy' && !!selected.mask);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it.each(['false', 'true'] as const)('uses recipe identity for output with direct=%s', async (direct) => {
+  const dir = await mkdtemp(join(tmpdir(), 'tapry-contract-recipe-'));
+  const old = process.env.DIRECT_COMPOSITION;
+  try {
+    process.env.DIRECT_COMPOSITION = direct;
+    const track: TrackInput = { trackId: 'cam', participantId: 'p', participantName: 'P', kind: 'video', rawPath: 'cam.webm', offsetMs: 0 };
+    const recipe = buildOutputRecipes([track])[0]!;
+    const ffmpeg = vi.mocked(run);
+    ffmpeg.mockReset();
+    ffmpeg.mockImplementation(async (_bin, args) => {
+      const output = args.at(-1);
+      if (output?.startsWith(dir)) await writeFile(output, '');
+      return '';
+    });
+    const outputs = await renderRecording([track], { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', workDir: dir,
+      durationMs: 4000, videoQuality: '720p', font: null, nameLabels: false,
+      guestVideoOnly: direct === 'false', availableParallelism: () => 16 });
+    expect(outputs.find((output) => output.trackId === track.trackId)).toMatchObject({
+      participantId: recipe.participantId, kind: recipe.kind,
+    });
+  } finally {
+    if (old === undefined) delete process.env.DIRECT_COMPOSITION;
+    else process.env.DIRECT_COMPOSITION = old;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
