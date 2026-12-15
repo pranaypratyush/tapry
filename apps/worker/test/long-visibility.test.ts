@@ -1,0 +1,129 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { combinedOverlays } from "../src/combined-visibility.js";
+import { canDirectCompose, renderRecording, type TrackInput } from "../src/pipeline.js";
+import { detectSpeech, speakerShots, type Interval } from "../src/speaker.js";
+
+vi.mock("../src/speaker.js", async (base) => ({
+  ...await base<typeof import("../src/speaker.js")>(), detectSpeech: vi.fn(),
+}));
+vi.mock("../src/combined-visibility.js", async (base) => {
+  const actual = await base<typeof import("../src/combined-visibility.js")>();
+  return { ...actual, combinedOverlays: vi.fn(actual.combinedOverlays) };
+});
+
+const dirs: string[] = [];
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.mocked(detectSpeech).mockReset();
+  vi.mocked(combinedOverlays).mockClear();
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const media = (args: string[]) => execFileSync("ffmpeg", ["-v", "error", ...args], { timeout: 20000 });
+const hasFfmpeg = (() => {
+  try {
+    media(["-version"]);
+    execFileSync("ffprobe", ["-version"]);
+    return true;
+  } catch { return false; }
+})();
+
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), "tapry-long-visibility-"));
+  dirs.push(dir);
+  const tracks: TrackInput[] = [];
+  const original = (id: string, participantId: string, kind: TrackInput["kind"], source: string, codec: string) => {
+    const rawPath = join(dir, `${id}.webm`);
+    media(["-f", "lavfi", "-i", source, "-c:" + (kind === "audio" ? "a" : "v"), codec, rawPath]);
+    tracks.push({ trackId: id, participantId, participantName: participantId, kind, rawPath, offsetMs: 0 });
+  };
+  for (const [id, color] of [["a", "0x404040"], ["b", "0xB0B0B0"]] as const) {
+    original(id, id, "video", `color=c=${color}:s=160x90:r=24:d=1`, "libvpx-vp9");
+    original(`${id}-mic`, id, "audio", "sine=frequency=701:sample_rate=48000:d=1", "libopus");
+  }
+  const trace = join(dir, "argv.jsonl"), ffmpeg = join(dir, "ffmpeg.cjs");
+  await writeFile(ffmpeg, `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
+for (let i = 0; i < args.length - 1; i++) if (args[i] === "-t") args[i + 1] = "5.25";
+const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
+process.exit(result.status ?? 2);
+`, { mode: 0o700 });
+  const opts = { ffmpeg, ffprobe: "ffprobe", workDir: dir, frameRate: "24" as const, videoQuality: "720p" as const,
+    font: null, availableParallelism: () => 4 };
+  const commands = async () => (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
+  return { dir, opts, tracks, original, commands };
+}
+
+function luma(path: string, crop = "2:2:100:100") {
+  const frames = media(["-i", path, "-vf", `crop=${crop}`, "-an", "-pix_fmt", "yuv420p",
+    "-c:v", "rawvideo", "-threads:v", "1", "-f", "rawvideo", "-"]);
+  expect(frames.length).toBe(126 * 6);
+  return (indices: number[]) => indices.map((frame) => frames[frame * 6]);
+}
+
+function termsByOverlay(command: string[]) {
+  const graph = command[command.indexOf("-filter_complex") + 1]!;
+  return [...graph.matchAll(/:enable='([^']+)'/g)].map(([, when]) => when!.match(/between\(t,/g)!.length);
+}
+
+it.skipIf(!hasFfmpeg).each([
+  { mode: "short", turns: 4, direct: false },
+  { mode: "conventional", turns: 600, direct: false },
+  { mode: "direct", turns: 720, direct: true },
+])("renders the $mode speaker plan with inclusive cut frames", async ({ mode, turns, direct }) => {
+  const { dir, opts, tracks, commands } = await fixture();
+  const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
+  for (let i = 0; i < turns; i++) speech.get(i % 2 ? "b" : "a")!.push([i * 2.5, (i + 1) * 2.5]);
+  vi.mocked(detectSpeech).mockResolvedValueOnce(speech.get("a")!).mockResolvedValueOnce(speech.get("b")!);
+  const durationMs = turns * 2500;
+  expect(speakerShots(speech, durationMs / 1000, new Set(["a", "b"]))).toHaveLength(turns);
+  vi.stubEnv("DIRECT_COMPOSITION", direct ? "true" : undefined);
+  const options = { ...opts, durationMs, combinedLayout: "speaker" as const, onDirectCompositionFallback: vi.fn() };
+  if (direct) {
+    expect(durationMs).toBe(1_800_000);
+    expect(await canDirectCompose(tracks, options)).toBe(true);
+  }
+  const files = await renderRecording(tracks, options);
+  expect(options.onDirectCompositionFallback).not.toHaveBeenCalled();
+  expect(files).toHaveLength(5);
+  expect(files.at(-1)!.path.includes("/direct-")).toBe(direct);
+  const calls = await commands();
+  expect(termsByOverlay(calls.at(-1)!)).toEqual([turns / 2, turns / 2]);
+  // At a shared endpoint the second overlay still covers the returning first speaker.
+  const sampled = luma(files.at(-1)!.path)([59, 60, 61, 119, 120, 121]);
+  expect(sampled).toEqual([71, 167, 167, 167, 167, 71]);
+  const digest = createHash("sha256").update(JSON.stringify(calls).replaceAll(dir, "$fixture")).digest("hex");
+  if (mode === "short") expect(digest).toBe("759422cc5ae55e0245e164678efa80e42c6748730fa759b594c801b0c4924734");
+  console.info("Speaker graph", JSON.stringify({ mode, turns, sampled, digest,
+    graphBytes: Buffer.byteLength(calls.at(-1)![calls.at(-1)!.indexOf("-filter_complex") + 1]!) }));
+}, 60000);
+
+it.skipIf(!hasFfmpeg)("renders a conventional screen and PiP with 101 intervals", async () => {
+  const { opts, tracks, original, commands } = await fixture();
+  original("screen", "a", "screen", "color=c=gray:s=160x90:r=24:d=1", "libvpx-vp9");
+  const intervals: Interval[] = [[0.5, 1], [1.5, 2],
+    ...Array.from({ length: 99 }, (_, i): Interval => [3 + 2 * i, 3.5 + 2 * i])];
+  const actual = await vi.importActual<typeof import("../src/combined-visibility.js")>("../src/combined-visibility.js");
+  // Exercise real overlay generation and FFmpeg without encoding 101 individual pieces.
+  vi.mocked(combinedOverlays).mockImplementationOnce((shots, sources, pip) =>
+    actual.combinedOverlays(shots, sources.map((source) => source.kind === "screen" ? { ...source, intervals } : source), pip));
+  vi.stubEnv("DIRECT_COMPOSITION", undefined);
+  const files = await renderRecording(tracks, { ...opts, durationMs: 205_000 });
+  expect(files).toHaveLength(6);
+  const command = (await commands()).at(-1)!;
+  expect(termsByOverlay(command)).toEqual([101, 101]);
+  const frames = [11, 12, 24, 25, 35, 36, 48, 49];
+  const scene = luma(files.at(-1)!.path)(frames);
+  const pip = luma(files.at(-1)!.path, "2:2:1550:864")(frames);
+  expect(scene).toEqual([16, 126, 126, 16, 16, 126, 126, 16]);
+  expect(pip).toEqual([16, 71, 71, 16, 16, 71, 71, 16]);
+  console.info("Screen graph", JSON.stringify({ intervals: intervals.length, frames, scene, pip,
+    graphBytes: Buffer.byteLength(command[command.indexOf("-filter_complex") + 1]!) }));
+}, 60000);
