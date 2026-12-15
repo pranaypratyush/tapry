@@ -954,6 +954,61 @@ if (direct || fallback) {
     expect(await readFile(prior, "utf8")).toBe("previous export");
   }, 90000);
 
+  it.each([["unset", 1], ["unset", 2], ["true", 1], ["true", 2]] as const)(
+    "renders speaker layout with %s direct and %i cameras without microphones", async (direct, count) => {
+      const { tracks, opts } = await fixture();
+      const cameras = [tracks[0]!, tracks[2]!].slice(0, count);
+      const fallback = vi.fn();
+      const skipped = vi.fn();
+      vi.stubEnv("DIRECT_COMPOSITION", direct === "true" ? "true" : undefined);
+      const options = { ...opts, combinedLayout: "speaker" as const, onDirectCompositionFallback: fallback, onSkipped: skipped };
+      if (direct === "true") expect(await canDirectCompose(cameras, options)).toBe(true);
+      const outputs = await renderRecording(cameras, options);
+      expect(outputs.map((output) => output.kind)).toEqual([...cameras.map(() => "video"), "combined"]);
+      expect(outputs.every((output) => inspect(output.path).duration === 1.5)).toBe(true);
+      expect(fallback).not.toHaveBeenCalled();
+      expect(skipped).not.toHaveBeenCalled();
+    }, 60000,
+  );
+
+  it("cleans fallback scratch when cancellation interrupts rejoin merging", async () => {
+    const { dir, tracks, opts } = await reconnectFixture();
+    const executable = join(dir, "cancel-merge.cjs");
+    const marker = join(dir, "merge-started");
+    const prior = join(dir, "previous.mp4");
+    await writeFile(prior, "previous export");
+    await writeFile(executable, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args.some(a => a.startsWith(${JSON.stringify(join(dir, "direct-"))}))) process.exit(42);
+if (args.filter(a => a.includes(".part.")).length >= 2) {
+  fs.writeFileSync(${JSON.stringify(marker)}, "started");
+  setInterval(() => {}, 1000);
+} else {
+  const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
+  process.exit(result.status ?? 2);
+}
+`, { mode: 0o700 });
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    expect(await canDirectCompose(tracks, opts)).toBe(true);
+    const fallback = vi.fn();
+    const controller = new AbortController();
+    const settled = withCancel(controller.signal, () => renderRecording(tracks, {
+      ...opts, ffmpeg: executable, onDirectCompositionFallback: fallback,
+    })).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(async () => expect(await readFile(marker, "utf8")).toBe("started"), { timeout: 25000 });
+    } finally {
+      controller.abort();
+      await settled;
+    }
+    expect(await settled).toBeInstanceOf(CancelledError);
+    expect(fallback).toHaveBeenCalledTimes(1); // Only the deliberately failed direct graph.
+    expect((await readdir(dir)).filter((name) => name.startsWith("direct-") || name.startsWith("conventional-"))).toEqual([]);
+    expect(await readFile(prior, "utf8")).toBe("previous export");
+  }, 60000);
+
   it.each([
     ["failure", "plain"], ["cancel", "plain"], ["failure", "labelled"], ["cancel", "labelled"],
     ["failure", "reconnect"], ["cancel", "reconnect"], ["failure", "screen"], ["cancel", "screen"],

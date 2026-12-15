@@ -762,7 +762,7 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
 
   try {
     for (const track of tracks) {
-      const streams = await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS);
+      const streams = await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS, opts.timeoutMs);
       if (streams.length !== 1 || streams[0] !== (recipeByPiece.get(track)!.kind === "audio" ? "audio" : "video")) return false;
     }
   } catch (err) {
@@ -967,7 +967,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       outputPaths: outputs.filter((output) => output.kind !== "audio" || !stagedAudio.has(output.participantId!))
         .map((output) => output.path),
     });
-    for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path);
+    for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path, opts.timeoutMs);
     return outputs;
   } catch (err) {
     try {
@@ -1128,9 +1128,17 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       skip(first, err);
       continue;
     }
-    const durationMs = await probeDurationMs(opts.ffprobe, path);
+    const durationMs = await probeDurationMs(opts.ffprobe, path, opts.timeoutMs);
     // A camera render can succeed without a video stream, including when its input is audio-only.
-    if (recipe.kind === "video" && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
+    let streams: string[] | undefined;
+    if (recipe.kind === "video") {
+      try { streams = await probeStreams(opts.ffprobe, path, undefined, opts.timeoutMs); }
+      catch (err) {
+        if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
+        // Keep the successfully rendered file if its stream probe is unavailable.
+      }
+    }
+    if (streams && !streams.includes("video")) {
       skip(first, new FfmpegError("Camera render contains no video stream", ""));
       await rm(path, { force: true });
       continue;
@@ -1166,7 +1174,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
           ["-y", "-hide_banner", "-nostdin", "-i", originalPath, "-af", `${clean},apad`, "-t", duration, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", path],
           { timeoutMs },
         );
-        const cleanedDurationMs = await probeDurationMs(opts.ffprobe, path);
+        const cleanedDurationMs = await probeDurationMs(opts.ffprobe, path, opts.timeoutMs);
         files.push({ ...output, path: originalPath, fileName: `${base} - audio (original).wav`, original: true });
         output.durationMs = cleanedDurationMs;
       } catch (err) {
@@ -1216,7 +1224,7 @@ async function toFlac(o: OutputFile, opts: PipelineOptions, timeoutMs: number) {
   o.path = path;
   o.fileName = o.fileName.replace(/\.wav$/, ".flac");
   o.contentType = "audio/flac";
-  o.durationMs = await probeDurationMs(opts.ffprobe, path);
+  o.durationMs = await probeDurationMs(opts.ffprobe, path, opts.timeoutMs);
 }
 
 interface RenderContext {
@@ -1243,7 +1251,7 @@ async function personVideoHeight(pieces: TrackInput[], opts: PipelineOptions): P
   const top = videoTier(opts.videoQuality).height;
   if (top <= 1080) return top;
   let tallest = 0;
-  for (const piece of pieces) tallest = Math.max(tallest, (await probeVideoHeight(opts.ffprobe, piece.rawPath, RAW_FORMATS).catch((err: unknown) => { if (isStorageFailure(err)) throw err; return null; })) ?? 0);
+  for (const piece of pieces) tallest = Math.max(tallest, (await probeVideoHeight(opts.ffprobe, piece.rawPath, RAW_FORMATS, opts.timeoutMs).catch((err: unknown) => { if (isStorageFailure(err)) throw err; return null; })) ?? 0);
   return videoTier(opts.videoQuality, tallest || 1080).height;
 }
 
@@ -1284,7 +1292,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
     );
     return true;
   }
-  const hasAudio = (await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS)).includes("audio");
+  const hasAudio = (await probeStreams(opts.ffprobe, track.rawPath, RAW_FORMATS, opts.timeoutMs)).includes("audio");
   // The look goes on the camera's own frames, before alignment: the black that fills a late
   // start or the gap between pieces has to stay black (brightness would turn it grey, and
   // merging pieces relies on it). Noise removal: on the aligned sound, like the person's WAV.
@@ -1394,7 +1402,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
   for (const mask of selectedMasks ?? []) {
     let times: number[];
     try {
-      times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS);
+      times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS, opts.timeoutMs);
     } catch (err) {
       if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
       continue;
@@ -1425,7 +1433,7 @@ async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts
   if (!mask) return null;
   let times: number[];
   try {
-    times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS);
+    times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS, opts.timeoutMs);
   } catch (err) {
     if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
     return null;
@@ -1746,7 +1754,7 @@ async function renderCombined(
   }
   if (mixAudio && opts.loudness) await rm(join(opts.workDir, "mix.wav"), { force: true });
   return { kind: "combined", path, fileName: "Combined.mp4", contentType: "video/mp4",
-    durationMs: await probeDurationMs(opts.ffprobe, path), ...(gainDb !== undefined && { gainDb }) };
+    durationMs: await probeDurationMs(opts.ffprobe, path, opts.timeoutMs), ...(gainDb !== undefined && { gainDb }) };
 }
 
 /** Nobody had video (an audio-only show, or everyone's camera off): everyone's voices mixed into one WAV. */
@@ -1773,7 +1781,7 @@ async function renderMix(rendered: OutputFile[], opts: PipelineOptions, timeoutM
       "-t", duration, "-c:a", "pcm_s16le", path], { timeoutMs });
   }
   return { kind: "combined", path, fileName: "Combined.wav", contentType: "audio/wav",
-    durationMs: await probeDurationMs(opts.ffprobe, path), ...(gainDb !== undefined && { gainDb }) };
+    durationMs: await probeDurationMs(opts.ffprobe, path, opts.timeoutMs), ...(gainDb !== undefined && { gainDb }) };
 }
 
 // MediaRecorder output has no index and sometimes odd timestamps: regenerate them.
