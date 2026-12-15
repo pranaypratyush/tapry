@@ -731,7 +731,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(Math.abs(crop(screen.path, frame!, "16:16:100:100") - scene!)).toBeLessThan(4);
     }
     expect(crop(combined.path, 11, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
-    expect(crop(combined.path, shape === "overlap" ? 27 : 12, "110:50:4:755", "YMAX")).toBeLessThan(145);
+    expect(crop(combined.path, shape === "overlap" ? 27 : 12, "110:50:4:755", "YMAX")).toBeLessThan(140);
     expect(crop(combined.path, repeated ? 34 : 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
     if (shape === "disjoint") expect(crop(combined.path, 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
     shares[0]!.endOffsetMs = shares[0]!.offsetMs;
