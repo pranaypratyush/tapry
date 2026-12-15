@@ -1581,7 +1581,6 @@ async function nameLabel(font: string, name: string, tile: { w: number; h: numbe
   );
 }
 
-/** One tile per participant (their camera, or a dark tile when audio-only), all audio mixed. */
 async function planSpeakerShots(
   opts: PipelineOptions, participants: string[], withCamera: Set<string>,
   audioPath: (id: string) => string | undefined, timeoutMs: number,
@@ -1596,6 +1595,7 @@ async function planSpeakerShots(
   return speakerShots(speech, duration, withCamera);
 }
 
+/** One tile per participant (their camera, or a dark tile when audio-only), all audio mixed. */
 async function renderCombined(
   tracks: TrackInput[],
   rendered: OutputFile[],

@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NO_FILTERS } from "@tapry/shared";
 import { CancelledError, withCancel } from "../src/ffmpeg.js";
@@ -111,7 +111,10 @@ async function reconnectFixture() {
     ...pieces.slice(1), { ...mic, trackId: "rejoin-mic", rawPath: voice("rejoin-mic"), offsetMs: 927 }, guestMic] };
 }
 
-async function wrapper(dir: string, mode: "normal" | "failure" | "cancel", captureReport = false) {
+async function wrapper(
+  dir: string, mode: "normal" | "failure" | "cancel", captureReport = false,
+  stage: "graph" | "staging" | "speech" = "graph",
+) {
   const executable = join(dir, "ffmpeg.cjs");
   const trace = join(dir, "argv.jsonl");
   const marker = join(dir, "real-outputs-written");
@@ -124,7 +127,10 @@ fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
 if (${captureReport}) process.env.FFREPORT = ${JSON.stringify(`file=${report}:level=40`)};
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 if (result.status !== 0) process.exit(result.status ?? 2);
-if (args.includes("-filter_complex") && args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
+const stage = ${JSON.stringify(stage)};
+const matched = stage === "graph" ? args.includes("-filter_complex") :
+  stage === "staging" ? args.at(-1).endsWith(".wav") : args.some((arg) => arg.startsWith("silencedetect="));
+if (matched && args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
   fs.writeFileSync(${JSON.stringify(marker)}, "ready");
   ${mode === "cancel" ? "setInterval(() => {}, 1000);" : `process.exit(${mode === "failure" ? 42 : 0});`}
 }
@@ -747,6 +753,12 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       .toEqual(Array(3 + shares.length).fill("6"));
     expect(graph.match(/scale=/g)).toHaveLength(6 + 2 * shares.length);
     expect(graph.match(/drawtext=/g)).toHaveLength(4);
+    const scratch = dirname(direct.at(-1)!.path);
+    expect((await readdir(scratch)).filter((name) => name.startsWith("label-full-")).sort())
+      .toEqual(["label-full-0.txt", "label-full-1.txt"]);
+    for (const [i, name] of ["Host", "Guest"].entries()) {
+      expect(await readFile(join(scratch, `label-full-${i}.txt`), "utf8")).toBe(name);
+    }
     expect(outputContract(direct)).toEqual(outputContract(conventional));
     expect(inspect(direct.at(-1)!.path)).toMatchObject({ duration: 6.25, streams: ["video", "audio"], frames: [150, expect.any(Number)] });
     expect(direct.filter((file) => file.kind === "screen").map((file) => file.intervals))
@@ -809,6 +821,54 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     console.info("Speaker boundary crops", JSON.stringify({ sharing,
       frames: checks.map(([frame]) => [frame, ...crops.map((path) => path.map((crop) => crop[frame!]))]) }));
   }, 120000);
+
+  it.each([
+    ["cancel", "staging", 1], ["cancel", "speech", 3], ["failure", "staging", 1],
+  ] as const)("handles %s during speaker %s", async (mode, stage, prepassCalls) => {
+    const { dir, tracks, opts } = await speakerFixture(false);
+    const { executable, marker, trace } = await wrapper(dir, mode, false, stage);
+    const prior = join(dir, "combined.mp4");
+    await writeFile(prior, "previous export");
+    const fallback = vi.fn();
+    const progress = vi.fn();
+    const controller = new AbortController();
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    const result = withCancel(controller.signal, () => renderRecording(tracks, {
+      ...opts, ffmpeg: executable, onDirectCompositionFallback: fallback, onProgress: progress,
+    }));
+    const settled = result.catch((error: unknown) => error);
+    try {
+      await vi.waitFor(async () => expect(await readFile(marker, "utf8")).toBe("ready"), { timeout: 10000 });
+      if (mode === "cancel") {
+        const scratch = (await readdir(dir)).find((name) => name.startsWith("direct-"));
+        expect(scratch).toBeDefined();
+        expect((await readdir(join(dir, scratch!))).sort()).toEqual(
+          stage === "speech" ? ["track-1.wav", "track-3.wav"] : ["track-1.wav"],
+        );
+      }
+    } finally {
+      if (mode === "cancel") controller.abort();
+      await settled;
+    }
+    const commands = await argv(trace);
+    if (mode === "cancel") {
+      expect(await settled).toBeInstanceOf(CancelledError);
+      expect(commands).toHaveLength(prepassCalls);
+      expect(progress).not.toHaveBeenCalled();
+      expect(fallback).not.toHaveBeenCalled();
+    } else {
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ ffmpegExitCode: 42 }));
+      const outputs = await result;
+      expect(outputs.map((file) => file.fileName)).toEqual([
+        "Host - video.mp4", "Host - audio.wav", "Guest - video.mp4", "Guest - audio.wav", "Combined.mp4",
+      ]);
+      expect(outputs.every((file) => file.path.includes("/conventional-") && inspect(file.path).duration === 6.25)).toBe(true);
+      expect(commands.filter((command) => command.some((arg) => arg.startsWith(join(dir, "direct-"))))).toHaveLength(prepassCalls);
+    }
+    expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
+    expect(await readFile(prior, "utf8")).toBe("previous export");
+  }, 60000);
 
   it.each(["failure", "cancel"] as const)("cleans staged speaker audio and overlapping shares on %s", async (mode) => {
     const { dir, tracks, opts } = await speakerFixture(true);
