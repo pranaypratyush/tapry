@@ -831,6 +831,7 @@ export class JobRunner {
     let dir: string | undefined;
     let staged: string | undefined;
     let uploadCompleted = false;
+    let publicationBodyDone = false;
     let interrupted = false;
     try {
       throwIfCancelled();
@@ -888,7 +889,7 @@ export class JobRunner {
         let fileName = file.fileName;
         for (let suffix = 2; names.has(fileName.toLowerCase()); suffix++) fileName = `${base} (${suffix}) - video.mp4`;
         await insertOutput(tx, job.id, { ...file, id, fileName, key: object, bytes });
-      }, job.attempts, job.claimed_at);
+      }, job.attempts, job.claimed_at, () => { publicationBodyDone = true; });
       if (committed) {
         staged = undefined;
         this.opts.onChange?.(job.session_id);
@@ -908,7 +909,13 @@ export class JobRunner {
       clearInterval(renew);
       try {
         try {
-          if (staged && uploadCompleted) await this.cleanupDeferredStage(job, staged);
+          if (staged && publicationBodyDone) {
+            console.error("[worker] deferred publication outcome ambiguous; retained output key:", staged);
+            await this.db.transaction(async (tx) => {
+              await this.retireDeferredStage(tx, job, staged!);
+              await tx.query("UPDATE deferred_guest_video_cleanup SET run_after = GREATEST(run_after, now() + make_interval(secs => $2)) WHERE storage_key = $1", [staged, this.lockSeconds()]);
+            });
+          } else if (staged && uploadCompleted) await this.cleanupDeferredStage(job, staged);
           else if (staged) await this.db.transaction((tx) => this.retireDeferredStage(tx, job, staged!));
         } finally {
           if (dir) await rm(dir, { recursive: true, force: true });
@@ -1024,7 +1031,7 @@ export class JobRunner {
 
   /** Commit metadata for an already validated guest video under the publication lock. */
   async publishDeferredGuestVideo(
-    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>, attempt: number, claimedAt: string | null = null,
+    recordingId: string, expectedRevision: number, guestId: string, publish: (tx: Queryable) => Promise<void>, attempt: number, claimedAt: string | null = null, onBodyDone?: () => void,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const [recording] = await tx.query<{ revision: number; unavailable: boolean }>(
@@ -1048,6 +1055,7 @@ export class JobRunner {
       );
       if (!finished) return false;
       await publish(tx);
+      onBodyDone?.();
       return true;
     });
   }

@@ -840,6 +840,53 @@ describe("deferred guest video", () => {
     expect(vi.mocked(renderRecording)).toHaveBeenCalledTimes(2);
   });
 
+  it("retains a deferred output after an ambiguous publication commit", async () => {
+    await published("original video", false);
+    await enqueue(await owner());
+    stagedRender();
+    const transaction = t.db.transaction.bind(t.db), query = t.db.query.bind(t.db);
+    let publishing = false, ambiguous = false;
+    const txSpy = vi.spyOn(t.db, "transaction").mockImplementation((fn) => transaction(async (tx) => {
+      const original = tx.query.bind(tx);
+      tx.query = ((sql: string, ...args: unknown[]) => {
+        if (sql.includes("INSERT INTO outputs")) publishing = true;
+        return original(sql, ...args as [unknown[]]);
+      }) as typeof tx.query;
+      return fn(tx);
+    }).then((value) => { if (publishing && !ambiguous) { ambiguous = true; throw new Error("commit reply lost"); } return value; }));
+    const querySpy = vi.spyOn(t.db, "query").mockImplementation(((sql: string, ...args: unknown[]) => {
+      if (ambiguous && sql.includes("SELECT 1 FROM outputs WHERE recording_id")) return Promise.resolve([]);
+      return query(sql, ...args as [unknown[]]);
+    }) as typeof t.db.query);
+    await deferredRunner({ maxAttempts: 1 }).drain();
+    txSpy.mockRestore(); querySpy.mockRestore();
+    expect(ambiguous).toBe(true);
+    const video = (await outputs()).find((item) => item.kind === "video")!;
+    expect(video).toBeDefined();
+    expect(storage.objects.get(video.storage_key)?.data.toString()).toBe(candidate);
+    expect(await t.db.query("SELECT run_after > now() AS delayed FROM deferred_guest_video_cleanup WHERE storage_key = $1", [video.storage_key])).toEqual([{ delayed: true }]);
+    await t.db.query("UPDATE deferred_guest_video_cleanup SET run_after = now() - interval '1 second' WHERE storage_key = $1", [video.storage_key]);
+    await deferredRunner().drain();
+    expect(storage.objects.get(video.storage_key)?.data.toString()).toBe(candidate);
+  });
+
+  it("sweeps expired deferred keys only when absent from the manifest", async () => {
+    await published("original video", true);
+    const publishedKey = (await outputs()).find((row) => row.kind === "video")!.storage_key;
+    const orphan = `outputs/${t.sessionId}/${t.recordingId}/orphan.mp4`;
+    storage.put(orphan, "unpublished");
+    for (const key of [publishedKey, orphan]) await t.db.query(
+      "INSERT INTO deferred_guest_video_cleanup (storage_key, recording_id, run_after) VALUES ($1, $2, now() + interval '1 hour')", [key, t.recordingId]);
+    await deferredRunner().drain();
+    expect(storage.objects.has(publishedKey)).toBe(true);
+    expect(storage.objects.has(orphan)).toBe(true);
+    await t.db.query("UPDATE deferred_guest_video_cleanup SET run_after = now() - interval '1 second' WHERE recording_id = $1", [t.recordingId]);
+    await deferredRunner().drain();
+    expect(storage.objects.has(publishedKey)).toBe(true);
+    expect(storage.objects.has(orphan)).toBe(false);
+    expect(await t.db.query("SELECT storage_key FROM deferred_guest_video_cleanup WHERE recording_id = $1", [t.recordingId])).toEqual([]);
+  });
+
   it("fails at the attempt bound and cleans a staged object that fails size validation", async () => {
     await published("original video", false);
     const before = await outputs();
