@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NO_FILTERS } from "@tapry/shared";
 import { CancelledError, withCancel } from "../src/ffmpeg.js";
-import { canDirectCompose, renderRecording, type OutputFile, type PipelineOptions, type TrackInput } from "../src/pipeline.js";
+import { canDirectCompose, findFont, renderRecording, type OutputFile, type PipelineOptions, type TrackInput } from "../src/pipeline.js";
 
 function media(command: string, args: string[]) {
   return execFileSync(command, args, { timeout: 20000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -22,13 +22,13 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function fixture() {
+async function fixture(cameraSize = "160x90") {
   const dir = await mkdtemp(join(tmpdir(), "tapry-direct-"));
   directories.push(dir);
   const camera = join(dir, "camera.webm");
   const guest = join(dir, "guest.webm");
   const mic = join(dir, "mic.webm");
-  media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:duration=1.5",
+  media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `testsrc=size=${cameraSize}:rate=24:duration=1.5`,
     "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", camera]);
   media("ffmpeg", ["-v", "error", "-i", camera, "-vf", "hflip", "-c:v", "libvpx-vp9", guest]);
   media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=701:sample_rate=48000:duration=1",
@@ -82,16 +82,25 @@ function measurements(args: string[]) {
   return result.stderr;
 }
 
-function sourceReferences(dir: string, tracks: TrackInput[]) {
+async function sourceReferences(dir: string, tracks: TrackInput[], font?: string) {
   const cameras = tracks.filter((track) => track.kind === "video").map((track) => {
     const path = join(dir, `reference-${track.trackId}.mkv`);
     media("ffmpeg", ["-v", "error", "-i", track.rawPath, "-vf", "fps=24,scale=-2:720,format=yuv420p",
       "-an", "-c:v", "ffv1", path]);
     return path;
   });
+  const tiles = await Promise.all(tracks.filter((track) => track.kind === "video").map(async (track, i) => {
+    let label = "";
+    if (font) {
+      const text = join(dir, `reference-label-${i}.txt`);
+      await writeFile(text, track.participantName);
+      label = `,drawtext=fontfile='${font}':textfile='${text}':expansion=none:fontcolor=white:fontsize=18:box=1:boxcolor=black@0.42:boxborderw=9:x=25:y=h-th-25`;
+    }
+    return `[${i}:v]scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2:color=0x202020,setsar=1${label}[tile${i}]`;
+  }));
   const grid = join(dir, "reference-grid.mkv");
   media("ffmpeg", ["-v", "error", ...cameras.flatMap((path) => ["-i", path]), "-filter_complex",
-    "[0:v]scale=960:540[l];[1:v]scale=960:540[r];[l][r]hstack,pad=1920:1080:0:270:black",
+    `${tiles.join(";")};[tile0][tile1]hstack,pad=1920:1080:0:270:black`,
     "-an", "-c:v", "ffv1", grid]);
   return [...cameras, grid];
 }
@@ -155,7 +164,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, opts)).toBe(true);
     for (const config of [
       { videoEncoder: "h264_nvenc" }, { videoHwaccel: "cuda" }, { combinedLayout: "speaker" }, { logoPath: "logo" },
-      { font: "font.ttf", nameLabels: true }, { loudness: { lufs: -16, truePeakDb: -1, maxBoostDb: 20 } },
+      { loudness: { lufs: -16, truePeakDb: -1, maxBoostDb: 20 } },
       { audioFormat: "flac" }, { guestVideoOnly: true }, { videoQuality: "2160p" },
     ] as const) expect(await canDirectCompose(tracks, { ...opts, ...config }), JSON.stringify(config)).toBe(false);
     const embedded = join(dir, "embedded-audio.webm");
@@ -177,8 +186,16 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, opts)).toBe(false);
   }, 25000);
 
-  it("fans out each original once and preserves streams, timing and luma quality", async () => {
-    const { dir, tracks, opts } = await fixture();
+  it.each(["plain", "labelled"] as const)("fans out each original once and preserves streams, timing and luma quality (%s)", async (shape) => {
+    const labelled = shape === "labelled";
+    const { dir, tracks, opts } = await fixture(labelled ? "80x90" : undefined);
+    const font = labelled ? await findFont() : undefined;
+    if (labelled) {
+      expect(font, "a font for drawtext").toBeTruthy();
+      tracks[2]!.participantName = "Zoë: 100% ' \\";
+      opts.font = undefined;
+      opts.nameLabels = undefined;
+    }
     vi.stubEnv("DIRECT_COMPOSITION", "false");
     const conventional = await renderRecording(tracks, { ...opts, workDir: join(dir, "reference") });
     const { executable, trace } = await wrapper(dir, "normal");
@@ -189,6 +206,16 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(command!.flatMap((arg, i) => arg === "-i" ? [command![i + 1]] : [])).toEqual(tracks.map((track) => track.rawPath));
     const graph = command![command!.indexOf("-filter_complex") + 1];
     expect(graph).toMatch(/split\[.*asplit\[/);
+    const scaleChains = graph.split(";").filter((chain) => chain.includes("scale="));
+    expect(scaleChains).toHaveLength(4);
+    for (const [tile, input] of [0, 2].entries()) {
+      expect(graph.match(new RegExp(`\\[${input}:v\\]`, "g"))).toHaveLength(1);
+      expect(scaleChains[tile * 2]).toContain(`scale=-2:720,format=yuv420p,trim=duration=1.500,split[v${input}][tile${input}]`);
+      expect(scaleChains[tile * 2 + 1]).toMatch(new RegExp(`^\\[tile${input}\\]scale=960:540:`));
+      expect(scaleChains[tile * 2 + 1]!.includes(",drawtext=")).toBe(labelled);
+    }
+    expect(graph.match(/scale=/g)).toHaveLength(4);
+    expect(graph.match(/drawtext=/g) ?? []).toHaveLength(labelled ? 2 : 0);
     expect.soft(graph).toContain("xstack=inputs=2:layout=0_0|960_0:fill=black,pad=1920:1080:0:270:black[canvas]");
     expect.soft(graph).not.toContain("overlay=");
     const decoderThreads = command!.flatMap((arg, i) => arg === "-threads" ? [command!.slice(i + 1, i + 4)] : []);
@@ -200,7 +227,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       const { duration, streams, size, frames } = metadata[i]!;
       expect(Math.abs(duration - 1.5)).toBeLessThanOrEqual(1 / 24);
       expect(streams).toEqual(file.kind === "combined" ? ["video", "audio"] : [file.kind]);
-      expect(size).toEqual(file.kind === "combined" ? [1920, 1080] : file.kind === "video" ? [1280, 720] : undefined);
+      expect(size).toEqual(file.kind === "combined" ? [1920, 1080] : file.kind === "video" ? [labelled ? 640 : 1280, 720] : undefined);
       expect(frames.every((count) => Number.isInteger(count) && count > 0)).toBe(true);
       if (file.kind !== "audio") expect(frames[0]).toBe(36);
     }
@@ -212,7 +239,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(Math.abs(candidate! - reference!)).toBeLessThanOrEqual(0.020);
       expect(Math.abs(candidate! - 0.237)).toBeLessThanOrEqual(0.020);
     }
-    const references = sourceReferences(dir, tracks);
+    const references = await sourceReferences(dir, tracks, font ?? undefined);
     const videos = direct.filter((file) => file.kind !== "audio");
     expect(videos).toHaveLength(references.length);
     for (const [i, file] of videos.entries()) {
@@ -221,6 +248,23 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       const candidate = lumaSsim(file.path, references[i]!);
       console.info("Source luma SSIM", file.fileName, { baseline, candidate, delta: candidate - baseline });
       expect.soft(candidate, file.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
+    }
+    if (labelled) {
+      const plain = await renderRecording(tracks, { ...opts, nameLabels: false, workDir: join(dir, "plain") });
+      const brightest = (file: string, crop: string) => Number(/YMAX=([\d.]+)/.exec(media("ffmpeg", [
+        "-v", "error", "-ss", "1", "-i", file, "-frames:v", "1",
+        "-vf", `crop=${crop},signalstats,metadata=print:key=lavfi.signalstats.YMAX:file=-`, "-an", "-f", "null", "-",
+      ]))?.[1]);
+      // Both cameras are pillarboxed. The tag starts in the dark left margin of each tile.
+      for (const crop of ["160:54:4:750", "160:54:964:750"]) {
+        expect(brightest(plain.at(-1)!.path, crop)).toBeLessThan(60);
+        expect(brightest(a, crop)).toBeGreaterThan(180);
+      }
+      const frameHash = (path: string) => media("ffmpeg",
+        ["-v", "error", "-ss", "1", "-i", path, "-frames:v", "1", "-an", "-f", "framemd5", "-"]);
+      for (const file of videos.filter((video) => video.kind === "video")) {
+        expect(frameHash(file.path)).toBe(frameHash(plain.find((video) => video.fileName === file.fileName)!.path));
+      }
     }
     console.info("Direct output metadata", JSON.stringify(metadata),
       "direct/reference combined audio start seconds", starts, "WAV", wavStarts);
@@ -272,12 +316,20 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(outputContract(direct)).toEqual(outputContract(conventional));
   }, 45000);
 
-  it.each(["failure", "cancel"] as const)("cleans direct outputs on %s and only falls back on failure", async (mode) => {
+  it.each([
+    ["failure", "plain"], ["cancel", "plain"], ["failure", "labelled"], ["cancel", "labelled"],
+  ] as const)("cleans direct outputs on %s and only falls back on failure (%s)", async (mode, shape) => {
     const { dir, tracks, opts } = await fixture();
     const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
     vi.stubEnv("DIRECT_COMPOSITION", "true");
+    if (shape === "labelled") {
+      opts.font = await findFont();
+      expect(opts.font, "a font for drawtext").toBeTruthy();
+      opts.nameLabels = true;
+      expect(await canDirectCompose(tracks, opts)).toBe(true);
+    }
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const progress = vi.fn();
     const controller = new AbortController();
@@ -288,7 +340,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       if (mode === "cancel") {
         const scratch = (await readdir(dir)).find((name) => name.startsWith("direct-"));
         expect(scratch).toBeDefined();
-        expect(await readdir(join(dir, scratch!))).toHaveLength(4);
+        expect((await readdir(join(dir, scratch!))).sort()).toEqual([
+          "combined.mp4", ...(shape === "labelled" ? ["label-0.txt", "label-1.txt"] : []),
+          "track-0.mp4", "track-1.wav", "track-2.mp4",
+        ]);
         expect.soft(progress.mock.calls.some(([event]) => event.done > 0 && event.done < event.total)).toBe(true);
       }
     } finally {
@@ -309,6 +364,8 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         expect(commands).toHaveLength(5);
         expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Direct composition.*exited with 42/));
       }
+      const graph = commands[0]![commands[0]!.indexOf("-filter_complex") + 1]!;
+      expect(graph.match(/drawtext=/g) ?? []).toHaveLength(shape === "labelled" ? 2 : 0);
       const paths = commands[0]!.filter((arg) => arg.startsWith(join(dir, "direct-")));
       expect(paths).toHaveLength(4);
       for (const path of paths) await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
