@@ -78,6 +78,7 @@ it("rejects undeclared pre-aborts without waiting for output cleanup", async () 
   const settled = withCancel(controller.signal, () => run(process.execPath, [])).catch((err: unknown) => { received = err; });
   await Promise.resolve();
   expect(received).toBeInstanceOf(CancelledError);
+  expect(received).not.toHaveProperty("cleanupErrors");
   await settled;
 });
 
