@@ -1,4 +1,4 @@
-import { FfmpegError, run } from "./ffmpeg.js";
+import { FfmpegError, isStorageFailure, run } from "./ffmpeg.js";
 
 export type VideoEncoder = "libx264" | "h264_nvenc";
 
@@ -32,7 +32,7 @@ export async function canEncodeNvenc(ffmpeg: string): Promise<boolean> {
     ], { timeoutMs: 10_000 });
     return true;
   } catch (err) {
-    if (!(err instanceof FfmpegError)) throw err;
+    if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
     return false;
   }
 }
@@ -41,7 +41,7 @@ export async function runVideo(ffmpeg: string, args: string[], encoder: VideoEnc
   try {
     await run(ffmpeg, args, { timeoutMs, watchProgress: true });
   } catch (err) {
-    if (encoder === "h264_nvenc" && err instanceof FfmpegError) throw new VideoEncodeError(err);
+    if (encoder === "h264_nvenc" && err instanceof FfmpegError && !isStorageFailure(err)) throw new VideoEncodeError(err);
     throw err;
   }
 }

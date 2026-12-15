@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { availableParallelism } from "node:os";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import { BRIGHTNESS_VALUES, LOOK_VALUES, NO_FILTERS, VIDEO_TIERS, ffmpegFrameRate, videoTier, type FilterSpan, type FrameRate, type TrackFilters, type VideoHeight, type VideoQuality } from "@tapry/shared";
-import { CancelledError, FfmpegError, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run, throwIfCancelled } from "./ffmpeg.js";
+import { CancelledError, FfmpegError, isStorageFailure, probeDurationMs, probeFrameTimesMs, probeStreams, probeVideoHeight, run, throwIfCancelled } from "./ffmpeg.js";
 import { canEncodeNvenc, h264Args, runVideo, VideoEncodeError, type VideoEncoder, type VideoEncoderResult } from "./video-encoder.js";
 
 export interface TrackInput {
@@ -755,7 +755,7 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
       if (streams.length !== 1 || streams[0] !== (recipeByPiece.get(track)!.kind === "audio" ? "audio" : "video")) return false;
     }
   } catch (err) {
-    if (err instanceof FfmpegError) return false;
+    if (err instanceof FfmpegError && !isStorageFailure(err)) return false;
     throw err;
   }
   return true;
@@ -1030,7 +1030,13 @@ export async function renderRecording(tracks: TrackInput[], opts: PipelineOption
       fallback = "probe_failed";
     }
   }
-  const outputs = await renderWithEncoder(tracks, conventionalOpts, "libx264");
+  let outputs: OutputFile[];
+  try {
+    outputs = await renderWithEncoder(tracks, conventionalOpts, "libx264");
+  } catch (err) {
+    if (conventionalOpts !== opts) await rm(conventionalOpts.workDir, { recursive: true, force: true });
+    throw err;
+  }
   reportVideoEncoder(outputs, opts, { requested, actual: "libx264", ...(fallback && { fallback }) });
   return outputs;
 }
@@ -1062,6 +1068,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   const byGroup = new Map<TrackInput[], OutputFile[]>();
   let firstFailure: FfmpegError | undefined;
   const skip = (t: TrackInput, err: FfmpegError) => {
+    if (isStorageFailure(err)) throw err;
     firstFailure ??= err;
     opts.onSkipped?.({ trackId: t.trackId, participantId: t.participantId, participantName: t.participantName, kind: t.kind, reason: failureReason(err) });
   };
@@ -1152,7 +1159,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
         files.push({ ...output, path: originalPath, fileName: `${base} - audio (original).wav`, original: true });
         output.durationMs = cleanedDurationMs;
       } catch (err) {
-        if (!(err instanceof FfmpegError)) throw err;
+        if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
         // A filter must never cost someone their file: it stays as recorded, and the host is told.
         await rename(originalPath, path);
         filterFailed(first);
@@ -1225,7 +1232,7 @@ async function personVideoHeight(pieces: TrackInput[], opts: PipelineOptions): P
   const top = videoTier(opts.videoQuality).height;
   if (top <= 1080) return top;
   let tallest = 0;
-  for (const piece of pieces) tallest = Math.max(tallest, (await probeVideoHeight(opts.ffprobe, piece.rawPath, RAW_FORMATS).catch(() => null)) ?? 0);
+  for (const piece of pieces) tallest = Math.max(tallest, (await probeVideoHeight(opts.ffprobe, piece.rawPath, RAW_FORMATS).catch((err: unknown) => { if (isStorageFailure(err)) throw err; return null; })) ?? 0);
   return videoTier(opts.videoQuality, tallest || 1080).height;
 }
 
@@ -1341,7 +1348,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
       encoder, timeoutMs,
     );
   } catch (err) {
-    if (!(err instanceof FfmpegError)) throw err;
+    if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
     // A filter this ffmpeg can't run, or a mask it can't read, must never cost someone their
     // file: first without the blur (their look stays), then as recorded.
     if (mask) return renderPiece({ ...track, mask: undefined }, path, ctx);
@@ -1378,7 +1385,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
     try {
       times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS);
     } catch (err) {
-      if (!(err instanceof FfmpegError)) throw err;
+      if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
       continue;
     }
     if (times.length < 2 || times.some((t, i) => i > 0 && t - times[i - 1]! > MASK_MAX_GAP_MS)) continue;
@@ -1409,7 +1416,7 @@ async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts
   try {
     times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS);
   } catch (err) {
-    if (!(err instanceof FfmpegError)) throw err;
+    if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
     return null;
   }
   if (times.length < 2) return null;
@@ -1586,7 +1593,7 @@ async function planSpeakerShots(
   const speech = new Map<string, Interval[]>();
   for (const id of participants) {
     const path = audioPath(id);
-    speech.set(id, path ? await detectSpeech(opts.ffmpeg, path, duration, timeoutMs).catch(() => []) : []);
+    speech.set(id, path ? await detectSpeech(opts.ffmpeg, path, duration, timeoutMs).catch((err: unknown) => { if (isStorageFailure(err)) throw err; return []; }) : []);
   }
   return speakerShots(speech, duration, withCamera);
 }
