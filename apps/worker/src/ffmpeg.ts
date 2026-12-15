@@ -17,12 +17,25 @@ export function isStorageFailure(error: unknown): boolean {
   if (!(error instanceof FfmpegError)) return false;
   // Input descriptions and metadata are supplied by the uploader, not FFmpeg diagnostics.
   const lines = error.stderrTail.split("\n");
-  // run() retains at most 2,000 characters; its first line may be a metadata fragment.
-  if (error.stderrTail.length >= 2000) lines.shift();
-  const diagnostic = lines.filter((line) =>
-    !/^\s*(?:Input #\d|Stream #\d|Metadata:)/.test(line) && !/^\s+(?:[\w.-]+)?\s*:/.test(line),
-  ).join("\n");
-  return /(?:no space left on device|disk quota exceeded|\bENOSPC\b|\bEDQUOT\b)/i.test(`${error.message} ${diagnostic}`);
+  // A truncated tail can start in an unknown metadata block: ignore its first fragment
+  // and indented continuations until a top-level line restores context.
+  const truncated = error.stderrTail.length >= 2000;
+  if (truncated) lines.shift();
+  let blockIndent = truncated ? 0 : -1;
+  const diagnostic: string[] = [];
+  for (const line of lines) {
+    const indent = line.match(/^[ \t]*/)?.[0].length ?? 0;
+    const text = line.trimStart();
+    if (blockIndent >= 0 && indent > blockIndent) continue;
+    blockIndent = -1;
+    if (/^(?:Metadata:|Chapters:|Chapter #|Side data:)/.test(text)) {
+      blockIndent = indent;
+      continue;
+    }
+    if (/^(?:Input #\d|Stream #\d|Duration:)/.test(text)) continue;
+    diagnostic.push(line);
+  }
+  return /(?:no space left on device|disk quota exceeded|\bENOSPC\b|\bEDQUOT\b)/i.test(`${error.message} ${diagnostic.join("\n")}`);
 }
 
 /** The work was stopped on purpose (the host cancelled it): not a failure of any file. */

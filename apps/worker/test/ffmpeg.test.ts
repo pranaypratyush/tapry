@@ -238,3 +238,32 @@ it('does not classify a metadata fragment at the truncated stderr boundary', asy
   expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', partial))).toBe(false);
   expect(isStorageFailure(new FfmpegError('ffmpeg exited with 28', partial + 'Error writing trailer: No space left on device\n'))).toBe(true);
 });
+
+it.each([
+  ['spaced key', '  Metadata:\n    my note         : No space left on device'],
+  ['colon key', '  Metadata:\n    my:key         : No space left on device'],
+  ['multiline value', '  Metadata:\n    strange key    : first\n                   : No space left on device'],
+  ['chapter title', '  Chapters:\n    Chapter #0:0: start 0, end 1\n      Metadata:\n        title : No space left on device'],
+  ['side data', '    Side data:\n      owner supplied : No space left on device'],
+  ['description', '  Duration: No space left on device\n  Stream #0:0: No space left on device'],
+])('ignores %s in FFmpeg descriptions', async (_kind, block) => {
+  const { isStorageFailure } = await import('../src/ffmpeg.js');
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', `Input #0:\n${block}\nError decoding: Invalid data`))).toBe(false);
+});
+
+it.each([
+  'av_interleaved_write_frame(): No space left on device',
+  'Error writing trailer of X: No space left on device',
+  '[out#0/mp4 @ 0x123] Error muxing a packet\nNo space left on device',
+  'X: No space left on device',
+])('retains a real storage diagnostic: %s', async (diagnostic) => {
+  const { isStorageFailure } = await import('../src/ffmpeg.js');
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 28', `  Metadata:\n    title : ordinary\n${diagnostic}\n`))).toBe(true);
+});
+
+it('ignores a metadata continuation after the truncated first line', async () => {
+  const { isStorageFailure } = await import('../src/ffmpeg.js');
+  const suffix = '    my note : No space left on device\nError decoding: Invalid data\n';
+  const stderr = 'x'.repeat(2000 - suffix.length - 1) + '\n' + suffix;
+  expect(isStorageFailure(new FfmpegError('ffmpeg exited with 69', stderr))).toBe(false);
+});
