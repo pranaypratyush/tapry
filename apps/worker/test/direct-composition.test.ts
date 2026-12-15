@@ -50,12 +50,12 @@ type ShareShape = "single" | "disjoint" | "overlap" | "touching";
 const LOOK = { ...NO_FILTERS, brightness: 1 as const, look: "warm" as const, mirrored: true };
 const BLUR = { ...NO_FILTERS, background: "blur" as const };
 
-async function effectsFixture(shape: "look" | "timed look" | "blur" | "timed blur") {
+async function effectsFixture(shape: "look" | "timed look" | "blur" | "timed blur", rejoin = false) {
   const result = await fixture();
   const { dir, tracks } = result;
   const camera = tracks[0]!;
   camera.rawPath = join(dir, "effect-camera.webm");
-  media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=24:d=1.5",
+  media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `nullsrc=s=160x90:r=24:d=${rejoin ? 0.5 : 1.5}`,
     "-vf", "geq=lum='if(lt(X,80),62,148)+32*mod(floor(X/2)+floor(Y/2),2)':cb=90:cr=170",
     "-c:v", "libvpx-vp9", "-crf", "10", "-b:v", "0", camera.rawPath]);
   const timed = shape.startsWith("timed");
@@ -71,6 +71,17 @@ async function effectsFixture(shape: "look" | "timed look" | "blur" | "timed blu
     const mask = { rawPath, offsetMs: 0 };
     if (timed) camera.masks = [mask];
     else camera.mask = mask;
+  }
+  if (rejoin) {
+    camera.endOffsetMs = 500;
+    const rawPath = join(dir, "effect-rejoin.webm");
+    const maskPath = join(dir, "mask-rejoin.webm");
+    await copyFile(camera.rawPath, rawPath);
+    await copyFile(camera.mask!.rawPath, maskPath);
+    tracks.push({ ...camera, rawPath, trackId: "effect-rejoin", offsetMs: 750, endOffsetMs: 1250,
+      filters: undefined, mask: undefined, masks: [{ rawPath: maskPath, offsetMs: 750 }],
+      filterSpans: [{ fromMs: 1000, toMs: 1250, filters: { ...LOOK, background: "blur" } }] });
+    camera.filters = { ...LOOK, background: "blur" };
   }
   return result;
 }
@@ -91,7 +102,7 @@ async function screenFixture(shape: ShareShape = "single") {
   return { dir, tracks: [...tracks, ...shares], opts, shares };
 }
 
-async function speakerFixture(sharing: boolean) {
+async function speakerFixture(sharing: boolean, rejoin = false) {
   const { dir, tracks, opts } = await fixture();
   const durationMs = 6250;
   const camera = (id: string, color: string, seconds: number) => {
@@ -108,10 +119,11 @@ async function speakerFixture(sharing: boolean) {
   };
   tracks[0]!.rawPath = camera("host", "0x404040", 5.625);
   tracks[0]!.offsetMs = 625;
-  tracks[1]!.rawPath = mic("host", 2.45);
+  tracks[1]!.rawPath = mic("host", rejoin ? 1.1 : 2.45);
   tracks[1]!.offsetMs = 500;
   tracks[2]!.rawPath = camera("guest", "0xB0B0B0", 6.25);
   tracks.push({ ...tracks[2]!, kind: "audio", trackId: "guest-mic", rawPath: mic("guest", 3.25), offsetMs: 3000 });
+  if (rejoin) tracks.push({ ...tracks[1]!, trackId: "host-mic-rejoin", rawPath: mic("host-rejoin", 1.2), offsetMs: 1750 });
   const shares = sharing ? [[1000, 2000, "gray"], [1500, 2500, "white"]].map(([start, end, color], i): TrackInput =>
     ({ ...tracks[i * 2]!, trackId: `overlap-${i}`, kind: "screen", rawPath: camera(`share-${i}`, String(color), 0.5),
       offsetMs: Number(start), endOffsetMs: Number(end) })) : [];
@@ -147,7 +159,7 @@ async function reconnectFixture() {
 
 async function wrapper(
   dir: string, mode: "normal" | "failure" | "cancel" | "broken look" | "broken mask", captureReport = false,
-  stage: "graph" | "staging" | "speech" = "graph",
+  stage: "graph" | "composition" | "staging" | "speech" = "graph",
 ) {
   const executable = join(dir, "ffmpeg.cjs");
   const trace = join(dir, "argv.jsonl");
@@ -168,6 +180,7 @@ const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 if (result.status !== 0) process.exit(result.status ?? 2);
 const stage = ${JSON.stringify(stage)};
 const matched = stage === "graph" ? args.includes("-filter_complex") :
+  stage === "composition" ? args.some((arg) => arg.includes("[canvas]")) :
   stage === "staging" ? args.at(-1).endsWith(".wav") : args.some((arg) => arg.startsWith("silencedetect="));
 if (matched && args.some((arg) => arg.startsWith(${JSON.stringify(join(dir, "direct-"))}))) {
   fs.writeFileSync(${JSON.stringify(marker)}, "ready");
@@ -296,7 +309,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, { ...speaker, durationMs: 30 * 60_000 + 1 })).toBe(false);
     const rejoinedMic = join(dir, "rejoined-mic.webm");
     await copyFile(mic.rawPath, rejoinedMic);
-    expect(await canDirectCompose([...tracks, { ...mic, trackId: "rejoined", rawPath: rejoinedMic }], speaker)).toBe(false);
+    expect(await canDirectCompose([...tracks, { ...mic, trackId: "rejoined", rawPath: rejoinedMic }], speaker)).toBe(true);
     const embedded = join(dir, "embedded-audio.webm");
     media("ffmpeg", ["-v", "error", "-i", cam.rawPath, "-i", mic.rawPath, "-c", "copy", embedded]);
     const zeroPath = join(dir, "zero-screen.webm");
@@ -315,7 +328,6 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       ["mask", [{ ...cam, mask: { rawPath: "mask", offsetMs: 0 } }]],
       ["timed masks", [{ ...cam, masks: [{ rawPath: "mask", offsetMs: 0 }] }]],
       ["reused mask input", [{ ...cam, filters: BLUR, mask: { rawPath: cam.rawPath, offsetMs: 0 } }]],
-      ["effects on a rejoin", [{ ...cam, filters: LOOK }, { ...guest, participantId: cam.participantId }]],
       ["shared original", [cam, { ...guest, rawPath: cam.rawPath }]],
       ["too many inputs", oversized],
       ["too many cameras", Array.from({ length: 5 }, (_, i) => ({ ...cam, trackId: String(i), participantId: String(i), rawPath: String(i) }))],
@@ -327,9 +339,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, opts)).toBe(false);
   }, 25000);
 
-  it.each(["look", "timed look", "blur", "timed blur"] as const)(
+  it.each(["look", "timed look", "blur", "timed blur", "blur rejoin"] as const)(
     "matches conventional camera effects (%s)", async (shape) => {
-    const { dir, tracks, opts } = await effectsFixture(shape);
+    const rejoin = shape === "blur rejoin";
+    const { dir, tracks, opts } = await effectsFixture(rejoin ? "blur" : shape, rejoin);
     const { executable, trace } = await wrapper(dir, "normal");
     const fallback = vi.fn(), filterFailed = vi.fn();
     const options = { ...opts, onDirectCompositionFallback: fallback, onFilterFailed: filterFailed };
@@ -344,33 +357,49 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const calls = (await argv(trace)).slice(baseCalls.length);
     expect(calls).toHaveLength(1);
     const command = calls[0]!;
-    const camera = tracks[0]!;
-    const masks = camera.mask ? [camera.mask] : camera.masks ?? [];
+    const masks = tracks.flatMap((track) => track.mask ? [track.mask] : track.masks ?? []);
     expect(command.flatMap((arg, i) => arg === "-i" ? [command[i+1]] : []))
       .toEqual([...tracks, ...masks].map((source) => source.rawPath));
-    expect(command[command.indexOf("-filter_complex") + 1]!.match(/\[0:v\]/g)).toHaveLength(1);
+    const graph = command[command.indexOf("-filter_complex") + 1]!;
+    for (const [i, track] of tracks.entries()) {
+      expect(graph.split(`[${i}:${track.kind === "audio" ? "a" : "v"}]`)).toHaveLength(2);
+    }
+    expect(graph.match(/scale=/g)).toHaveLength(rejoin ? 5 : 4);
     expect(outputContract(after)).toEqual(outputContract(before));
     // Replay the conventional effect chain from the originals with lossless outputs.
     // The same lossless camera pictures feed the reference program layout.
     const refs = new Map<string, string>();
-    for (const [i, file] of before.entries()) {
-      if (file.kind === "audio") continue;
-      const path = join(dir, `effect-reference-${i}.nut`);
-      const recorded = baseCalls.find((entry) => entry.at(-1) === file.path)!;
-      const stop = recorded.indexOf(file.kind === "combined" ? "-c:a" : "-c:v");
+    const videoOutputs = new Set(before.filter((file) => file.kind !== "audio").map((file) => file.path));
+    for (const recorded of baseCalls) {
+      const output = recorded.at(-1)!;
+      if (!videoOutputs.has(output) && !output.endsWith(".part.mp4")) continue;
+      const path = join(dir, `effect-reference-${refs.size}.nut`);
+      const stop = recorded.indexOf(output === before.at(-1)!.path ? "-c:a" : "-c:v");
       expect(stop).toBeGreaterThan(0);
       media("ffmpeg", [...recorded.slice(0, stop).map((arg) => refs.get(arg) ?? arg),
         "-t", "1.5", "-c:v", "ffv1", "-c:a", "pcm_s16le", path]);
-      refs.set(file.path, path);
-      const baseline = lumaSsim(file.path, path), candidate = lumaSsim(after[i]!.path, path);
+      refs.set(output, path);
+    }
+    for (const [i, file] of before.entries()) {
+      if (file.kind === "audio") continue;
+      const reference = refs.get(file.path)!;
+      const baseline = lumaSsim(file.path, reference), candidate = lumaSsim(after[i]!.path, reference);
       console.info("Camera effects SSIM", { shape, file: file.fileName, baseline, candidate });
       expect(candidate, file.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
     }
 
-    const indices = [5, 11, 12, 23, 24, 25, 30];
+    for (const [i, file] of after.entries()) {
+      if (file.kind === "video") continue;
+      expect(Math.abs(audioStart(file.path) - audioStart(before[i]!.path))).toBeLessThanOrEqual(0.020);
+    }
+    const indices = rejoin ? [11, 12, 17, 18, 23, 24, 29, 30] : [5, 11, 12, 23, 24, 25, 30];
     const measures = (path: string) => {
       const region = (area: string) => { const frames = lumaFrames(path, area); return indices.map((i) => frames[i]!); };
       if (!shape.includes("blur")) return [region("8:8:164:164"), region("8:8:804:164")];
+      if (rejoin) {
+        expect(region("8:8:164:164").filter((_, i) => [1, 2, 7].includes(i))).toEqual([16, 16, 16]);
+        expect(region("8:8:804:164").filter((_, i) => [1, 2, 7].includes(i))).toEqual([16, 16, 16]);
+      }
       return [["8:8:164:164", "8:8:180:164"], ["8:8:804:164", "8:8:820:164"]].map(([a, b]) => {
         const first = region(a!), second = region(b!);
         return first.map((value, i) => Math.abs(value - second[i]!));
@@ -382,7 +411,11 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(direct[side]!.every((value, i) => Math.abs(value - baseline[i]!) < 5)).toBe(true);
     }
     const [left, right] = direct;
-    if (shape.includes("look")) {
+    if (rejoin) {
+      expect(left![3]).toBeGreaterThan(20);
+      expect(right![4]).toBeGreaterThan(20);
+      expect(right![5]).toBeLessThan(10);
+    } else if (shape.includes("look")) {
       expect(left![0]).toBe(16);
       expect(left![2]).toBeGreaterThan(right![2]! + 35);
       if (shape === "timed look") {
@@ -880,8 +913,9 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, opts)).toBe(false);
   }, 60000);
 
-  it.each([false, true])("matches speaker cuts and overlapping share ownership (sharing=%s)", async (sharing) => {
-    const { dir, tracks, opts, shares } = await speakerFixture(sharing);
+  it.each([[false, false], [true, false], [false, true]])(
+    "matches speaker cuts and overlapping share ownership (sharing=%s, mic rejoin=%s)", async (sharing, rejoin) => {
+    const { dir, tracks, opts, shares } = await speakerFixture(sharing, rejoin);
     const font = (await findFont())!;
     expect(font).toBeTruthy();
     const { executable, trace } = await wrapper(dir, "normal");
@@ -893,12 +927,20 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(await canDirectCompose(tracks, options)).toBe(true);
     const direct = await renderRecording(tracks, options);
     const commands = (await argv(trace)).slice(before.length);
-    expect(commands).toHaveLength(5); // Two aligned WAVs, speech on both WAVs, one video graph.
+    expect(commands).toHaveLength(rejoin ? 7 : 5); // Align WAVs, merge if needed, detect speech, compose.
+    if (rejoin) {
+      const mic = (files: OutputFile[]) => files.find((file) => file.kind === "audio" && file.participantId === "a")!.path;
+      const staged = mic(direct);
+      expect(await readFile(staged)).toEqual(await readFile(mic(conventional)));
+      expect(commands.filter((args) => args.includes(staged))).toHaveLength(3); // Merge, detection, final mix.
+      const merge = commands.find((args) => args.at(-1) === staged)!;
+      expect(merge[merge.indexOf("-filter_complex") + 1]).toBe("[0:a][1:a]amix=inputs=2:normalize=0:dropout_transition=0[a]");
+    }
     const graphArgs = commands.at(-1)!;
     const graph = graphArgs[graphArgs.indexOf("-filter_complex") + 1]!;
     for (const track of tracks) expect(commands.flat().filter((arg) => arg === track.rawPath)).toHaveLength(1);
     const graphInputs = graphArgs.flatMap((arg, i) => arg === "-i" ? [graphArgs[i + 1]!] : []);
-    expect(graphInputs).toHaveLength(tracks.length);
+    expect(graphInputs).toHaveLength(tracks.length - Number(rejoin));
     for (const [i, path] of graphInputs.entries()) {
       expect(graph.split(`[${i}:${path.endsWith(".wav") ? "a" : "v"}]`)).toHaveLength(2);
     }
@@ -1064,8 +1106,8 @@ if (direct || fallback) {
   }, 60000);
 
   it.each(["failure", "cancel"] as const)("cleans staged speaker audio and overlapping shares on %s", async (mode) => {
-    const { dir, tracks, opts } = await speakerFixture(true);
-    const { executable, marker, trace } = await wrapper(dir, mode);
+    const { dir, tracks, opts } = await speakerFixture(true, true);
+    const { executable, marker, trace } = await wrapper(dir, mode, false, "composition");
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
     const fallback = vi.fn();
@@ -1084,7 +1126,7 @@ if (direct || fallback) {
     if (mode === "cancel") {
       expect(await settled).toBeInstanceOf(CancelledError);
       expect(fallback).not.toHaveBeenCalled();
-      expect(await argv(trace)).toHaveLength(5);
+      expect(await argv(trace)).toHaveLength(7);
     } else {
       expect(fallback).toHaveBeenCalledTimes(1);
       expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ ffmpegExitCode: 42 }));
@@ -1100,13 +1142,14 @@ if (direct || fallback) {
     ["failure", "plain"], ["cancel", "plain"], ["failure", "labelled"], ["cancel", "labelled"],
     ["failure", "reconnect"], ["cancel", "reconnect"], ["failure", "screen"], ["cancel", "screen"],
     ["failure", "same-screen"], ["cancel", "same-screen"],
-    ["failure", "look"], ["cancel", "look"],
+    ["failure", "look"], ["cancel", "look"], ["failure", "effect-rejoin"], ["cancel", "effect-rejoin"],
   ] as const)("cleans direct outputs on %s and only falls back on failure (%s)", async (mode, shape) => {
     const reconnect = shape === "reconnect";
+    const effectRejoin = shape === "effect-rejoin";
     const sameScreen = shape === "same-screen";
     const screen = shape === "screen" || sameScreen;
     const { dir, tracks, opts } = await (
-      reconnect ? reconnectFixture() : screen ? screenFixture(sameScreen ? "overlap" : "single") : shape === "look" ? effectsFixture("look") : fixture()
+      reconnect ? reconnectFixture() : screen ? screenFixture(sameScreen ? "overlap" : "single") : effectRejoin ? effectsFixture("blur", true) : shape === "look" ? effectsFixture("look") : fixture()
     );
     const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
@@ -1118,7 +1161,7 @@ if (direct || fallback) {
       opts.nameLabels = true;
       expect(await canDirectCompose(tracks, opts)).toBe(true);
     }
-    if (reconnect || screen || shape === "look") expect(await canDirectCompose(tracks, opts)).toBe(true);
+    if (reconnect || screen || shape === "look" || effectRejoin) expect(await canDirectCompose(tracks, opts)).toBe(true);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const progress = vi.fn();
     const fallback = vi.fn();
