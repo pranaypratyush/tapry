@@ -1129,8 +1129,8 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
       continue;
     }
     const durationMs = await probeDurationMs(opts.ffprobe, path);
-    // Some decoders exit successfully with a finalized MP4 that contains no packets.
-    if (recipe.kind === "video" && !durationMs && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
+    // A camera render can succeed without a video stream, including when its input is audio-only.
+    if (recipe.kind === "video" && !(await probeStreams(opts.ffprobe, path)).includes("video")) {
       skip(first, new FfmpegError("Camera render contains no video stream", ""));
       await rm(path, { force: true });
       continue;

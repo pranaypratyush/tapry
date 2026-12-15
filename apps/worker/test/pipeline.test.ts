@@ -739,6 +739,23 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       expect(run.skipped).toEqual([expect.objectContaining({ trackId: "bad", participantName: "Bad", kind: "audio", reason: expect.any(String) })]);
     });
 
+    it.each([
+      ["empty camera", "video", "empty"],
+      ["empty mic", "audio", "empty"],
+      ["empty screen", "screen", "empty"],
+      ["audio-only camera", "video", "audio"],
+      ["video-only mic", "audio", "video"],
+    ] as const)("skips %s while preserving a readable track", async (_label, kind, source) => {
+      const empty = join(dir, "zero-byte.webm");
+      writeFileSync(empty, "");
+      const videoOnly = join(dir, "video-only.webm");
+      if (source === "video") await run(ffmpeg, ["-y", "-i", videoWebm, "-an", "-c:v", "copy", videoOnly]);
+      const rawPath = source === "empty" ? empty : source === "audio" ? audioWebm : videoOnly;
+      const result = render([track({}), track({ trackId: "bad", participantId: "bad", participantName: "Bad", kind, rawPath })], `failure-${kind}-${source}`);
+      expect((await result.outputs).map((o) => o.fileName)).toEqual(["Good - audio.wav", "Combined.wav"]);
+      expect(result.skipped).toEqual([expect.objectContaining({ trackId: "bad", kind, reason: expect.any(String) })]);
+    });
+
     it("keeps the readable piece when one of a person's pieces is damaged", async () => {
       const run = render([track({ trackId: "a" }), track({ trackId: "b", rawPath: junk() })], "one-piece");
       expect((await run.outputs).map((o) => o.fileName)).toEqual(["Good - audio.wav", "Combined.wav"]);
