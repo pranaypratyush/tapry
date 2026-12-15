@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FfmpegError, run } from "../src/ffmpeg.js";
 import {
   alignmentFilters,
@@ -1072,7 +1072,14 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3,noise=alls=40:allf=t",
           "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "3M", "-an", cam]);
         leftMask = await makeMask("mask-left.webm", 3);
-        asRecorded = await render("blur-none", camera({ filters: undefined }));
+        // Blur candidates use the conventional encoder. Match its thread count and bitrate
+        // control in the reference so the detail checks isolate the effect.
+        vi.stubEnv("DIRECT_COMPOSITION", undefined);
+        try {
+          asRecorded = await render("blur-none", camera({ filters: undefined }));
+        } finally {
+          vi.unstubAllEnvs();
+        }
       });
 
       it("blurs the picture where the mask is black and leaves the person as recorded, with a soft edge", async () => {
