@@ -94,3 +94,34 @@ it.each(['false', 'true'] as const)('uses recipe identity for output with direct
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it.each([
+  ["false", "No space left on device"], ["true", "No space left on device"],
+  ["false", "Disk quota exceeded"], ["true", "Disk quota exceeded"],
+] as const)("does not skip a storage failure with direct=%s: %s", async (direct, reason) => {
+  const dir = await mkdtemp(join(tmpdir(), "tapry-disk-error-"));
+  const old = process.env.DIRECT_COMPOSITION;
+  try {
+    process.env.DIRECT_COMPOSITION = direct;
+    const tracks: TrackInput[] = ["first", "broken", "last"].map((trackId, i) => ({
+      trackId, participantId: "p", participantName: "P", kind: "video", rawPath: `${trackId}.webm`, offsetMs: i * 1000,
+    }));
+    const ffmpeg = vi.mocked(run);
+    ffmpeg.mockReset();
+    ffmpeg.mockImplementation(async (_bin, args) => {
+      if (args.includes("broken.webm")) throw new FfmpegError("ffmpeg exited", reason);
+      const path = args.at(-1);
+      if (path?.startsWith(dir)) await writeFile(path, "");
+      return "";
+    });
+    const skipped: SkippedTrack[] = [];
+    const result = renderRecording(tracks, { ffmpeg: "ffmpeg", ffprobe: "ffprobe", workDir: dir,
+      durationMs: 4000, videoQuality: "720p", font: null, onSkipped: (value) => skipped.push(value) });
+    await expect(result).rejects.toMatchObject({ stderrTail: reason });
+    expect(skipped).toEqual([]);
+  } finally {
+    if (old === undefined) delete process.env.DIRECT_COMPOSITION;
+    else process.env.DIRECT_COMPOSITION = old;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

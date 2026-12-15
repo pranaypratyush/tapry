@@ -671,6 +671,54 @@ exec ${quote(ffmpeg)} "$@"
         } finally { release(); await stale; spy.mockRestore(); }
       }, 30000);
 
+      it.each(["false", "true"] as const)("keeps the previous revision on a track ENOSPC with direct=%s", async (direct) => {
+        const settings = await t.hostBrowser.patch(`/studios/${t.studio.id}`, { settings: { levelLoudness: false, nameLabels: false } });
+        expect(settings.status).toBe(200);
+        const audioId = await uploadTrack([media]);
+        await uploadTrack([camera()], { kind: "video" });
+        t.tick(2000);
+        await stop();
+        vi.stubEnv("DIRECT_COMPOSITION", "false");
+        await runner().drain();
+        const old = await published();
+        expect(old.length).toBeGreaterThan(0);
+        const marker = join(dir, "disk-output-path");
+        const bin = join(dir, "disk-full.cjs");
+        writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const result = spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: 'inherit' });
+if (result.status !== 0) process.exit(result.status ?? 2);
+const direct = args.includes('-filter_complex') && args.some(a => a.includes('/direct-'));
+const track = args.at(-1).endsWith('/' + ${JSON.stringify(audioId)} + '.wav');
+if (direct || track) {
+  if (track) fs.writeFileSync(${JSON.stringify(marker)}, args.at(-1));
+  process.stderr.write('No space left on device\\n');
+  process.exit(28);
+}
+`, { mode: 0o700 });
+        expect((await t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`)).status).toBe(202);
+        vi.stubEnv("DIRECT_COMPOSITION", direct);
+        const upload = vi.spyOn(storage, "uploadFrom");
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          await new JobRunner(t.db, storage, { ffmpeg: bin, ffprobe, maxAttempts: 1 }).drain();
+          expect(existsSync(marker)).toBe(true);
+          expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
+          const [job] = await t.db.query<{ status: string; error: string }>("SELECT status, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording' ORDER BY created_at DESC LIMIT 1", [t.recordingId]);
+          expect(job).toMatchObject({ status: "failed", error: expect.stringContaining("No space left on device") });
+          expect(await published()).toEqual(old);
+          expect((await snapshot())[0]).toMatchObject({ processing: "failed", revision: 1 });
+          expect(upload).not.toHaveBeenCalled();
+          expect(log.mock.calls.flat().map(String).some((line) => line.includes("[worker] left"))).toBe(false);
+          const events = warn.mock.calls.flat().map(String).filter((line) => line.includes("direct_composition_fallback"));
+          expect(events).toHaveLength(direct === "true" ? 1 : 0);
+          for (const output of old) expect(storage.objects.has(output.storage_key)).toBe(true);
+        } finally { upload.mockRestore(); log.mockRestore(); warn.mockRestore(); vi.unstubAllEnvs(); }
+      }, 60000);
+
       it("cleans scratch and retries after a render write runs out of space", async () => {
         const trackId = await uploadTrack([media]);
         t.tick(2000);
