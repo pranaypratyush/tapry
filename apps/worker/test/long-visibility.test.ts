@@ -81,7 +81,9 @@ it.skipIf(!hasFfmpeg).each([
   const { dir, opts, tracks, commands } = await fixture();
   const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
   for (let i = 0; i < turns; i++) speech.get(i % 2 ? "b" : "a")!.push([i * 2.5, (i + 1) * 2.5]);
-  vi.mocked(detectSpeech).mockResolvedValueOnce(speech.get("a")!).mockResolvedValueOnce(speech.get("b")!);
+  // Supply the same two speakers again if the direct attempt retries conventionally.
+  let microphone = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => speech.get(microphone++ % 2 ? "b" : "a")!);
   const durationMs = turns * 2500;
   expect(speakerShots(speech, durationMs / 1000, new Set(["a", "b"]))).toHaveLength(turns);
   vi.stubEnv("DIRECT_COMPOSITION", direct ? "true" : undefined);
