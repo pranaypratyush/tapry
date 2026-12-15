@@ -1131,6 +1131,69 @@ if (direct || fallback) {
     expect(await readFile(prior, "utf8")).toBe("previous export");
   }, 60000);
 
+  it.each([
+    ["cancel", "staging"], ["cancel", "speech"], ["failure", "staging"],
+    ["failure", "speech"], ["storage", "staging"], ["storage", "speech"],
+  ] as const)("handles rejoined speaker %s during %s", async (mode, stage) => {
+    const { dir, tracks, opts } = await speakerFixture(false, true);
+    const executable = join(dir, "rejoin-stage.cjs");
+    const marker = join(dir, "rejoin-stage-marker");
+    const prior = join(dir, "previous.mp4");
+    await writeFile(prior, "previous export");
+    await writeFile(executable, `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
+if (result.status !== 0) process.exit(result.status ?? 2);
+const target = ${JSON.stringify(stage)} === "staging" ? args.at(-1).endsWith("host-mic-rejoin.part.wav") : args.some(a => a.startsWith("silencedetect="));
+const direct = args.some(a => a.startsWith(${JSON.stringify(join(dir, "direct-"))}));
+if (target && (direct || ${mode === "storage"})) {
+  fs.writeFileSync(${JSON.stringify(marker)}, direct ? "direct" : "conventional");
+  ${mode === "cancel" ? "setInterval(() => {}, 1000);" : mode === "storage" ? "process.stderr.write('No space left on device\\n'); process.exit(28);" : "process.exit(42);"}
+}
+`, { mode: 0o700 });
+    vi.stubEnv("DIRECT_COMPOSITION", "true");
+    expect(await canDirectCompose(tracks, opts)).toBe(true);
+    const fallback = vi.fn();
+    const controller = new AbortController();
+    const result = withCancel(controller.signal, () => renderRecording(tracks, {
+      ...opts, ffmpeg: executable, onDirectCompositionFallback: fallback,
+    }));
+    const settled = result.catch((error: unknown) => error);
+    try {
+      await vi.waitFor(async () => expect(await readFile(marker, "utf8")).toBe("direct"), { timeout: 20000 });
+      if (mode === "cancel") {
+        const scratch = (await readdir(dir)).find((name) => name.startsWith("direct-"));
+        expect(scratch).toBeDefined();
+        const staged = await readdir(join(dir, scratch!));
+        if (stage === "staging") expect(staged).toEqual(expect.arrayContaining(["mic.part.wav", "host-mic-rejoin.part.wav"]));
+        else expect(staged).toEqual(expect.arrayContaining(["track-1.wav", "track-3.wav"]));
+      }
+    } finally {
+      if (mode === "cancel") controller.abort();
+      await settled;
+    }
+    if (mode === "cancel") {
+      expect(await settled).toBeInstanceOf(CancelledError);
+      expect(fallback).not.toHaveBeenCalled();
+    } else if (mode === "storage") {
+      expect(await settled).toMatchObject({ stderrTail: expect.stringContaining("No space left on device") });
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(await readFile(marker, "utf8")).toBe("conventional");
+    } else {
+      const files = await result;
+      expect(files.map((file) => file.kind)).toEqual(["video", "audio", "video", "audio", "combined"]);
+      expect(fallback).toHaveBeenCalledTimes(stage === "staging" ? 1 : 0);
+      expect(files.every((file) => file.path.includes(stage === "staging" ? "/conventional-" : "/direct-"))).toBe(true);
+    }
+    if (!(mode === "failure" && stage === "speech")) {
+      expect((await readdir(dir)).filter((name) => name.startsWith("direct-"))).toEqual([]);
+    }
+    if (mode === "storage") expect((await readdir(dir)).filter((name) => name.startsWith("conventional-"))).toEqual([]);
+    expect(await readFile(prior, "utf8")).toBe("previous export");
+  }, 90000);
+
   it.each(["failure", "cancel"] as const)("cleans staged speaker audio and overlapping shares on %s", async (mode) => {
     const { dir, tracks, opts } = await speakerFixture(true, true);
     const { executable, marker, trace } = await wrapper(dir, mode);

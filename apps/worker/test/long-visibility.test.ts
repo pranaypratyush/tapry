@@ -87,7 +87,8 @@ it.skipIf(!hasFfmpeg).each([
   let microphone = 0;
   vi.mocked(detectSpeech).mockImplementation(async () => speech.get(microphone++ % 2 ? "b" : "a")!);
   const durationMs = turns * 2500;
-  expect(speakerShots(speech, durationMs / 1000, new Set(["a", "b"]))).toHaveLength(turns);
+  const shots = speakerShots(speech, durationMs / 1000, new Set(["a", "b"]));
+  expect(shots).toHaveLength(turns);
   vi.stubEnv("DIRECT_COMPOSITION", direct ? "true" : undefined);
   const options = { ...opts, durationMs, combinedLayout: "speaker" as const, onDirectCompositionFallback: vi.fn() };
   if (direct) {
@@ -100,6 +101,17 @@ it.skipIf(!hasFfmpeg).each([
   expect(files.at(-1)!.path.includes("/direct-")).toBe(direct);
   const calls = await commands();
   expect(termsByOverlay(calls.at(-1)!)).toEqual([turns / 2, turns / 2]);
+  // Check every actual FFmpeg interval, including the last shot far beyond the output cap.
+  if (mode === "conventional") {
+    const command = calls.at(-1)!;
+    const graph = command[command.indexOf("-filter_complex") + 1]!;
+    const expressions = [...graph.matchAll(/:enable='([^']+)'/g)].map((match) => match[1]!);
+    for (const [index, id] of ["a", "b"].entries()) {
+      const expected = shots.filter((shot) => shot.id === id).map(({ start, end }) =>
+        `between(t,${Math.round(start * 1000) / 1000},${Math.round(end * 1000) / 1000})`);
+      expect(expressions[index]!.match(/between\(t,[^)]*\)/g)).toEqual(expected);
+    }
+  }
   // At a shared endpoint the second overlay still covers the returning first speaker.
   const sampled = luma(files.at(-1)!.path)([59, 60, 61, 119, 120, 121]);
   expect(sampled).toEqual([71, 167, 167, 167, 167, 71]);
