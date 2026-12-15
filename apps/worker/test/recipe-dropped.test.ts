@@ -32,10 +32,13 @@ it('reports an unreadable overlapping piece and merges both remaining recipe pie
     const outputs = await renderRecording(tracks, { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', workDir: dir, durationMs: 4000, videoQuality: '720p', font: null, onSkipped: s => skipped.push(s) });
     expect(skipped.map(s => s.trackId)).toEqual(['broken']);
     expect(outputs.some(o => o.kind === 'video')).toBe(true);
-    const merge = ffmpeg.mock.calls.find(([, args]) => args.at(-1) === join(dir, 'first.mp4'))![1];
-    expect(merge).toContain(join(dir, 'first.part.mp4'));
-    expect(merge).toContain(join(dir, 'last.part.mp4'));
-    expect(merge).not.toContain(join(dir, 'broken.part.mp4'));
+    const video = outputs.find((output) => output.trackId === 'first' && output.kind === 'video')!;
+    const merge = ffmpeg.mock.calls.find(([, args]) => args.at(-1) === video.path)![1];
+    const part = (trackId: string) => ffmpeg.mock.calls.find(([, args]) =>
+      args.includes(`${trackId}.webm`) && args.at(-1)?.endsWith('.part.mp4'))![1].at(-1)!;
+    expect(merge).toContain(part('first'));
+    expect(merge).toContain(part('last'));
+    expect(merge).not.toContain(part('broken'));
     expect(merge.join(' ')).toContain('blend=all_mode=lighten');
   } finally {
     await rm(dir, { recursive: true, force: true });
