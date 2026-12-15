@@ -45,12 +45,18 @@ async function fixture(cameraSize = "160x90") {
   return { dir, tracks, opts };
 }
 
-async function screenFixture(repeated = false) {
+type ShareShape = "single" | "disjoint" | "overlap" | "touching";
+
+async function screenFixture(shape: ShareShape = "single") {
   const { dir, tracks, opts } = await fixture("80x90");
-  const windows = repeated ? [[500, 1125], [1250, 1375]] : [[500, 1125]];
+  const secondStart = { disjoint: 1250, overlap: 875, touching: 1125 };
+  const windows = [[500, 1125], ...(shape === "single" ? [] : [[secondStart[shape], 1375]])];
   const shares: TrackInput[] = windows.map(([offsetMs, endOffsetMs], i) => {
     const rawPath = join(dir, `share-${i}.webm`);
-    media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${i ? "white" : "gray"}:s=160x90:r=12:d=0.25`,
+    // During an overlap, the earlier piece is brighter. Last-piece-wins would turn it gray.
+    const color = (shape === "overlap" ? i === 0 : i === 1) ? "white" : "gray";
+    media("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${color}:s=160x90:r=12:d=0.25`,
+      ...(shape === "overlap" || shape === "touching" ? ["-vf", "drawbox=x=60:y=25:w=40:h=35:c=0x999084:t=2"] : []),
       "-c:v", "libvpx-vp9", rawPath]);
     return { ...tracks[0]!, kind: "screen", trackId: `share-${i}`, rawPath, offsetMs: offsetMs!, endOffsetMs };
   });
@@ -630,8 +636,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect((await readdir(dir)).some((path) => path.startsWith("direct-"))).toBe(false);
   }, 45000);
 
-  it.each([false, true])("matches conventional share intervals, crops and streams (repeated=%s)", async (repeated) => {
-    const { dir, tracks, opts, shares } = await screenFixture(repeated);
+  it.each(["single", "disjoint", "touching", "overlap"] as const)(
+    "matches conventional share intervals, crops and streams (%s)", async (shape) => {
+    const { dir, tracks, opts, shares } = await screenFixture(shape);
+    const repeated = shares.length > 1;
     const font = (await findFont())!;
     expect(font).toBeTruthy();
     const { executable, trace, report } = await wrapper(dir, "normal", true);
@@ -639,6 +647,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     vi.stubEnv("DIRECT_COMPOSITION", "false");
     const conventional = await renderRecording(tracks, { ...labelledOpts, workDir: join(dir, "conventional") });
     vi.stubEnv("DIRECT_COMPOSITION", "true");
+    expect(await canDirectCompose(tracks, labelledOpts)).toBe(true);
     const direct = await renderRecording(tracks, { ...labelledOpts, ffmpeg: executable });
     const commands = await argv(trace);
     expect(commands).toHaveLength(1);
@@ -662,7 +671,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect(outputContract(direct)).toEqual(outputContract(conventional));
     const screen = direct.find((file) => file.kind === "screen")!;
     const combined = direct.at(-1)!;
-    const intervals = repeated ? [[0.5, 1.125], [1.25, 1.375]] : [[0.5, 1.125]];
+    const intervals = shares.map((share) => [share.offsetMs / 1000, share.endOffsetMs! / 1000]);
     expect(screen.intervals).toEqual(intervals);
     expect(inspect(screen.path)).toEqual({ duration: 1.5, streams: ["video"], size: [1920, 1080], frames: [36] });
     expect(inspect(combined.path)).toMatchObject({ duration: 1.5, streams: ["video", "audio"], size: [1920, 1080], frames: [36, expect.any(Number)] });
@@ -670,7 +679,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     const [host, guest, grid] = await sourceReferences(dir, tracks, font);
     const screenRef = join(dir, "screen-reference.mkv");
     const stages = intervals.map(([start, end], i) =>
-      `[${i}:v]fps=24,tpad=start_duration=${start}:stop_duration=1.5:stop_mode=clone,setpts=N,scale=1920:1080,` +
+      `[${i}:v]fps=24,tpad=stop=-1:stop_mode=clone,tpad=start_duration=${start},scale=1920:1080,` +
       `drawbox=c=black:t=fill:enable='gte(t,${end})'[share${i}]`);
     const screenMap = repeated ? "[screen]" : "[share0]";
     if (repeated) stages.push("[share0][share1]blend=all_mode=lighten[screen]");
@@ -687,7 +696,7 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       const video = videos[i]!;
       const baseline = lumaSsim(conventional.find((file) => file.fileName === video.fileName)!.path, reference);
       const candidate = lumaSsim(video.path, reference);
-      console.info("Screen-share SSIM", video.kind, { repeated, baseline, candidate });
+      console.info("Screen-share SSIM", video.kind, { shape, baseline, candidate });
       expect(candidate, video.fileName).toBeGreaterThanOrEqual(baseline - 0.005);
     }
     for (const file of direct.filter((file) => file.kind === "audio" || file.kind === "combined")) {
@@ -703,11 +712,18 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         "-an", "-f", "null", "-"]))?.[1],
     );
     const oldCombined = conventional.at(-1)!;
-    for (const [frame, scene, pip] of [[11, 16, 16], [12, 126, 43], [13, 126, 43], [26, 126, 43], [27, 16, 43], [28, 16, 16],
-      ...(repeated ? [[29, 16, 16], [30, 235, 43], [32, 235, 43], [33, 16, 43], [34, 16, 16]] : [])]) {
+    const first = shape === "overlap" ? 235 : 126;
+    const boundary = {
+      single: [[27, 16, 43], [28, 16, 16]],
+      disjoint: [[27, 16, 43], [28, 16, 16], [29, 16, 16], [30, 235, 43], [31, 235, 43]],
+      touching: [[27, 235, 43], [28, 235, 43]],
+      overlap: [[20, 235, 43], [21, 235, 43], [22, 235, 43], [27, 126, 43], [28, 126, 43]],
+    };
+    for (const [frame, scene, pip] of [[11, 16, 16], [12, first, 43], [13, first, 43], [26, first, 43],
+      ...boundary[shape], ...(repeated ? [[32, shape === "overlap" ? 126 : 235, 43], [33, 16, 43], [34, 16, 16]] : [])]) {
       const baseline = [crop(oldCombined.path, frame!, "16:16:100:100"), crop(oldCombined.path, frame!, "16:16:1550:864")];
       const candidate = [crop(combined.path, frame!, "16:16:100:100"), crop(combined.path, frame!, "16:16:1550:864")];
-      console.info("Share boundary frame", { repeated, frame, baseline, candidate });
+      console.info("Share boundary frame", { shape, frame, baseline, candidate });
       for (const [i, target] of [scene!, pip!].entries()) {
         expect(Math.abs(baseline[i]! - target)).toBeLessThan(4);
         expect(Math.abs(candidate[i]! - baseline[i]!)).toBeLessThan(4);
@@ -715,14 +731,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
       expect(Math.abs(crop(screen.path, frame!, "16:16:100:100") - scene!)).toBeLessThan(4);
     }
     expect(crop(combined.path, 11, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
-    expect(crop(combined.path, 12, "110:50:4:755", "YMAX")).toBeLessThan(140);
-    expect(crop(combined.path, 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
-    if (repeated) {
-      shares[1]!.offsetMs = 1000;
-      expect(await canDirectCompose(tracks, opts)).toBe(false);
-      shares[1]!.offsetMs = 1125;
-      expect(await canDirectCompose(tracks, opts)).toBe(false);
-    }
+    expect(crop(combined.path, shape === "overlap" ? 27 : 12, "110:50:4:755", "YMAX")).toBeLessThan(145);
+    expect(crop(combined.path, repeated ? 34 : 28, "110:50:4:755", "YMAX")).toBeGreaterThan(180);
+    shares[0]!.endOffsetMs = shares[0]!.offsetMs;
+    expect(await canDirectCompose(tracks, opts)).toBe(false);
   }, 60000);
 
   it.each([false, true])("matches speaker cuts and overlapping share ownership (sharing=%s)", async (sharing) => {
@@ -906,10 +918,14 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
   it.each([
     ["failure", "plain"], ["cancel", "plain"], ["failure", "labelled"], ["cancel", "labelled"],
     ["failure", "reconnect"], ["cancel", "reconnect"], ["failure", "screen"], ["cancel", "screen"],
+    ["failure", "same-screen"], ["cancel", "same-screen"],
   ] as const)("cleans direct outputs on %s and only falls back on failure (%s)", async (mode, shape) => {
     const reconnect = shape === "reconnect";
-    const screen = shape === "screen";
-    const { dir, tracks, opts } = await (reconnect ? reconnectFixture() : screen ? screenFixture() : fixture());
+    const sameScreen = shape === "same-screen";
+    const screen = shape === "screen" || sameScreen;
+    const { dir, tracks, opts } = await (
+      reconnect ? reconnectFixture() : screen ? screenFixture(sameScreen ? "overlap" : "single") : fixture()
+    );
     const { executable, marker, trace } = await wrapper(dir, mode);
     const prior = join(dir, "combined.mp4");
     await writeFile(prior, "previous export");
@@ -955,9 +971,10 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
         expect(outputs.map((output) => output.fileName))
           .toEqual(["Host - video.mp4", "Host - audio.wav", "Guest - video.mp4",
             ...(reconnect ? ["Guest - audio.wav"] : screen ? ["Host - screen.mp4"] : []), "Combined.mp4"]);
-        if (screen) expect(outputs.find((output) => output.kind === "screen")!.intervals).toEqual([[0.5, 1.125]]);
+        if (screen) expect(outputs.find((output) => output.kind === "screen")!.intervals)
+          .toEqual(sameScreen ? [[0.5, 1.125], [0.875, 1.375]] : [[0.5, 1.125]]);
         for (const output of outputs) expect(inspect(output.path).duration).toBe(1.5);
-        expect(commands).toHaveLength(reconnect ? 11 : screen ? 7 : 5);
+        expect(commands).toHaveLength(reconnect ? 11 : sameScreen ? 8 : screen ? 7 : 5);
         const event = {
           event: "direct_composition_fallback", reason: expect.stringMatching(/^Direct composition failed:.*exited with 42$/),
           ffmpegExitCode: 42, elapsedMs: expect.any(Number),
