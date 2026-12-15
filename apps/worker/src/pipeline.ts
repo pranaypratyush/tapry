@@ -1734,8 +1734,19 @@ async function renderCombined(
 
   const path = join(opts.workDir, "combined.mp4");
   const prefix = ["-y", "-hide_banner", "-nostdin"];
+  const graph = filters.join(";");
+  let filterArgs = ["-filter_complex", graph];
+  // Linux limits each argument to 128 KiB even when the total command is much smaller.
+  if (Buffer.byteLength(graph) > 100_000) {
+    const script = join(opts.workDir, "combined-filter.txt");
+    await writeFile(script, graph);
+    const help = await run(opts.ffmpeg, ["-hide_banner", "-h", "long"], { timeoutMs: 10_000, maxOutputBytes: 1_000_000 });
+    const legacy = help.match(/^\s*-filter_complex_script\b[^\n]*/m)?.[0];
+    // FFmpeg 5.1 needs the legacy option; newer versions deprecate and remove it.
+    filterArgs = [legacy && !/deprecated/i.test(legacy) ? "-filter_complex_script" : "-/filter_complex", script];
+  }
   const compositeArgs = [
-    ...prefix, ...args, "-filter_complex", filters.join(";"), "-map", `[${canvas}]`,
+    ...prefix, ...args, ...filterArgs, "-map", `[${canvas}]`,
     ...(mixAudio ? ["-map", "[a]", ...AAC_ARGS] : []),
     "-t", duration, ...h264Args(encoder, 23), "-r", rate(opts),
     "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,

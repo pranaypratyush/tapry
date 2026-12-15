@@ -33,7 +33,7 @@ const hasFfmpeg = (() => {
   } catch { return false; }
 })();
 
-async function fixture() {
+async function fixture(legacyHelp = false) {
   const dir = await mkdtemp(join(tmpdir(), "tapry-long-visibility-"));
   dirs.push(dir);
   const tracks: TrackInput[] = [];
@@ -51,6 +51,8 @@ async function fixture() {
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 require("node:fs").appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
+if (${legacyHelp} && args.includes("-h")) { process.stdout.write("-filter_complex_script filename read graph from file\\n"); process.exit(0); }
+if (${legacyHelp} && args.includes("-filter_complex_script")) args[args.indexOf("-filter_complex_script")] = "-/filter_complex";
 for (let i = 0; i < args.length - 1; i++) if (args[i] === "-t") args[i + 1] = "5.25";
 const result = spawnSync("ffmpeg", args, { stdio: "inherit" });
 process.exit(result.status ?? 2);
@@ -129,3 +131,30 @@ it.skipIf(!hasFfmpeg)("renders a conventional screen and PiP with 101 intervals"
   console.info("Screen graph", JSON.stringify({ intervals: intervals.length, frames, scene, pip,
     graphBytes: Buffer.byteLength(command[command.indexOf("-filter_complex") + 1]!) }));
 }, 60000);
+
+it.skipIf(!hasFfmpeg).each([false, true])("renders a 6000-shot conventional speaker graph from a file (legacy help: %s)", async (legacyHelp) => {
+  const { dir, opts, tracks, commands } = await fixture(legacyHelp);
+  const turns = 6000;
+  const speech = new Map<string, Interval[]>([["a", []], ["b", []]]);
+  for (let i = 0; i < turns; i++) speech.get(i % 2 ? "b" : "a")!.push([i * 2.5, (i + 1) * 2.5]);
+  let microphone = 0;
+  vi.mocked(detectSpeech).mockImplementation(async () => speech.get(microphone++ % 2 ? "b" : "a")!);
+  expect(speakerShots(speech, turns * 2.5, new Set(["a", "b"]))).toHaveLength(turns);
+  vi.stubEnv("DIRECT_COMPOSITION", undefined);
+  const files = await renderRecording(tracks, { ...opts, durationMs: turns * 2500, combinedLayout: "speaker" });
+  expect(files).toHaveLength(5);
+  const calls = await commands();
+  const command = calls.at(-1)!;
+  const optionIndex = Math.max(command.indexOf("-filter_complex_script"), command.indexOf("-/filter_complex"));
+  expect(optionIndex).toBeGreaterThan(-1);
+  expect(command[optionIndex]).toBe(legacyHelp ? "-filter_complex_script" : "-/filter_complex");
+  expect(command).not.toContain("-filter_complex");
+  const scriptPath = command[optionIndex + 1]!;
+  expect(scriptPath.startsWith(`${dir}/`)).toBe(true);
+  const graph = await readFile(scriptPath, "utf8");
+  expect(Buffer.byteLength(graph)).toBeGreaterThan(131071);
+  expect((graph.match(/between\(t,/g) ?? [])).toHaveLength(turns);
+  expect(luma(files.at(-1)!.path)([59, 60, 61, 119, 120, 121])).toEqual([71, 167, 167, 167, 167, 71]);
+  await rm(dir, { recursive: true, force: true });
+  await expect(readFile(scriptPath)).rejects.toMatchObject({ code: "ENOENT" });
+}, 120000);
