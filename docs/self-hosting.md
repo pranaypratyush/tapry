@@ -169,7 +169,8 @@ graph. It supports recordings up to 30 minutes with at most one microphone piece
 per participant. Speaker names follow the same settings as grid names.
 
 Screen windows from camera participants use a full-frame layer and bottom-right
-camera picture-in-picture. Different participants can share at the same time. A
+camera picture-in-picture. Overlapping pieces of one screen use the conventional
+lighten blend. Different participants can share at the same time. A
 later screen layer and its picture-in-picture cover earlier layers, including at
 a shared endpoint. Each screen export is black outside its share windows. The
 speaker or grid layout resumes after the last inclusive screen interval.
@@ -180,10 +181,10 @@ x264 output uses `max(1, floor(6 × CPUs / 16))`. Hosts with 16 or more availabl
 CPUs keep four decoder and six encoder threads respectively.
 
 With the flag unset, or for other jobs, the worker uses the conventional renderer.
-This includes larger input sets, participants without cameras, overlapping or
-touching pieces of one screen, speaker jobs over 30 minutes or with microphone
-rejoins, effects and masks, logos,
-levelled or FLAC audio, guest-only exports, 4K and hardware decoding or encoding. If an admitted
+This includes larger input sets, participants without cameras, invalid screen
+windows, speaker jobs over 30 minutes or with microphone rejoins, effects and
+masks, logos, levelled or FLAC audio, guest-only exports, 4K and hardware decoding
+or encoding. If an admitted
 direct render returns an FFmpeg error, the worker removes its partial outputs and
 retries conventionally. The conventional renderer decides which unreadable pieces
 to skip. The worker logs a `direct_composition_fallback` JSON line with the reason,

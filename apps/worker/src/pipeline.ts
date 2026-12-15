@@ -745,13 +745,9 @@ export async function canDirectCompose(tracks: TrackInput[], opts: PipelineOptio
   if (opts.combinedLayout === "speaker" && (opts.durationMs > MAX_DIRECT_SPEAKER_MS ||
       recipes.some((recipe) => recipe.kind === "audio" && recipe.mergePieces))) return false;
 
-  for (const recipe of recipes.filter((recipe) => recipe.kind === "screen")) {
-    const windows = screenIntervals(recipe.pieces, opts.durationMs).sort(([a], [b]) => a - b);
-    // Cross-owner overlaps are composited by layer order. Keep touching or overlapping
-    // pieces of the same screen on the conventional two-stage encode.
-    if (windows.length !== recipe.pieces.length || windows.some(([start], i) =>
-      i > 0 && Math.round(start * 1000) <= Math.round(windows[i - 1]![1] * 1000))) return false;
-  }
+  // Pieces of one screen are aligned and lighten-blended like camera reconnects.
+  if (recipes.some((recipe) => recipe.kind === "screen" &&
+      screenIntervals(recipe.pieces, opts.durationMs).length !== recipe.pieces.length)) return false;
 
   try {
     for (const track of tracks) {
