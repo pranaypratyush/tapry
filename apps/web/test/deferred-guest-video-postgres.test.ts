@@ -76,10 +76,18 @@ async function withDatabase<T>(body: (fixture: {
 }
 
 async function applyMigrationPrefix(db: Queryable, count: number) {
-  await db.query("CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-  for (const [i, migration] of MIGRATIONS.slice(0, count).entries()) {
-    for (const statement of migration.split(/;\s*$/m).filter((s) => s.trim())) await db.query(statement);
-    await db.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
+  // Seed the legacy fixture without paying a disk flush for each setup statement.
+  await db.query("BEGIN");
+  try {
+    await db.query("CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+    for (const [i, migration] of MIGRATIONS.slice(0, count).entries()) {
+      for (const statement of migration.split(/;\s*$/m).filter((s) => s.trim())) await db.query(statement);
+      await db.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
+    }
+    await db.query("COMMIT");
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
   }
 }
 
@@ -569,7 +577,10 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
         state: "failed",
         error: { message: expect.stringMatching(/migration 46.*lock.*restart/i), cause: { code: "55P03" } },
       });
-      expect(await before.query("SELECT pid FROM pg_stat_activity WHERE pid = $1", [waiters[0]!.pid])).toEqual([]);
+      await expect.poll(async () => {
+        await before.query("SELECT pg_stat_clear_snapshot()");
+        return before.query("SELECT pid FROM pg_stat_activity WHERE pid = $1", [waiters[0]!.pid]);
+      }, { timeout: 1000, interval: 25 }).toEqual([]);
       expect(await before.query(ledgerSql)).toEqual(prefix);
       expect(await before.query(
         "SELECT 1 FROM information_schema.columns WHERE table_name = 'recordings' AND column_name = 'published_guest_video_recipe'",
