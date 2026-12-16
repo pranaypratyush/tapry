@@ -209,9 +209,16 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 
 ## Operating
 
-- **Update:** `git pull && docker compose up -d --build` (or, with release images, set the new
-  `TAPRY_VERSION` in `.env` and `docker compose pull && docker compose up -d --no-build`).
-  Database migrations run on start. Read the [changelog](../CHANGELOG.md) first.
+- **Update:** Read the [changelog](../CHANGELOG.md) and build or pull the new image before the
+  maintenance window. Database migrations run when the new app starts. Schedule the window away
+  from the backup job and wait for active recordings, uploads, jobs, and database transactions to finish.
+  From the Compose directory, stop external traffic with `docker compose stop caddy`, then stop the
+  app with `docker compose stop worker web`. Leave PostgreSQL running. Run `./backup.sh` **after**
+  the stop, verify the dump, and copy the backup off-host. Start only `web` with
+  `docker compose up -d --no-deps web`. Once web is healthy on the updated database, bring up the
+  updated worker with `docker compose up -d worker`, then restore traffic with `docker compose up -d caddy`.
+  If startup reports a migration lock timeout, let the blocking backup or transaction finish before
+  restarting web. The next start retries from the last committed version.
 - **Updating an install made before 0.4:** add `DATA_NAME=opentake` to `.env` first. It names
   the Compose project (so the volumes), the database and the bucket; new installs get
   `DATA_NAME=tapry` from `setup.sh`, and Compose refuses to start without it, so an older install
@@ -224,9 +231,33 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
     secret), checks the dump can be read back, and removes backups older than 14 days
     (`BACKUP_DIR`, `KEEP_DAYS`). Run it nightly, for example with a line in `/etc/cron.d`:
     `17 3 * * * root /opt/tapry/deploy/compose/backup.sh >> /var/log/tapry-backup.log 2>&1`.
-    To restore: `docker compose stop web worker`, then
-    `docker compose exec -T postgres pg_restore -U "$DATA_NAME" -d "$DATA_NAME" --clean --if-exists < db-<time>.dump`,
-    then `docker compose start web worker`.
+  - *Restoring the database:* Restore into a fresh, empty database. An in-place
+    `pg_restore --clean` with a pre-update dump can fail when newer tables depend on backed-up
+    tables, leaving a partially restored database. A restore returns data to the time of the
+    backup. Stop caddy, web and worker, and take a backup of the stopped install before restoring.
+    Set `DATA_NAME` to the install's existing database name and `BACKUP_DUMP` to the chosen dump
+    path. Keep the same Compose project and media bucket. From the Compose directory, preserve
+    the current database under a spare name and restore a new database under the original name.
+
+    ```sh
+    (
+      set -eu
+      : "${DATA_NAME:?set the existing database name}" "${BACKUP_DUMP:?set the dump path}"
+      retained_db="${DATA_NAME}_before_restore"
+      docker compose exec -T postgres psql -X --set=ON_ERROR_STOP=1 \
+        -U "$DATA_NAME" -d postgres -v current_db="$DATA_NAME" -v retained_db="$retained_db" <<'SQL'
+    ALTER DATABASE :"current_db" RENAME TO :"retained_db";
+    SQL
+      docker compose exec -T postgres createdb -U "$DATA_NAME" --maintenance-db=postgres \
+        --template=template0 --owner="$DATA_NAME" "$DATA_NAME"
+      docker compose exec -T postgres pg_restore -U "$DATA_NAME" -d "$DATA_NAME" \
+        --exit-on-error --single-transaction < "$BACKUP_DUMP"
+    )
+    ```
+
+    If a command fails, leave the app stopped and resolve the error before proceeding. Verify the
+    restored data and migration history before starting the matching release's web service, then
+    worker and caddy. Keep the retained database until the restore is verified.
   - *The recordings' media* (the `seaweedfs-data` volume, or your S3 bucket) is not in that
     backup: it is large, and a copy on the same disk protects against nothing. Use your
     provider's server backups or snapshots, or your bucket's replication.
@@ -273,9 +304,20 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   combined-first revisions with deferred guest videos. To get the full exports, use **Process
   again** while the original uploads are still available. Once purged, the server cannot regenerate
   those files.
-  When rolling back to binaries that predate guest-video cancellation, stop web and worker services
-  before running this SQL. Older binaries treat cancelled work as terminal. Reset those rows so
-  hosts can retry after re-enabling the feature, provided the original uploads are still available.
+- **Rolling back app binaries:** For a release that can run on the updated schema, stop caddy,
+  worker and web and switch back to the older image. Keep the database in place, including all
+  `schema_migrations` rows, the new tables and columns, and the widened constraint. Start web
+  first, then worker and caddy after web is healthy.
+  If the older release predates deferred guest video, skip the reset below. It ignores deferred
+  work, pauses its storage cleanup until a newer worker returns, and may show a negative count of
+  unapplied migrations on the admin Health page. Restarting does not clear that count. Before later
+  enabling deferred guest video, clear `published_guest_video_recipe` and `queued_export_recipe`
+  for recordings reprocessed by that older release. Use **Process again** to save a current recipe
+  while the originals remain.
+
+  Run this reset only when switching to a build that supports deferred guest video but predates
+  cancellation, and run it while the app is stopped. It lets hosts retry cancelled work after
+  re-enabling the feature, while the originals are available.
 
   ```sql
   UPDATE deferred_guest_video_work SET state = 'failed', locked_until = NULL WHERE state = 'cancelled';

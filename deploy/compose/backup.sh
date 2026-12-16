@@ -11,10 +11,8 @@
 # backups or bucket replication for it. Recordings are useless without this database, and this
 # database is of little use without the recordings: keep both.
 #
-# Restore the database into a stopped app (docs/self-hosting.md, "Backups"):
-#   docker compose stop web worker
-#   docker compose exec -T postgres pg_restore -U "$DATA_NAME" -d "$DATA_NAME" --clean --if-exists < db-<time>.dump
-#   docker compose start web worker
+# Restore with caddy, web and worker stopped, into an empty database.
+# Follow the fresh-database procedure in docs/self-hosting.md, "Backups".
 #
 # The files hold personal data and secrets: the folder is readable by root only.
 set -eu
