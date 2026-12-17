@@ -251,8 +251,8 @@ test("a guest can send live video after a codec failure without recording their 
     await expect(host.getByText("Recording unavailable", { exact: true }).first()).toBeVisible();
     await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "on");
     await expect.poll(() => hostUploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
-    await host.getByRole("button", { name: "Stop recording" }).click();
-    await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "off");
+    await stopRecording(host);
+    await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "off", { timeout: 30_000 });
     await expect(guest.getByText("Your device is not recording.", { exact: false }).first()).toBeVisible();
     expect((await sampleProbe(guest)).attempts.some(a => a.timeslice !== undefined)).toBe(false);
     expect(requests).toEqual([]);
@@ -386,8 +386,16 @@ async function expectEveryChunk(guest: Page, evidence: UploadEvidence) {
   await expect.poll(() => localChunks(guest)).toEqual([]);
 }
 
-const record = (host: Page) => host.getByRole("button", { name: "Record", exact: true }).click();
-const stopRecording = (host: Page) => host.getByRole("button", { name: "Stop recording" }).click();
+async function recordingAction(host: Page, name: "Record" | "Stop recording", path: RegExp) {
+  const [response] = await Promise.all([
+    host.waitForResponse(res => res.request().method() === "POST" && path.test(new URL(res.url()).pathname), { timeout: 60_000 }),
+    host.getByRole("button", { name, exact: true }).click(),
+  ]);
+  expect(response.ok()).toBe(true);
+}
+
+const record = (host: Page) => recordingAction(host, "Record", /\/recordings$/);
+const stopRecording = (host: Page) => recordingAction(host, "Stop recording", /\/recordings\/[^/]+\/stop$/);
 const uploaded = (guest: Page) => expect(guest.getByTestId("local-upload")).toContainText("All of your recording is uploaded", { timeout: 60_000 });
 
 test("bounded health samples warn, reduce two sender levels and recover without splitting capture", async ({ page: host, browser }) => {
