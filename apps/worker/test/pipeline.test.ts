@@ -1161,6 +1161,22 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         const rightRatio = detail(result.video.path, "right") / refRight;
         // Sample grayscale rows near the horizontal step in the source.
         const frame = execFileSync(ffmpeg, ["-v", "error", "-ss", "1.5", "-i", result.video.path, "-frames:v", "1", "-vf", "format=gray", "-f", "rawvideo", "pipe:1"], { maxBuffer: 2_000_000 });
+        const referenceFrame = execFileSync(ffmpeg, ["-v", "error", "-ss", "1.5", "-i", reference.video.path, "-frames:v", "1", "-vf", "format=gray", "-f", "rawvideo", "pipe:1"], { maxBuffer: 2_000_000 });
+        const stepWidth = (pixels: Buffer, x: number) => {
+          const lo = pixels[330 * 1280 + x]!, hi = pixels[390 * 1280 + x]!;
+          const crossing = (fraction: number) => {
+            for (let y = 340; y < 380; y++) {
+              const v = (pixels[y * 1280 + x]! - lo) / (hi - lo);
+              if (v >= fraction) {
+                const previous = (pixels[(y - 1) * 1280 + x]! - lo) / (hi - lo);
+                return y - 1 + (fraction - previous) / (v - previous);
+              }
+            }
+            return NaN;
+          };
+          return crossing(0.9) - crossing(0.1);
+        };
+        const personWidths = [280, 300, 320].map((x) => [stepWidth(referenceFrame, x), stepWidth(frame, x)]);
         const widths = [354, 355, 356, 357, 362, 363, 364, 365].map((y) => {
           const row = frame.subarray(y * 1280, (y + 1) * 1280);
           const avg = (start: number, end: number) => row.subarray(start, end).reduce((a, b) => a + b, 0) / (end - start);
@@ -1182,7 +1198,10 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         const sorted = widths.map((v) => v.width).sort((a, b) => a - b);
         // At 720p the mask feather uses sigma 720/270 = 2.67 pixels. Without
         // that feather, mask scaling alone measures 4 pixels in the control.
-        expect(sorted[4]).toBeGreaterThan(4);
+        expect(sorted[4]).toBeGreaterThan(5);
+        // Interpolate the step's 10–90% crossings: integer widths miss mild blur.
+        // A down/up-scale control widens this edge by 0.38 px on FFmpeg n9.1.
+        expect(personWidths.every(([reference, actual]) => actual! <= reference! + 0.3), JSON.stringify(personWidths)).toBe(true);
         expect(widths.every((v) => v.start >= 630 && v.end <= 650)).toBe(true);
       });
 
