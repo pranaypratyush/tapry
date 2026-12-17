@@ -56,6 +56,37 @@ it("includes a stall after a short burst in the measured cadence", async () => {
   expect(clone.stop).toHaveBeenCalledOnce();
 });
 
+it("reports 30 fps at 1080p when the camera delivers 90 evenly spaced frames in three seconds", async () => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  const clone = { stop: vi.fn() };
+  vi.stubGlobal("MediaStreamTrackProcessor", class { readable = new ReadableStream({ start(controller) {
+    for (let n = 0; n < 90; n++) {
+      setTimeout(() => controller.enqueue({
+        timestamp: Math.round(n * 1_000_000 / 30), displayWidth: 1920, displayHeight: 1080, close() {},
+      }), Math.round(n * 1000 / 30));
+    }
+  } }); });
+  const result = sampleCameraCadence({ clone: () => clone } as unknown as MediaStreamTrack);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(await result).toEqual({ fps: 30, width: 1920, height: 1080 });
+});
+
+it("reports an evenly spaced 1.5 fps from a track requested at 20 fps", async () => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  const clone = { stop: vi.fn() };
+  vi.stubGlobal("MediaStreamTrackProcessor", class { readable = new ReadableStream({ start(controller) {
+    for (let n = 0; n < 4; n++) {
+      setTimeout(() => controller.enqueue({
+        timestamp: Math.round(n * 1_000_000 / 1.5), displayWidth: 640, displayHeight: 480, close() {},
+      }), 400 + Math.round(n * 1000 / 1.5));
+    }
+  } }); });
+  const track = { clone: () => clone, getConstraints: () => ({ frameRate: { ideal: 20 } }) };
+  const result = sampleCameraCadence(track as unknown as MediaStreamTrack);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(await result).toEqual({ fps: 1.5, width: 640, height: 480 });
+});
+
 it("cancels a sample when the owner goes away", async () => {
   const clone = { stop: vi.fn() };
   const cancel = vi.fn();

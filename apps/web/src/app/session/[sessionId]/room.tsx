@@ -27,7 +27,7 @@ import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { ChatDot, ChatPanel, useChat, useChatPanel } from "./chat-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { RecapEmail } from "./recap-email";
-import { buildConstraints } from "@/lib/media/media";
+import { buildConstraints, requestedCameraRate } from "@/lib/media/media";
 import { watchInputRecovery } from "@/lib/media/recover-inputs";
 import { followSession, latestSessionState, type ConnectionStatus } from "@/lib/client/session-events";
 import { FilterDot, type ReadyToJoin } from "./green-room";
@@ -62,19 +62,20 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const hasCamera = !!cameraTrack;
   const [captureLow, setCaptureLow] = useState(false);
   const setCaptureLoad = call.setCaptureLoad;
+  const captureRate = requestedCameraRate(ticket.studio.settings, ready.choice);
   useEffect(() => {
     if (!localActive || !cameraTrack) { setCaptureLow(false); void setCaptureLoad(0); return; }
     const health = new CaptureHealth();
     const stop = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const sample = async () => {
-      if (document.hidden || !cameraTrack.enabled || cameraTrack.readyState !== "live") {
-        health.observe(null, Number(ticket.studio.settings.frameRate));
+      if (document.hidden || cameraOff || cameraTrack.readyState !== "live") {
+        health.observe(null, captureRate);
       } else {
         const measured = await sampleCameraCadence(cameraTrack, { signal: stop.signal });
         if (stop.signal.aborted) return;
         const before = health.level;
-        const result = health.observe(measured?.fps ?? null, Number(ticket.studio.settings.frameRate));
+        const result = health.observe(document.hidden ? null : measured?.fps ?? null, captureRate);
         if (result.low !== null) setCaptureLow(result.low || result.level > 0);
         if (before !== result.level) void setCaptureLoad(result.level);
       }
@@ -82,7 +83,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
     };
     void sample();
     return () => { stop.abort(); clearTimeout(timer); void setCaptureLoad(0); };
-  }, [localActive, cameraTrack, setCaptureLoad, ticket.studio.settings.frameRate]);
+  }, [localActive, cameraTrack, setCaptureLoad, captureRate, cameraOff]);
   const filtersPanel = useFiltersPanel(true);
   const chatPanel = useChatPanel();
   // Background blur: where the person is, from its own copy of the camera. The mask is drawn
@@ -466,7 +467,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
         </Notice>
       )}
       {ready.callOnly && <Notice tone="warn">{t("room.callOnlyNotice")}</Notice>}
-      {captureLow && <Notice tone="warn">{t("recording.captureSlow")}</Notice>}
+      {captureLow && !cameraOff && <Notice tone="warn">{t("recording.captureSlow")}</Notice>}
       {recorderError && <Notice tone="danger">Recording problem: {recorderError}</Notice>}
       {screenNote && (
         <Notice tone="warn" data-testid="screen-note">

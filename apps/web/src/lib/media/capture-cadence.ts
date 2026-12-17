@@ -25,6 +25,8 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
     const sampleStarted = performance.now();
     let first: number | undefined;
     let last: number | undefined;
+    let firstArrival = 0;
+    let lastArrival = 0;
     let count = 0;
     let width = 0, height = 0;
     while (true) {
@@ -39,7 +41,11 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
       const frame = next.value;
       try {
         if (!Number.isFinite(frame.timestamp) || frame.timestamp < 0 || (last !== undefined && frame.timestamp <= last)) return null;
-        first ??= frame.timestamp;
+        lastArrival = performance.now();
+        if (first === undefined) {
+          first = frame.timestamp;
+          firstArrival = lastArrival;
+        }
         last = frame.timestamp;
         width = frame.displayWidth;
         height = frame.displayHeight;
@@ -48,8 +54,14 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
       if (count >= 300) break;
     }
     if (opts.signal?.aborted || count < 2 || first === undefined || last === undefined || last <= first || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
-    // Include stalls around the burst rather than extrapolating from two early frames.
-    const spanMs = Math.max((last - first) / 1000, performance.now() - sampleStarted);
+    const frameSpan = (last - first) / 1000;
+    const period = frameSpan / (count - 1);
+    const leading = firstArrival - sampleStarted;
+    const trailing = performance.now() - lastArrival;
+    // The sample can open or close between frames. Count long gaps as stalls,
+    // while allowing one normal frame interval at each edge.
+    const edge = period * 1.5;
+    const spanMs = Math.max(frameSpan, lastArrival - firstArrival + (leading > edge ? leading : 0) + (trailing > edge ? trailing : 0));
     return { fps: Math.round(((count - 1) * 1000 / spanMs) * 10) / 10, width, height };
   } catch {
     return null;

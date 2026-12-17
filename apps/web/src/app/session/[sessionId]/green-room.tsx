@@ -2,7 +2,7 @@
 
 import { useT } from "@/lib/i18n/client";
 import { checkStorage, requestPersistentStorage, withDeadline } from "@tapry/recorder";
-import { NO_FILTERS, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
+import { NO_FILTERS, videoTier, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, cn, Field, Notice, RecDot, Select } from "@/components/ui";
 import { apiFetch } from "@/lib/client/api";
@@ -24,6 +24,7 @@ import {
   looksLikeHeadphones,
   meterFraction,
   networkCheck,
+  requestedCameraRate,
   storageCheck,
   type Check,
   type DeviceChoice,
@@ -48,7 +49,8 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const settings = ticket.studio.settings;
   // Key named before the rename to Tapry, so saved device choices carry over.
   const [choice, setChoice] = useStoredState<DeviceChoice>("devices", { headphones: false });
-  const constraints = useMemo(() => buildConstraints(settings, choice), [settings, choice]);
+  const [lowerCameraMode, setLowerCameraMode] = useState(false);
+  const constraints = useMemo(() => buildConstraints(settings, { ...choice, lowerCameraMode }), [settings, choice, lowerCameraMode]);
   const { stream, status, problem, retry, handOff } = useLocalMedia(constraints);
   const devices = useDevices(status); // re-list once permission makes labels visible
   const level = useMicLevel(stream);
@@ -65,17 +67,22 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   // so it is ready (and they have seen it) before they go in.
   const blur = useBackgroundBlur(hasPicture ? stream : null, prefs);
 
-  const [cadence, setCadence] = useState<CameraCadence | null | undefined>(undefined);
+  const [cameraSample, setCameraSample] = useState<{ stream: MediaStream; cadence: CameraCadence | null } | null>(null);
   useEffect(() => {
     const track = stream?.getVideoTracks().find(t => t.readyState === "live");
-    setCadence(undefined);
-    if (!track || !hasPicture) return;
+    if (!stream || !track || !hasPicture || status !== "live") return;
     const stop = new AbortController();
     void sampleCameraCadence(track, { signal: stop.signal }).then(result => {
-      if (!stop.signal.aborted) setCadence(result);
+      if (!stop.signal.aborted) setCameraSample({ stream, cadence: result });
     });
     return () => stop.abort();
-  }, [stream, hasPicture]);
+  }, [stream, hasPicture, status]);
+  const cameraChecked = !hasPicture || cameraSample?.stream === stream;
+  const cadence = cameraSample?.stream === stream ? cameraSample?.cadence : undefined;
+  const requested = requestedCameraRate(settings, { ...choice, lowerCameraMode });
+  const requestedSize = videoTier(lowerCameraMode ? "720p" : settings.videoQuality);
+  const belowRate = !!cadence && cadence.fps < requested;
+  const belowSize = !!cadence && (cadence.width < requestedSize.width || cadence.height < requestedSize.height);
 
   const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed">("idle");
   const [sampleAttempt, setSampleAttempt] = useState(0);
@@ -133,7 +140,8 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const blocking = checks.some((c) => c.tone === "danger");
   // Waits for the clock estimate: without it this person's recording is placed by their own clock.
   const sampleReady = recordingSample === "ready" && sampledStream.current === stream && !!recordingMimes;
-  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining && (sampleReady || (ticket.role === "host" && producer));
+  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining &&
+    ((sampleReady && cameraChecked) || (ticket.role === "host" && producer));
 
   const { offered: callOnlyOffered, allowed: callOnlyAllowed } = callOnlyAvailability({
     role: ticket.role, sample: recordingSample, status, hasStream: !!stream, hasClock: !!clock, joining, checks,
@@ -159,7 +167,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer,
+    onJoin({ stream: handOff() ?? stream, choice: { ...choice, lowerCameraMode }, clock, producer: ticket.role === "host" && producer,
       ...(callOnly ? { callOnly: true } : sampleReady && recordingMimes ? { recordingMimes } : {}) });
   }
 
@@ -209,10 +217,26 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
             className="animate-fade-up"
           />
         )}
-        {hasPicture && cadence !== undefined && (
-          <Notice tone={cadence && cadence.fps < Number(settings.frameRate) ? "warn" : "info"}>
-            {cadence ? t("gr.cameraMeasured", { width: cadence.width, height: cadence.height, fps: cadence.fps, requested: settings.frameRate }) : t("gr.cameraUnknown")}
-            {cadence && cadence.fps < Number(settings.frameRate) && <span> {t("gr.cameraBelow")}</span>}
+        {status === "live" && hasPicture && cameraChecked && (
+          <Notice tone={belowRate || belowSize ? "warn" : "info"}>
+            {cadence ? t("gr.cameraMeasured", { width: cadence.width, height: cadence.height, fps: cadence.fps, requested }) : t("gr.cameraUnknown")}
+            {belowRate && <span> {t("gr.cameraBelow")}</span>}
+            {belowSize && <span> {t("gr.cameraBelowSize")}</span>}
+            {!!cadence && cadence.width >= 1920 && cadence.height >= 1080 && cadence.fps >= 30 && <span> {t("gr.cameraTarget")}</span>}
+            {(belowRate || belowSize) && !lowerCameraMode && (
+              <Button variant="secondary" className="mt-3" disabled={joining} onClick={() => {
+                setCameraSample(null);
+                setRecordingMimes(null);
+                setLowerCameraMode(true);
+              }}>{t("gr.cameraLowerMode")}</Button>
+            )}
+            {lowerCameraMode && (
+              <Button variant="secondary" className="mt-3" disabled={joining} onClick={() => {
+                setCameraSample(null);
+                setRecordingMimes(null);
+                setLowerCameraMode(false);
+              }}>{t("gr.cameraStudioMode")}</Button>
+            )}
           </Notice>
         )}
         {recordingSample !== "idle" && (
