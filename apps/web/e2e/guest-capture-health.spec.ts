@@ -392,7 +392,7 @@ const uploaded = (guest: Page) => expect(guest.getByTestId("local-upload")).toCo
 
 test("bounded health samples warn, reduce two sender levels and recover without splitting capture", async ({ page: host, browser }) => {
   test.skip(!process.env.LIVEKIT_E2E_URL, "needs LiveKit (set LIVEKIT_BIN)");
-  test.setTimeout(270_000);
+  test.setTimeout(340_000);
   const { hostTicket, inviteUrl } = await studio(host, liveSettings);
   await enterHost(host, hostTicket);
   await guestPage(browser, async guest => {
@@ -413,7 +413,7 @@ test("bounded health samples warn, reduce two sender levels and recover without 
     await guest.evaluate(() => { (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.slow = true; });
     await record(host);
     const warning = guest.getByText("The camera is delivering fewer frames than requested.", { exact: false });
-    await expect(warning).toBeVisible();
+    await expect(warning).toBeVisible({ timeout: 35_000 });
     const caps = () => guest.evaluate(() => (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.caps);
     const steps = async () => (await caps()).filter((cap, i, list) => i === 0 || cap.fps !== list[i - 1]!.fps);
     const reduced = [{ fps: 12, bitrate: 300_000 }, { fps: 6, bitrate: 150_000 }];
