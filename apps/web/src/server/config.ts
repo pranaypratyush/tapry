@@ -2,7 +2,7 @@
 // standalone worker (worker-main.ts), so both read the same variables the same way.
 import { z } from "zod";
 import { planId, type PlanId } from "@tapry/shared";
-import type { VideoEncoder } from "@tapry/worker";
+import { DEFAULT_HTTP_ASR_MODEL, DEFAULT_HTTP_ASR_TIMEOUT_MS, loopbackAsrUrl, type HttpAsrOptions, type VideoEncoder } from "@tapry/worker";
 import type { PaddleCheckoutConfig } from "./billing";
 import type { WebhookConfig } from "./billing-webhooks";
 import type { CallConfig } from "./call";
@@ -48,7 +48,12 @@ const env = z.object({
   FFPROBE_PATH: z.string().default("ffprobe"),
   VIDEO_ENCODER: z.enum(["libx264", "h264_nvenc"]).default("libx264"),
   VIDEO_HWACCEL: z.enum(["none", "cuda"]).default("none"),
-  /** Transcripts: set WHISPER_MODEL (a whisper.cpp ggml model file) to turn them on. */
+  TRANSCRIBE_BACKEND: z.enum(["whisper", "http"]).default("whisper"),
+  TRANSCRIBE_URL: unsetIfEmpty(z.string()),
+  TRANSCRIBE_MODEL: z.string().min(1).default(DEFAULT_HTTP_ASR_MODEL),
+  TRANSCRIBE_LANGUAGE: z.enum(["auto", "hi", "en"]).default("auto"),
+  TRANSCRIBE_TIMEOUT_MS: z.coerce.number().int().min(100).max(600_000).default(DEFAULT_HTTP_ASR_TIMEOUT_MS),
+  /** Whisper transcription is on when a ggml model file is configured. */
   WHISPER_PATH: z.string().default("whisper-cli"),
   WHISPER_MODEL: unsetIfEmpty(z.string()),
   WHISPER_VAD_MODEL: unsetIfEmpty(z.string()),
@@ -159,6 +164,7 @@ export interface WorkerConfig {
   videoEncoder?: VideoEncoder;
   videoHwaccel?: "none" | "cuda";
   whisper?: { whisper: string; model: string; vadModel?: string; threads: number };
+  httpAsr?: Omit<HttpAsrOptions, "ffmpeg">;
   /** AI notes: the models this server may use (see notes.ts). */
   notes?: { local?: { url: string; model: string }; outside?: { apiKey: string; model: string } };
   font?: string;
@@ -239,7 +245,14 @@ export function loadConfig(source: Record<string, string | undefined> = process.
       ffprobe: cfg.FFPROBE_PATH,
       videoEncoder: cfg.VIDEO_ENCODER,
       videoHwaccel: cfg.VIDEO_HWACCEL,
-      whisper: cfg.WHISPER_MODEL
+      httpAsr: cfg.TRANSCRIBE_BACKEND === "http" ? {
+        backend: "http",
+        url: loopbackAsrUrl(cfg.TRANSCRIBE_URL).href,
+        model: cfg.TRANSCRIBE_MODEL,
+        language: cfg.TRANSCRIBE_LANGUAGE,
+        requestTimeoutMs: cfg.TRANSCRIBE_TIMEOUT_MS,
+      } : undefined,
+      whisper: cfg.TRANSCRIBE_BACKEND === "whisper" && cfg.WHISPER_MODEL
         ? { whisper: cfg.WHISPER_PATH, model: cfg.WHISPER_MODEL, vadModel: cfg.WHISPER_VAD_MODEL, threads: cfg.WHISPER_THREADS }
         : undefined,
       notes: {

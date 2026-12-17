@@ -19,7 +19,8 @@ export interface ServerInfo {
   storage: { endpoint: string | null; region: string; bucket: string; accessKeyId: string };
   /** RAW_RETENTION_DAYS; null keeps the originals. */
   rawRetentionDays: number | null;
-  /** WHISPER_MODEL on this web server (a separate worker reports its own). */
+  /** Model settings on this web server (a separate worker reports its own). */
+  httpAsrModel?: string;
   whisperModel: string | null;
   emailOn: boolean;
   updateRepo: string | null;
@@ -425,16 +426,18 @@ export class LibraryService {
   }
 
   /**
-   * The transcript model the running workers use (its file name), or null when transcripts are off.
-   * `found` is false when a running worker reports the file missing (transcripts then fail), and
-   * null when no worker is running to say.
+   * The transcript model the running workers use, or null when transcripts are off.
+   * `found` reports the Whisper model file check when a worker has checked it.
    */
   async transcriptsModel(): Promise<{ name: string; found: boolean | null } | null> {
     const rows = await this.db.query<{ info: WorkerInfo }>(
       "SELECT info FROM workers WHERE seen_at > now() - ($1::int * interval '1 millisecond') ORDER BY seen_at DESC",
       [3 * HEARTBEAT_MS],
     );
-    const whisper = rows.find((r) => r.info?.whisper)?.info.whisper;
+    const info = rows.find((r) => r.info?.httpAsr || r.info?.whisper)?.info;
+    const http = info?.httpAsr?.model ?? (!info ? this.info.httpAsrModel : undefined);
+    if (http) return { name: `${http} (HTTP ASR, approximate timestamps)`, found: null };
+    const whisper = info?.whisper;
     const model = whisper?.model ?? this.info.whisperModel;
     return model ? { name: basename(model), found: whisper ? whisper.modelFound : null } : null;
   }

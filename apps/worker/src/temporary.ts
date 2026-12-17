@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const marker = ".tapry-owner";
-const names = /^tapry-(?:job|whisper|clips|notes)-.+$/;
+const names = /^tapry-(?:job|whisper|asr|clips|notes)-.+$/;
 export interface TemporaryOwner {
   jobId: string;
   attempts: number;
@@ -18,7 +18,7 @@ export function withTemporaryJob<T>(owner: TemporaryOwner, work: () => Promise<T
   return jobScope.run(owner, work);
 }
 
-export async function makeTemporaryDirectory(prefix: "job" | "whisper" | "clips" | "notes") {
+export async function makeTemporaryDirectory(prefix: "job" | "whisper" | "asr" | "clips" | "notes") {
   const dir = await mkdtemp(join(tmpdir(), `tapry-${prefix}-`));
   try {
     const owner = jobScope.getStore();

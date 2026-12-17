@@ -138,14 +138,30 @@ covers seeking and filter startup before the first output.
 
 ## Transcripts
 
-On by default. Each person's audio is transcribed separately with whisper.cpp (language
-detected per speaker), then merged into `Transcript.txt`, `.docx`, `.srt` and `.vtt` with speaker names.
+On by default in the Docker image. Each person's audio is transcribed separately, then merged into `Transcript.txt`, `.docx`, `.srt` and `.vtt` with speaker names.
 They appear on the recording a little after its audio and video files.
 
 - **Model:** the image ships Whisper `base` (multilingual, 148 MB). For better accuracy, build
   with `--build-arg WHISPER_MODEL=small --build-arg WHISPER_MODEL_SHA256=<sha>` (466 MB, ~3x slower).
 - **Speed:** CPU only. `WHISPER_THREADS` (default 4) sets how many cores one transcript uses.
-- **Off:** set `WHISPER_MODEL=` (empty) in `.env` and `docker compose up -d`.
+- **Off:** with the default Whisper backend, set `WHISPER_MODEL=` (empty) in `.env` and run `docker compose up -d`.
+
+### Local HTTP transcription
+
+Set `TRANSCRIBE_BACKEND=http` and `TRANSCRIBE_URL=http://127.0.0.1:18580/v1/audio/transcriptions`
+to select an audio.cpp-compatible engine. The engine must be reachable on loopback in the worker's
+network namespace. Use `127.0.0.1`, `localhost` (IPv4 loopback), or `[::1]` over plain HTTP.
+The worker sends multipart `file` (16 kHz mono PCM WAV), `model` (`TRANSCRIBE_MODEL`,
+default `qwen3-asr`), and an optional `language` field. Set `TRANSCRIBE_LANGUAGE=hi` or
+`en` to send `Hindi` or `English` to the engine. `auto` (default) omits the hint. For the benchmark sidecar at
+`/transcribe`, the same field takes `auto`, `hi`, or `en` directly. The API does not report the detected
+language. `TRANSCRIBE_TIMEOUT_MS` bounds each attempt (default 120,000 ms). Transient
+connection errors, timeouts, HTTP 429 and server errors get up to two retries.
+
+The [audio.cpp offline API](https://github.com/0xShug0/audio.cpp/blob/main/app/server/api.md#post-v1audiotranscriptions)
+returns text without speech timestamps. Tapry uses **approximate timing** from 30-second windows
+with one second of overlap and removes matching words across adjacent boundaries. Transcript and
+subtitle cues show the window times. They can differ from when the words were spoken.
 
 ## Names on the combined video
 
