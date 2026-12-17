@@ -525,6 +525,8 @@ export interface TimedMask {
   ranges: TimeRange[];
   /** Interior stretches within ranges that need whole-frame blur. */
   gaps?: TimeRange[];
+  /** First and last packet times on the recording timeline, when known. */
+  sourceRange?: TimeRange;
 }
 
 /**
@@ -545,12 +547,13 @@ export function timedBlurGraph(o: {
     `[0:v]${o.look ? `${o.look},` : ""}${o.align},${o.scale},format=yuv420p,split=${n + 2}[base][soft]${o.masks.map((_, k) => `[sharp${k}]`).join("")}`,
     `[soft]gblur=sigma=${num(o.height / 54)}${backgrounds.length > 1 ? `,split=${backgrounds.length}` : ""}${backgrounds.join("")}`,
   ];
+  const duringFallback = (a: number, b: number) =>
+    o.blurOffAt?.has(b) ? `gte(t,${sec(a)})*lt(t,${sec(b)})` : during(a, b);
   let last = "base";
   if (gaps.length) {
     // At a switch-off the frame belongs to the next state. At mask handoffs keep
     // covering the endpoint so it stays blurred while the gap disables the mask.
-    const when = sumEnableTerms(gaps.map(([a, b]) =>
-      o.blurOffAt?.has(b) ? `gte(t,${sec(a)})*lt(t,${sec(b)})` : during(a, b)));
+    const when = sumEnableTerms(gaps.map(([a, b]) => duringFallback(a, b)));
     graph.push(`[base][whole]overlay=format=yuv420:enable='${when}'[gapBlur]`);
     last = "gapBlur";
   }
@@ -568,7 +571,10 @@ export function timedBlurGraph(o: {
     ]
       .filter(Boolean)
       .join(",");
-    const when = duringAny(m.ranges);
+    // Short tails use black mask padding, which blurs the whole frame.
+    const sourceEnd = m.sourceRange?.[1];
+    const when = sumEnableTerms(m.ranges.map(([a, b]) =>
+      sourceEnd !== undefined && b > sourceEnd ? duringFallback(a, b) : during(a, b)));
     const enabled = m.gaps?.length ? `(${when})*not(${duringAny(mergeTimeRanges(m.gaps))})` : when;
     graph.push(
       `[${k + 1}:v]${mask}[mask${k}]`,

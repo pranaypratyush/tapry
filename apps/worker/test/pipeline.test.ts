@@ -1395,15 +1395,19 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           expect(out.failed).toEqual([]);
         });
 
-        it.each([undefined, "true"])("blurs uncovered edges only while blur is on (direct %s)", async (direct) => {
-          const mask = await makeMask("mask-short-coverage.webm", 0.2);
+        it.each([
+          [undefined, 0.2], ["true", 0.2], [undefined, 0.7], ["true", 0.7],
+        ] as const)("blurs uncovered edges only while blur is on (direct %s, mask %s s)", async (direct, maskSeconds) => {
+          const mask = await makeMask(`mask-short-coverage-${maskSeconds}.webm`, maskSeconds);
           vi.stubEnv("DIRECT_COMPOSITION", direct);
           try {
-            const out = await render(`blur-uncovered-edges-${direct}`, camera({
+            const out = await render(`blur-uncovered-edges-${direct}-${maskSeconds}`, camera({
               filters: undefined, filterSpans: [{ fromMs: 500, toMs: 2900, filters: BLUR }],
               masks: [{ rawPath: mask, offsetMs: 1550 }],
             }));
             const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
+            expect(kept("right", 2.9), "right on the first blur-off frame").toBeGreaterThan(0.8);
+            expect(kept("left", 2.9), "left on the first blur-off frame").toBeGreaterThan(0.8);
             expect(kept("right", 0.3)).toBeGreaterThan(0.8);
             for (const side of ["left", "right"] as const) {
               expect(kept(side, 0.4666), `${side} before blur turns on`).toBeGreaterThan(0.8);
@@ -1417,8 +1421,6 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
             }
             expect(kept("left", 1.6)).toBeGreaterThan(0.8);
             expect(kept("right", 1.6)).toBeLessThan(0.25);
-            expect(kept("right", 2.9)).toBeGreaterThan(0.8);
-            expect(kept("left", 2.9)).toBeGreaterThan(0.8);
             expect(kept("right", 2.95)).toBeGreaterThan(0.8);
             expect(out.directFallback).not.toHaveBeenCalled();
             expect(out.failed).toEqual([]);
