@@ -530,12 +530,12 @@ export interface TimedMask {
 /**
  * Background blur for part of the time only (-filter_complex, video out as [v]). Input 0 is
  * the camera, inputs 1.. the masks, in order. Each mask makes the blurred picture exactly as
- * `backgroundBlurGraph` does. Lay whole-frame blur over the plain picture during gaps,
+ * `backgroundBlurGraph` does. Lay whole-frame blur over the plain picture during uncovered times,
  * then layer each mask's picture during the stretches where it can be used.
  */
-export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; betweenMasks?: TimeRange[]; height: number; fps?: string; mirror?: string }): string {
+export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; uncovered?: TimeRange[]; height: number; fps?: string; mirror?: string }): string {
   const n = o.masks.length;
-  const gaps = mergeTimeRanges([...o.betweenMasks ?? [], ...o.masks.flatMap((m) => m.gaps ?? [])]);
+  const gaps = mergeTimeRanges([...o.uncovered ?? [], ...o.masks.flatMap((m) => m.gaps ?? [])]);
   const backgrounds = o.masks.map((_, k) => `[bg${k}]`);
   if (gaps.length) backgrounds.push("[whole]");
   const graph = [
@@ -925,7 +925,7 @@ async function directCameraPicture(
   if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
-    timedBlurGraph({ ...picture, masks: timed!.masks, betweenMasks: timed!.betweenMasks });
+    timedBlurGraph({ ...picture, masks: timed!.masks, uncovered: timed!.uncovered });
   const firstMask = inputCount + maskInputs.length;
   maskInputs.push(...masks.map((entry) => entry.rawPath));
   // Keep the conventional blur graph's own pads local to this camera.
@@ -1482,7 +1482,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
           ...await complexFilterArgs(timedBlurGraph({
             look, align, height: h, fps: video.fps, mirror,
             masks: timedBlur.masks,
-            betweenMasks: timedBlur.betweenMasks,
+            uncovered: timedBlur.uncovered,
             scale: multi ? `${scale}:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
           }), opts.ffmpeg, `${path}.filter.txt`),
@@ -1546,8 +1546,8 @@ function blurFallbackNotices(opts: PipelineOptions) {
 }
 
 /**
- * Intersect the masks with the camera's blur-on stretches. Long interior gaps and holes
- * between masks get whole-frame blur. Uncovered outer edges and unserved stretches are misses.
+ * Intersect the masks with the camera's blur-on stretches. When at least one mask can be
+ * used, uncovered time gets whole-frame blur. Without any usable mask the track is a miss.
  */
 async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">) {
   const videoStart = Math.max(0, track.offsetMs);
@@ -1588,18 +1588,12 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
     masks.push({ rawPath: mask.rawPath, maskOffsetMs: mask.offsetMs, ranges, sourceRange: [from, to], gaps: mergeTimeRanges(gaps) });
   }
   const coverage = mergeTimeRanges(masks.flatMap((m) => m.ranges));
-  const betweenMasks: TimeRange[] = [];
-  let missed = false;
-  for (const [start, end] of mergeTimeRanges(wanted)) {
-    for (const [a, b] of subtractTimeRanges([[start, end]], coverage)) {
-      if (a === start || b === end) missed = true;
-      else betweenMasks.push([a, b]);
-    }
-  }
+  const uncovered = masks.length ? subtractTimeRanges(mergeTimeRanges(wanted), coverage) : [];
+  const missed = !masks.length && wanted.length > 0;
 
   // Match the overlay order. A working mask can replace the fallback beneath it, while
   // the mask's short padded edges contribute whole-frame blur of their own.
-  let fallback = mergeTimeRanges([...betweenMasks, ...masks.flatMap((m) => m.gaps)]);
+  let fallback = mergeTimeRanges([...uncovered, ...masks.flatMap((m) => m.gaps)]);
   for (const { ranges, gaps, sourceRange } of masks) {
     const enabled = subtractTimeRanges(mergeTimeRanges(ranges), gaps);
     fallback = mergeTimeRanges([
@@ -1607,7 +1601,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
       ...subtractTimeRanges(enabled, [sourceRange]),
     ]);
   }
-  return { masks, betweenMasks, fallback, missed };
+  return { masks, uncovered, fallback, missed };
 }
 
 /**

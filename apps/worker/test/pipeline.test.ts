@@ -1367,7 +1367,7 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           expect(out.failed).toEqual([]);
         });
 
-        it("uses the other mask inside a gap and reports an uncovered tail despite mask overlap", async () => {
+        it("uses the other mask inside a gap and blurs the uncovered tail despite mask overlap", async () => {
           const covered = await makeMask("mask-overlap-left.webm", 1.8);
           const right = await makeMask("mask-overlap-right.webm", 1.8, 0);
           const gapped = join(dir, "mask-overlap-gapped.webm");
@@ -1380,17 +1380,47 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
           expect(kept("left", 1)).toBeGreaterThan(0.8);
           expect(kept("right", 1)).toBeLessThan(0.25);
-          expect(kept("right", 2.5)).toBeGreaterThan(0.8);
-          expect(out.failed).toEqual(SAM_VIDEO);
+          expect(kept("left", 2.5)).toBeLessThan(0.25);
+          expect(kept("right", 2.5)).toBeLessThan(0.25);
+          expect(out.failed).toEqual([]);
         });
 
-        it("a stretch with no mask to make it from stays as recorded, and the host is told; the rest is blurred", async () => {
-          const lateMask = await makeMask("mask-late2.webm", 1.5);
-          const out = await render("blur-part", camera({ filters: undefined, filterSpans: from(0), masks: [{ rawPath: lateMask, offsetMs: 1500 }] }));
-          expect(out.failed).toEqual(SAM_VIDEO);
-          expect(detail(out.video.path, "right", 0.7)).toBeGreaterThan(detail(asRecorded.video.path, "right", 0.7) * 0.8);
-          expect(detail(out.video.path, "right", 2.3)).toBeLessThan(detail(asRecorded.video.path, "right", 2.3) * 0.25);
-          // No mask at all: the file, as recorded, and told once.
+        it.each([undefined, "true"])("blurs uncovered edges only while blur is on (direct %s)", async (direct) => {
+          const mask = await makeMask("mask-short-coverage.webm", 0.2);
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const out = await render(`blur-uncovered-edges-${direct}`, camera({
+              filters: undefined, filterSpans: [{ fromMs: 500, toMs: 2900, filters: BLUR }],
+              masks: [{ rawPath: mask, offsetMs: 1550 }],
+            }));
+            const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
+            expect(kept("right", 0.3)).toBeGreaterThan(0.8);
+            for (const t of [0.8, 2.5]) {
+              for (const side of ["left", "right"] as const) {
+                expect(kept(side, t), `${side} edge detail at ${t}s`).toBeLessThan(0.25);
+              }
+            }
+            expect(kept("left", 1.6)).toBeGreaterThan(0.8);
+            expect(kept("right", 1.6)).toBeLessThan(0.25);
+            expect(kept("right", 2.95)).toBeGreaterThan(0.8);
+            expect(out.directFallback).not.toHaveBeenCalled();
+            expect(out.failed).toEqual([]);
+          } finally {
+            vi.unstubAllEnvs();
+          }
+        });
+
+        it.each([6000, 6100])("counts uncovered edges toward the whole-frame notice (duration %s ms)", async (durationMs) => {
+          const mask = join(dir, "mask-notice-edge.webm");
+          await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=white:s=256x144:r=10:d=1.1",
+            "-c:v", "libvpx", "-deadline", "realtime", "-an", mask]);
+          const out = await render(`blur-notice-edge-${durationMs}`, camera({
+            filters: undefined, endOffsetMs: durationMs, filterSpans: from(0), masks: [{ rawPath: mask, offsetMs: 2800 }],
+          }), durationMs);
+          expect(out.failed).toEqual(durationMs === 6000 ? [] : [{ ...SAM_VIDEO[0], blurFallbackMs: 5100 }]);
+        });
+
+        it("keeps a video without a usable mask as recorded and reports the miss", async () => {
           const none = await render("blur-part-none", camera({ filters: undefined, filterSpans: from(1500) }));
           expect(none.failed).toEqual(SAM_VIDEO);
           expect(detail(none.video.path, "right", 2.3)).toBeGreaterThan(detail(asRecorded.video.path, "right", 2.3) * 0.8);

@@ -11,8 +11,16 @@ export function formatBytes(bytes: number) {
   return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
 }
 
-/** "58 min", "1 h 4 min", "under a minute". */
-export function formatDuration(ms: number) {
+/** "58 min", "1 h 4 min", or, with seconds, "45 s" and "30 min 34 s". */
+export function formatDuration(ms: number, { includeSeconds = false } = {}) {
+  if (includeSeconds) {
+    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor(totalSeconds / 60) % 60;
+    const seconds = totalSeconds % 60;
+    return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`]
+      .filter(Boolean).join(" ") || "0 s";
+  }
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return "under a minute";
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`;

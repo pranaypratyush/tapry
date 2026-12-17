@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { FilterFailure as WorkerFilterFailure } from "@tapry/worker";
 import { apiFetch, ApiRequestError } from "@/lib/client/api";
+import { formatDuration } from "@/lib/format";
 import { Icon, Spinner } from "./ui-extra";
 import { Button } from "./ui";
 
@@ -90,7 +91,7 @@ export function RecordingFilters({
               <p>Filters couldn&apos;t be applied to {describeFilterFailures(missed)}, so {missed.length === 1 ? "it's" : "they're"} as recorded.</p>
             )}
             {filtersFailed.map(({ name, blurFallbackMs }, index) => blurFallbackMs !== undefined && (
-              <p key={index}>Background blur was unavailable for {blurFallbackMs / 1000} s in {name}&apos;s video. The whole picture was blurred during that time.</p>
+              <p key={index}>Background blur was unavailable for {formatDuration(blurFallbackMs, { includeSeconds: true })} in {name}&apos;s video. The whole picture was blurred during that time.</p>
             ))}
           </div>
         </div>
