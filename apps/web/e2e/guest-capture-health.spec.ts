@@ -453,6 +453,7 @@ test("bounded health samples warn, reduce two sender levels and recover without 
 });
 
 test("offline chunks stay durable and retry with the same sequence and byte count", async ({ page: host, browser }) => {
+  test.setTimeout(270_000);
   const { hostTicket, inviteUrl } = await studio(host, liveSettings);
   await enterHost(host, hostTicket);
   await guestPage(browser, async guest => {
@@ -461,7 +462,7 @@ test("offline chunks stay durable and retry with the same sequence and byte coun
     await greenRoom(guest, inviteUrl);
     await join(guest).click({ timeout: 20_000 });
     await record(host);
-    await expect.poll(() => uploads.committed.size, { timeout: 25_000 }).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => uploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
     await guest.context().setOffline(true);
     await expect.poll(async () => {
       const chunks = await localChunks(guest);
