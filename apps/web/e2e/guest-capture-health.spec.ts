@@ -337,16 +337,19 @@ function uploadEvidence(guest: Page) {
 }
 
 test.describe("camera mode qualification", () => {
-  // Chromium's default fake camera produces 20 fps even when getUserMedia requests more.
-  test.use({
-    launchOptions: {
+  let cameraBrowser: Browser;
+  test.beforeAll(async () => {
+    // Chromium's default fake camera produces 20 fps even when getUserMedia requests more.
+    cameraBrowser = await chromium.launch({
+      channel: "chromium",
       args: ["--use-fake-device-for-media-stream=fps=30", "--use-fake-ui-for-media-stream", "--mute-audio"],
-    },
+    });
   });
+  test.afterAll(async () => { await cameraBrowser?.close(); });
 
-  test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host, browser }) => {
+  test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host }) => {
     const { inviteUrl } = await studio(host, { frameRate: "24" });
-    await guestPage(browser, async guest => {
+    await guestPage(cameraBrowser, async guest => {
       await instrumentHealth(guest);
       await guest.addInitScript(() => {
         const devices = navigator.mediaDevices;
@@ -379,9 +382,9 @@ test.describe("camera mode qualification", () => {
     });
   });
 
-  test("a smaller mode with poorer cadence returns to the studio mode", async ({ page: host, browser }) => {
+  test("a smaller mode with poorer cadence returns to the studio mode", async ({ page: host }) => {
     const { inviteUrl } = await studio(host);
-    await guestPage(browser, async guest => {
+    await guestPage(cameraBrowser, async guest => {
       await guest.addInitScript(() => {
         const devices = navigator.mediaDevices;
         const open = devices.getUserMedia.bind(devices);
