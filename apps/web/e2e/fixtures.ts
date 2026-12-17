@@ -71,16 +71,22 @@ export const test = base.extend<{
     await page.addInitScript(() => {
       document.addEventListener("play", (e) => ((e.target as HTMLMediaElement).muted = true), true);
     });
-    // Record which formats MediaRecorder was actually created with.
+    // TrackRecorder starts with a timeslice. Green-room samples stop the native
+    // recorder without a timeslice and must not count toward session recorders.
     await page.addInitScript((mp4Only: boolean) => {
       const MR = window.MediaRecorder;
       if (!MR) return;
       const w = window as unknown as { __recordedMimeTypes: string[] };
       w.__recordedMimeTypes = [];
       class Spy extends MR {
+        private format: string;
         constructor(stream: MediaStream, options?: MediaRecorderOptions) {
           super(stream, options);
-          w.__recordedMimeTypes.push(options?.mimeType ?? "");
+          this.format = options?.mimeType ?? "";
+        }
+        start(timeslice?: number) {
+          super.start(timeslice);
+          if (timeslice !== undefined) w.__recordedMimeTypes.push(this.format);
         }
         static isTypeSupported(type: string) {
           return mp4Only && type.includes("webm") ? false : MR.isTypeSupported(type);

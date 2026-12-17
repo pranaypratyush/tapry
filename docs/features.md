@@ -64,7 +64,23 @@ section lists what has been tested and what hasn't.
 ## 2. The guest's side
 
 - **Join by link**, no account and nothing to install.
-- **Green room**: camera and microphone check, device choice, clock check, name.
+- **Green room**: choose a camera and mic, or turn the camera off for audio only. Tapry
+  shows the camera size and rate it measured alongside the requested rate where the
+  browser can measure frames. If the camera falls short, try the lower camera mode and
+  check the new measurement before joining. The studio mode remains available.
+- **Recording check**: Tapry tries the browser's recording formats, writes and reads
+  short samples on the device, then discards them without uploading them. The check
+  confirms that the samples can be read, with playback and sustained recording quality
+  outside its scope. If a check fails, try again or change devices. If the browser
+  blocks permission, allow the camera and mic for this site and select **Try again**.
+- **Join call without recording**: when local recording checks fail, guests can use
+  this option in a studio with a live call. The host sees that the guest's device
+  is not recording. Rejoin and pass the recording check to contribute local tracks.
+- **During recording**: where frame sampling is available, Tapry warns when the camera
+  delivers substantially fewer frames than requested. It can lower outgoing call
+  video in steps and restore it after sustained recovery. The local recording keeps
+  its capture settings. Keep the tab open through a disconnect so stored chunks can
+  finish uploading when the connection returns.
 - **Tech-check link** the host sends beforehand: camera, mic, headphones, measured upload
   speed against what the studio needs, and a 5-second test recording played back locally. The
   guest chooses whether to send the result to the host.
