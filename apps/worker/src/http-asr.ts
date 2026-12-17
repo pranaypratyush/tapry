@@ -155,15 +155,27 @@ function wordCues(words: Segment[]): Segment[] {
   return cues;
 }
 
+function normalizeComparison(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Cf}]/gu, "");
+}
+
+// An aligner can label only the Latin words in a mixed-script response.
+// Require the timed text to cover the transcript before using its offsets.
+function coversTranscript(spans: Segment[], text: string): boolean {
+  if (!spans.length) return false;
+  const compact = (value: string) => normalizeComparison(value).replace(/\s/gu, "");
+  const transcript = compact(text);
+  return Boolean(transcript) && compact(spans.map((span) => span.text).join(" ")) === transcript;
+}
+
 // Untimed text only has up to 320 ms of shared audio at a continuous cut. Compare
 // one token, and preserve a complete cue even if that cue is one repeated word.
 function stripContext(previous: string, text: string): string {
   const last = previous.match(/\S+$/u)?.[0];
   const next = /^(\S+)\s+(\S[\s\S]*)$/u.exec(text);
   if (!last || !next) return text;
-  const normalize = (token: string) => token.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Cf}]/gu, "");
-  const normalized = normalize(last);
-  return normalized && normalized === normalize(next[1]!) ? next[2]! : text;
+  const normalized = normalizeComparison(last);
+  return normalized && normalized === normalizeComparison(next[1]!) ? next[2]! : text;
 }
 
 export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOptions) {
@@ -185,10 +197,11 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
       const response = await requestTranscript(url, wav, opts);
       if (typeof response.language === "string" && response.language.trim()) language ??= response.language.trim();
       const words = timedSpans(response.words, response.sample_rate, "word");
-      const spans = words.length ? words : timedSpans(response.segments, response.sample_rate, "text");
+      const useWords = coversTranscript(words, response.text);
+      const spans = useWords ? words : timedSpans(response.segments, response.sample_rate, "text");
       const low = start / BYTES_PER_MS;
       const high = end / BYTES_PER_MS;
-      if (spans.length) {
+      if (useWords || coversTranscript(spans, response.text)) {
         const origin = uploadStart / BYTES_PER_MS;
         // The preceding window owns spans centered in the shared context.
         const owned = spans.flatMap((span) => {
@@ -197,7 +210,7 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
           if ((from + to) / 2 < low || from >= high) return [];
           return [{ startMs: Math.max(low, from), endMs: Math.min(high, to), text: span.text }];
         });
-        segments.push(...(words.length ? wordCues(owned) : owned));
+        segments.push(...(useWords ? wordCues(owned) : owned));
         previousText = "";
       } else {
         const text = response.text.trim();

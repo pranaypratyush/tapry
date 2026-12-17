@@ -164,8 +164,9 @@ forced aligner and set the default request option `return_timestamps` to true. T
 sample offsets to the recording timeline and assigns each timed span in a shared window boundary
 to one cue. The worker also accepts the plain `/v1/audio/transcriptions` endpoint.
 
-For text-only responses, Tapry estimates cue timing from energy-detected speech regions on each
-track. Cues last at most eight seconds. At a continuous-speech cut, up to 320 ms of shared audio
+When a response lacks timings or its timed text covers only part of the transcript, Tapry uses
+the full response text with estimated timing from energy-detected speech regions. These cues
+last at most eight seconds. At a continuous-speech cut, up to 320 ms of shared audio
 helps recognition and the worker compares one normalized boundary token. Background sound and
 quiet speech can affect approximate cues.
 

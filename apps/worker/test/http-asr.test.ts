@@ -151,7 +151,7 @@ describe("local HTTP ASR", () => {
     const url = (await listen((res, count) => {
       const words = count === 1 ? [word("OK", 7700, 7900)] :
         [word("ओके", 20, 220), word("OK", 520, 680)];
-      json(res, "transcript", { words, sample_rate: 8000, language: "en" });
+      json(res, words.map((span) => span.word).join(" ") + ".", { words, sample_rate: 8000, language: "en" });
     })) + "/details";
     await expect(run(await audio(12), url)).resolves.toEqual({
       language: "en", timing: "engine", segments: [
@@ -166,6 +166,38 @@ describe("local HTTP ASR", () => {
     }));
     await expect(run(await audio(), url + "/details")).resolves.toMatchObject({
       segments: [{ text: "hello", startMs: 250, endMs: 500 }], timing: "engine",
+    });
+  });
+
+  it("preserves Devanagari from the details endpoint without timings", async () => {
+    const url = await listen((res, count) => json(res, count === 1 ? "नमस्ते, आप कैसे हैं?" : "फिर मिलेंगे।"));
+    const result = await run(await audio(13, [[2, 11]]), url + "/details", { language: "hi" });
+    expect(result).toEqual({ language: "hi", timing: "approximate", segments: [
+      { text: "नमस्ते, आप कैसे हैं?", startMs: 2000, endMs: 10000 },
+      { text: "फिर मिलेंगे।", startMs: 10000, endMs: 11000 },
+    ] });
+    expect(requests).toHaveLength(2);
+  });
+
+  it("keeps full text per chunk when details alignment omits Hindi words", async () => {
+    const url = await listen((res, count) => {
+      const word = { word: "Okay", start_sample: 1600, end_sample: 4800 };
+      if (count === 1) {
+        json(res, "Okay.", { words: [word], sample_rate: 16000 });
+      } else {
+        json(res, "Okay, आज बारिश है।", {
+          words: [word],
+          segments: [{ text: "Okay", start_sample: 1600, end_sample: 4800 }],
+          sample_rate: 16000,
+        });
+      }
+    });
+    await expect(run(await audio(8, [[1, 2], [4, 6]]), url + "/details")).resolves.toMatchObject({
+      timing: "approximate",
+      segments: [
+        { text: "Okay", startMs: 1100, endMs: 1300 },
+        { text: "Okay, आज बारिश है।", startMs: 4000, endMs: 6000 },
+      ],
     });
   });
 
