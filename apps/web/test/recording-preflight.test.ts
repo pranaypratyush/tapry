@@ -90,6 +90,32 @@ it("accepts data from a device that takes five seconds to stop", async () => {
   expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", bytes: 6 });
 });
 
+it("allows time for readback when the sample arrives near the stop deadline", async () => {
+  vi.useFakeTimers();
+  class Recorder extends EventTarget {
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus"; }
+    state = "inactive";
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      setTimeout(() => {
+        this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: new Blob(["sample"]) }));
+        this.dispatchEvent(new Event("stop"));
+      }, 7900);
+    }
+  }
+  vi.stubGlobal("MediaRecorder", Recorder);
+  const read = Blob.prototype.arrayBuffer;
+  vi.spyOn(Blob.prototype, "arrayBuffer").mockImplementation(async function (this: Blob) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    return read.call(this);
+  });
+  const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
+  const pending = sampleRecording(stream, { sampleMs: 500 });
+  await vi.advanceTimersByTimeAsync(9400);
+  expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", bytes: 6 });
+});
+
 it("ends a stalled stop without dismissing a format that started successfully", async () => {
   vi.useFakeTimers();
   const stopped = vi.fn();

@@ -56,8 +56,8 @@ async function trial(stream: MediaStream, mimeType: string, opts: { signal?: Abo
     stopTimer = setTimeout(() => {
       deadline = setTimeout(() => finish("slow-stop"), Math.max(0, Math.min(STOP_BUDGET_MS, endBy - Date.now())));
       try {
-        stopRequested = true;
         if (recorder?.state !== "inactive") recorder?.stop();
+        stopRequested = true;
       } catch { finish("failed"); }
     }, Math.min(clipMs, Math.max(0, endBy - Date.now())));
     const result = await done;
@@ -66,7 +66,7 @@ async function trial(stream: MediaStream, mimeType: string, opts: { signal?: Abo
     if (result === "slow-stop") return result;
     if (opts.signal?.aborted || total === 0) return null;
     const timedOut = new Promise<null>(resolve => {
-      deadline = setTimeout(() => resolve(null), Math.min(READBACK_BUDGET_MS, Math.max(0, endBy - Date.now())));
+      deadline = setTimeout(() => resolve(null), READBACK_BUDGET_MS);
     });
     const data = await Promise.race([new Blob(parts).arrayBuffer(), timedOut, aborted]);
     return !opts.signal?.aborted && data && data.byteLength === total ? data.byteLength : null;

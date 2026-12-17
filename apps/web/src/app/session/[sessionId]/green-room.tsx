@@ -103,7 +103,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
       return;
     }
     if (status !== "live" && status !== "error") return;
-    const [next, ...remaining] = trial.remaining;
+    const [next, ...remaining] = status === "error" ? [] : trial.remaining;
     setCameraSample(null);
     setCameraQuality(next);
     setTrial(next ? { ...trial, from: stream, remaining } : null);

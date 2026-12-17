@@ -315,15 +315,6 @@ function uploadEvidence(guest: Page) {
   const committed = new Map<string, number>();
   const hashes = new Map<string, string>();
   const completed = new Map<string, number>();
-  const attempts = new Map<string, number>();
-  const identify = (url: string) => new URL(url).pathname.match(/\/tracks\/([^/]+)\/chunks\/(\d+)\/upload-url$/);
-  guest.on("request", req => {
-    const id = identify(req.url());
-    if (id) {
-      const key = `${id[1]}/${id[2]}`;
-      attempts.set(key, (attempts.get(key) ?? 0) + 1);
-    }
-  });
   guest.on("response", res => {
     const req = res.request();
     if (!res.ok() || req.method() !== "POST") return;
@@ -342,7 +333,7 @@ function uploadEvidence(guest: Page) {
       tracks.set(trackId, { kind, mimeType });
     }
   });
-  return { tracks, committed, hashes, completed, attempts };
+  return { tracks, committed, hashes, completed };
 }
 
 test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host, browser }) => {
@@ -354,8 +345,14 @@ test("below-target capture offers a lower camera mode and measures it again befo
       const open = devices.getUserMedia.bind(devices);
       devices.getUserMedia = constraints => {
         const video = constraints?.video as MediaTrackConstraints | undefined;
-        if (typeof video?.height === "object" && video.height.ideal === 1080) {
-          return open({ ...constraints, video: { ...video, frameRate: { exact: 5 } } });
+        if (typeof video?.height === "object") {
+          // Model a device that can deliver the studio's target only at 720p.
+          // Both modes still provide actual native frames to preflight.
+          if (video.height.ideal === 1080) return open({ ...constraints, video: { ...video, frameRate: { exact: 5 } } });
+          if (video.height.ideal === 720) {
+            Object.assign(window, { lowerModeRate: video.frameRate });
+            return open({ ...constraints, video: { ...video, frameRate: { exact: 30 } } });
+          }
         }
         return open(constraints);
       };
@@ -366,6 +363,7 @@ test("below-target capture offers a lower camera mode and measures it again befo
     await expect(guest.getByText("Below the requested rate.")).toBeVisible();
     await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
     await expect(guest.getByText(/Camera sample: 1280 × 720, [\d.]+ fps \(requested 24 fps\)/)).toBeVisible({ timeout: 15_000 });
+    expect(await guest.evaluate(() => Reflect.get(window, "lowerModeRate"))).toEqual({ ideal: 24, max: 30 });
     await expect(guest.getByText("Below the requested rate.")).toHaveCount(0);
     await expect(qualified(guest)).toBeVisible();
     await expect(join(guest)).toBeEnabled();
@@ -499,28 +497,44 @@ test("offline chunks stay durable and retry with the same sequence and byte coun
   await guestPage(browser, async guest => {
     await instrumentSamples(guest);
     const uploads = uploadEvidence(guest);
+    await guest.addInitScript(() => {
+      const failed: string[] = [];
+      Object.assign(window, { offlineUploadFailures: failed });
+      const fetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const chunk = new URL(url, location.href).pathname.match(/\/tracks\/([^/]+)\/chunks\/(\d+)\/upload-url$/);
+        const offline = !navigator.onLine;
+        try { return await fetch(input, init); }
+        catch (err) {
+          // Chromium can reject a fetch while offline before emitting a network request.
+          if (offline && chunk) failed.push(`${chunk[1]}/${chunk[2]}`);
+          throw err;
+        }
+      };
+    });
     await greenRoom(guest, inviteUrl);
     await join(guest).click({ timeout: 20_000 });
     await record(host);
-    await expect.poll(() => uploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => new Set([...uploads.committed.keys()].map(key => key.split("/")[0])).size, { timeout: 60_000 }).toBe(2);
     await guest.context().setOffline(true);
     await expect.poll(async () => {
       const chunks = await localChunks(guest);
-      return new Set(chunks.map(chunk => chunk.trackId)).size;
-    }, { timeout: 20_000 }).toBe(2);
+      const failed: string[] = await guest.evaluate(() => Reflect.get(window, "offlineUploadFailures"));
+      return new Set(chunks.map(chunk => chunk.trackId)).size === 2 &&
+        chunks.some(chunk => failed.includes(`${chunk.trackId}/${chunk.seq}`));
+    }, { timeout: 20_000 }).toBe(true);
     const offline = await localChunks(guest);
     const digests = await offlineDigests(guest, offline);
     expect(offline.every(chunk => chunk.bytes > 0)).toBe(true);
     for (const chunk of offline) {
       expect(uploads.committed.has(`${chunk.trackId}/${chunk.seq}`)).toBe(false);
     }
-    await expect.poll(() => offline.some(c => uploads.attempts.has(`${c.trackId}/${c.seq}`))).toBe(true);
     await guest.context().setOffline(false);
     await expect.poll(() => offline.every(c => uploads.committed.get(`${c.trackId}/${c.seq}`) === c.bytes), {
       timeout: 60_000,
     }).toBe(true);
     expect(offline.map(c => uploads.hashes.get(`${c.trackId}/${c.seq}`))).toEqual(digests);
-    expect(offline.some(c => (uploads.attempts.get(`${c.trackId}/${c.seq}`) ?? 0) >= 2)).toBe(true);
     await stopRecording(host);
     await uploaded(guest);
     await expectEveryChunk(guest, uploads);
