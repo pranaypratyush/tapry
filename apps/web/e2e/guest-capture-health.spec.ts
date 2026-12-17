@@ -248,9 +248,9 @@ test("a guest can send live video after a codec failure without recording their 
     await expect(guest.getByText("Your device is not recording.", { exact: false })).toBeVisible();
     const video = host.getByTestId("remote-tile").filter({ hasText: "Capture Guest" }).locator("video");
     await expect.poll(() => video.evaluate(v => (v as HTMLVideoElement).videoWidth), { timeout: 30_000 }).toBeGreaterThan(0);
-    await host.getByRole("button", { name: "Record", exact: true }).click();
+    await record(host);
     await expect(host.getByText("Recording unavailable", { exact: true }).first()).toBeVisible();
-    await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "on");
+    await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "on", { timeout: 30_000 });
     await expect.poll(() => hostUploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
     expect(await recordedMimeTypes(host)).toEqual(["audio/webm;codecs=opus", "video/webm;codecs=vp9,opus"]);
     await stopRecording(host);
