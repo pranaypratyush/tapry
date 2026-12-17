@@ -1183,7 +1183,13 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           const a = avg(570, 600), b = avg(680, 710);
           const norm = (x: number) => (row[x]! - a) / (b - a);
           const crossing = (target: number) => {
-            for (let x = 600; x < 680; x++) if (norm(x) >= target) return x;
+            for (let x = 600; x < 680; x++) {
+              const current = norm(x);
+              if (current >= target) {
+                const previous = norm(x - 1);
+                return x - 1 + (target - previous) / (current - previous);
+              }
+            }
             return NaN;
           };
           return { contrast: Math.abs(b - a), start: crossing(0.1), end: crossing(0.9), width: crossing(0.9) - crossing(0.1) };
@@ -1198,10 +1204,10 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         const sorted = widths.map((v) => v.width).sort((a, b) => a - b);
         // At 720p the mask feather uses sigma 720/270 = 2.67 pixels. Without
         // that feather, mask scaling alone measures 4 pixels in the control.
-        expect(sorted[4]).toBeGreaterThan(5);
+        expect((sorted[3]! + sorted[4]!) / 2).toBeGreaterThan(5.8);
         // Interpolate the step's 10–90% crossings: integer widths miss mild blur.
         // A down/up-scale control widens this edge by 0.38 px on FFmpeg n9.1.
-        expect(personWidths.every(([reference, actual]) => actual! <= reference! + 0.3), JSON.stringify(personWidths)).toBe(true);
+        expect(personWidths.every(([reference, actual]) => actual! <= reference! + 0.2), JSON.stringify(personWidths)).toBe(true);
         expect(widths.every((v) => v.start >= 630 && v.end <= 650)).toBe(true);
       });
 
