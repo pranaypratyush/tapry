@@ -119,10 +119,16 @@ export interface StorageOverview {
   } | null;
 }
 
+interface TranscriptModel {
+  name: string;
+  found: boolean | null;
+  backend?: "http";
+}
+
 export interface WorkspaceInfo {
   version: string;
   emailOn: boolean;
-  transcriptsModel: { name: string; found: boolean | null } | null;
+  transcriptsModel: TranscriptModel | null;
   updateRepo: string | null;
   rawRetentionDays: number | null;
   setupTokenSet: boolean;
@@ -429,14 +435,14 @@ export class LibraryService {
    * The transcript model the running workers use, or null when transcripts are off.
    * `found` reports the Whisper model file check when a worker has checked it.
    */
-  async transcriptsModel(): Promise<{ name: string; found: boolean | null } | null> {
+  async transcriptsModel(): Promise<TranscriptModel | null> {
     const rows = await this.db.query<{ info: WorkerInfo }>(
       "SELECT info FROM workers WHERE seen_at > now() - ($1::int * interval '1 millisecond') ORDER BY seen_at DESC",
       [3 * HEARTBEAT_MS],
     );
     const info = rows.find((r) => r.info?.httpAsr || r.info?.whisper)?.info;
     const http = info?.httpAsr?.model ?? (!info ? this.info.httpAsrModel : undefined);
-    if (http) return { name: `${http} (HTTP ASR, approximate timestamps)`, found: null };
+    if (http) return { name: http, found: null, backend: "http" };
     const whisper = info?.whisper;
     const model = whisper?.model ?? this.info.whisperModel;
     return model ? { name: basename(model), found: whisper ? whisper.modelFound : null } : null;

@@ -44,7 +44,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
     <ListCard>
       <span className="border-b border-border pt-3 pb-2 text-[14px] text-muted">How this server is set up. Read-only here: change it in docker-compose.yml (or .env) and restart.</span>
       <Row label="Email" help="Guests can ask for a link to their recording by email at the end of a session." value={w.emailOn ? "On" : "Off"} env="SMTP_HOST" />
-      <Row label="Transcripts" help="Each person's audio is transcribed separately by the local ASR engine." value={!w.transcriptsModel ? "Off" : w.transcriptsModel.found === false ? `${w.transcriptsModel.name} not found: transcripts fail` : `On · ${w.transcriptsModel.name}`} env="WHISPER_MODEL / TRANSCRIBE_BACKEND" />
+      <Row label="Transcripts" help={w.transcriptsModel?.backend === "http" ? "Each person's audio is transcribed separately by the local HTTP engine." : "Each person's audio is transcribed on this server with whisper.cpp."} value={!w.transcriptsModel ? "Off" : w.transcriptsModel.found === false ? `${w.transcriptsModel.name} not found: transcripts fail` : `On · ${w.transcriptsModel.name}`} env={w.transcriptsModel?.backend === "http" ? "TRANSCRIBE_BACKEND" : "WHISPER_MODEL"} />
       <Row label="Live call" help="Without it, recording still works; people just don't see or hear each other in Tapry." value={w.callOn ? "On" : "Off"} env="LIVEKIT_URL" />
       <Row label="Update check" help="Compares this version with the latest release on GitHub. Off by default, for privacy." value={w.updateRepo ? `On · ${w.updateRepo}` : "Off"} env="UPDATE_CHECK_REPO" />
       <Row

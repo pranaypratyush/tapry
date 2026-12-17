@@ -217,9 +217,9 @@ export class HealthService {
 
   private transcripts(alive: HealthReport["workers"]): HealthCheck {
     const configured = alive.filter((w) => w.info.whisper);
-    const httpModels = alive.flatMap((w) => w.info.httpAsr ? [`${w.info.httpAsr.model} (HTTP ASR, approximate timestamps)`] : []);
+    const httpModels = alive.flatMap((w) => w.info.httpAsr ? [`${w.info.httpAsr.model} (HTTP ASR)`] : []);
     if (configured.length === 0 && httpModels.length === 0) {
-      return { id: "transcripts", label: "Transcripts", tone: "off", summary: "Off", details: [] };
+      return { id: "transcripts", label: "Transcripts", tone: "off", summary: "Off (set WHISPER_MODEL to turn them on)", details: [] };
     }
     const missing = configured.filter((w) => !w.info.whisper!.modelFound);
     return missing.length

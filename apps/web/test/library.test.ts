@@ -245,6 +245,15 @@ describe("storage and settings", () => {
     expect(await t.services.library.transcriptsModel()).toEqual({ name: "ggml-base.bin", found: true });
   });
 
+  it("shows the HTTP ASR engine reported by a worker", async () => {
+    const t = await twoHosts();
+    await t.db.query(
+      "INSERT INTO workers (id, kind, version, info, seen_at) VALUES ('wrk_http', 'worker', '0', $1, now())",
+      [JSON.stringify({ whisper: null, httpAsr: { model: "local-asr" } })],
+    );
+    expect(await t.services.library.transcriptsModel()).toEqual({ name: "local-asr", found: null, backend: "http" });
+  });
+
   it("masks access keys", () => {
     expect(maskKey("AKIAIOSFODNN7EXAMPLE")).toBe("AKIA…MPLE");
     expect(maskKey("tapry")).toBe("ta…");

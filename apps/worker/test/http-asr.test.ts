@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { transcribeAudio, type HttpAsrOptions } from "../src/transcribe.js";
+import { mergeSpeakers, toDocx, toSrt, toTxt, toVtt, transcribeAudio, type HttpAsrOptions } from "../src/transcribe.js";
 
 describe("local HTTP ASR", () => {
   let dir: string;
@@ -41,11 +41,11 @@ describe("local HTTP ASR", () => {
     return `http://127.0.0.1:${addr.port}/v1/audio/transcriptions`;
   }
 
-  function json(res: ServerResponse, text: string) {
-    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text, timing: {} }));
+  function json(res: ServerResponse, text: string, details = {}) {
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text, timing: {}, ...details }));
   }
 
-  async function audio(seconds = 1) {
+  async function audio(seconds = 1, regions: [number, number][] = [[0, seconds]], name = "source") {
     const bytes = seconds * 32_000;
     const wav = Buffer.alloc(44 + bytes);
     wav.write("RIFF");
@@ -60,9 +60,14 @@ describe("local HTTP ASR", () => {
     wav.writeUInt16LE(16, 34);
     wav.write("data", 36);
     wav.writeUInt32LE(bytes, 40);
+    for (const [start, end] of regions) {
+      for (let i = start * 16_000; i < end * 16_000; i++) {
+        wav.writeInt16LE(i % 40 < 20 ? 1200 : -1200, 44 + i * 2);
+      }
+    }
     // Mark each second in the samples so chunk starts can be verified independently of cues.
     for (let second = 0; second < seconds; second++) wav.writeInt16LE(second, 44 + second * 32_000);
-    const path = join(dir, "source.wav");
+    const path = join(dir, `${name}.wav`);
     await writeFile(path, wav);
     return path;
   }
@@ -91,10 +96,10 @@ describe("local HTTP ASR", () => {
     expect(requests).toHaveLength(2);
   });
 
-  it("times out an incomplete response body, with bounded retries", async () => {
+  it("times out an incomplete response body, without resubmitting active work", async () => {
     const url = await listen((res) => res.writeHead(200).write('{"text":'));
     await expect(run(await audio(), url, { requestTimeoutMs: 100 })).rejects.toThrow(/timed out/i);
-    expect(requests).toHaveLength(3);
+    expect(requests).toHaveLength(1);
   });
 
   it("returns no segments and sends no request for a zero-sample track", async () => {
@@ -102,23 +107,78 @@ describe("local HTTP ASR", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("chunks a 12-minute track on the original timeline and removes boundary duplicates", async () => {
-    const url = await listen((res, count) => json(res, count === 1 ? "opening Shared Phrase." : `shared phrase, window number ${count} ends Shared Phrase.`));
+  it("keeps 12-minute PCM offsets and limits each cue and upload", async () => {
+    const url = await listen((res, count) => json(res, `window ${count}`));
     const result = await run(await audio(720), url);
-    expect(requests).toHaveLength(25);
-    expect(result.segments).toHaveLength(25);
-    expect(result.segments[0]).toEqual({ startMs: 0, endMs: 30_000, text: "opening Shared Phrase." });
-    expect(result.segments[1]).toEqual({ startMs: 30_000, endMs: 59_000, text: "window number 2 ends Shared Phrase." });
-    expect(result.segments.at(-1)).toEqual({ startMs: 697_000, endMs: 720_000, text: "window number 25 ends Shared Phrase." });
+    expect(requests).toHaveLength(90);
+    expect(result.segments).toHaveLength(90);
     for (const [index, req] of requests.entries()) {
       const file = (await req.formData()).get("file") as File;
       const wav = Buffer.from(await file.arrayBuffer());
+      const contextMs = index ? 320 : 0;
       expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
       expect(wav.readUInt32LE(24)).toBe(16_000);
       expect(wav.readUInt16LE(22)).toBe(1);
-      expect(wav.readInt16LE(44)).toBe(index * 29);
-      expect(wav.readUInt32LE(40)).toBe(Math.min(30, 720 - index * 29) * 32_000);
+      expect(wav.readInt16LE(44 + contextMs * 32)).toBe(index * 8);
+      expect(wav.readUInt32LE(40)).toBe((8000 + contextMs) * 32);
+      expect(result.segments[index]).toEqual({
+        startMs: index * 8000, endMs: (index + 1) * 8000, text: `window ${index + 1}`,
+      });
     }
+  });
+
+  it("keeps alternating speakers in dialogue order with only their real overlap", async () => {
+    const url = await listen((res, count) => json(res, ["First", "Third", "Second", "Fourth"][count - 1]!));
+    const a = await run(await audio(28, [[2, 4], [20, 22]], "a"), url);
+    const b = await run(await audio(28, [[10, 12], [21, 24]], "b"), url);
+    const lines = mergeSpeakers([{ speaker: "A", ...a }, { speaker: "B", ...b }]);
+    expect(lines.map(({ text, startMs, endMs }) => [text, startMs, endMs])).toEqual([
+      ["First", 2000, 4000], ["Second", 10000, 12000], ["Third", 20000, 22000], ["Fourth", 21000, 24000],
+    ]);
+    for (const output of [toTxt(lines), Buffer.from(toDocx(lines, { title: "Dialogue" })).toString()]) {
+      const order = ["First", "Second", "Third", "Fourth"].map((word) => output.indexOf(word));
+      expect(order.every((offset, index) => offset >= 0 && (index === 0 || offset > order[index - 1]!))).toBe(true);
+    }
+    const expected = ["02.000 --> 00:00:04.000", "10.000 --> 00:00:12.000", "20.000 --> 00:00:22.000", "21.000 --> 00:00:24.000"];
+    const timing = /\d\d:\d\d:(\d\d\.\d{3} --> \d\d:\d\d:\d\d\.\d{3})/g;
+    expect([...toVtt(lines).matchAll(timing)].map((m) => m[1])).toEqual(expected);
+    expect([...toSrt(lines).replaceAll(",", ".").matchAll(timing)].map((m) => m[1])).toEqual(expected);
+  });
+
+  it("uses details timestamps and removes only the repeated time span at a cut", async () => {
+    const word = (text: string, start: number, end: number) =>
+      ({ word: text, start_sample: start * 8, end_sample: end * 8 });
+    const url = (await listen((res, count) => {
+      const words = count === 1 ? [word("OK", 7700, 7900)] :
+        [word("ओके", 20, 220), word("OK", 520, 680)];
+      json(res, "transcript", { words, sample_rate: 8000, language: "en" });
+    })) + "/details";
+    await expect(run(await audio(12), url)).resolves.toEqual({
+      language: "en", timing: "engine", segments: [
+        { text: "OK", startMs: 7700, endMs: 7900 }, { text: "OK", startMs: 8200, endMs: 8360 },
+      ],
+    });
+  });
+
+  it("prefers valid segment sample offsets to energy bounds", async () => {
+    const url = await listen((res) => json(res, "hello", {
+      segments: [{ text: "hello", start_sample: 4000, end_sample: 8000 }], sample_rate: 16000,
+    }));
+    await expect(run(await audio(), url + "/details")).resolves.toMatchObject({
+      segments: [{ text: "hello", startMs: 250, endMs: 500 }], timing: "engine",
+    });
+  });
+
+  it("normalizes one text-only boundary token and preserves speech repeated across silence", async () => {
+    const url = await listen((res, count) => json(res, ["Well HELLO!", "Ｈello, world again", "again today"][count - 1]!));
+    const result = await run(await audio(12, [[0, 9], [10, 12]]), url);
+    expect(result.segments.map((s) => s.text)).toEqual(["Well HELLO!", "world again", "again today"]);
+    expect(result.timing).toBe("approximate");
+  });
+
+  it("keeps silent audio away from the engine", async () => {
+    await expect(run(await audio(5, []), await listen())).resolves.toMatchObject({ segments: [] });
+    expect(requests).toHaveLength(0);
   });
 
   it.each(["http://192.0.2.1/transcribe", "https://localhost/transcribe", "http://localhost.example/transcribe"])(

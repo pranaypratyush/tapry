@@ -98,6 +98,20 @@ describe("admin health checks", () => {
     expect(check((await t.services.health.report()).checks, "workers")).toMatchObject({ tone: "warn", summary: expect.stringMatching(/runs version 0\.0\.1/) });
   });
 
+  it("reports an HTTP ASR worker without a Whisper model", async () => {
+    const t = await setup();
+    const runner = new JobRunner(t.db, new FakeStorage(), {
+      ffmpeg: "ffmpeg", ffprobe: "ffprobe",
+      httpAsr: { backend: "http", url: "http://127.0.0.1:18580/v1/audio/transcriptions/details", model: "local-asr" },
+    });
+    await runner.heartbeat();
+    const report = await t.services.health.report();
+    expect(report.workers[0]?.info).toMatchObject({ httpAsr: { model: "local-asr" }, whisper: null });
+    expect(check(report.checks, "transcripts")).toMatchObject({
+      tone: "ok", summary: "Configured", details: ["local-asr (HTTP ASR)"],
+    });
+  });
+
   it("reports failed jobs with their reason, and a missing transcript model", async () => {
     const t = await setup();
     await t.db.query(

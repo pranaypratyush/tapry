@@ -45,7 +45,7 @@ export interface SpeakerTranscript {
 export async function transcribeAudio(audioPath: string, opts: WhisperOptions | HttpAsrOptions): Promise<{
   language: string | null;
   segments: Segment[];
-  timing?: "approximate";
+  timing?: "engine" | "approximate";
 }> {
   const http = "backend" in opts;
   const url = http ? loopbackAsrUrl(opts.url) : null;

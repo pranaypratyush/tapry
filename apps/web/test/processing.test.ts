@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1067,6 +1069,38 @@ exec ${quote(ffmpeg)} "$@"
       const text = storage.objects.get(txt!.storage_key)!.data.toString();
       expect(text).toMatch(/^\[00:00:0\d\] Guest: /);
       expect(text.toLowerCase()).toContain("thanks for having me");
+    });
+
+    it("queues and publishes a transcript after processing with HTTP ASR only", async () => {
+      const engine = createHttpServer(async (req, res) => {
+        for await (const _ of req) { /* Receive the entire WAV before simulating inference. */ }
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text: "The HTTP transcript." }));
+      });
+      engine.listen(0, "127.0.0.1");
+      await once(engine, "listening");
+      try {
+        const address = engine.address();
+        if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+        await uploadTrack(split(media, 2));
+        t.tick(2000);
+        await stop();
+        const r = new JobRunner(t.db, storage, {
+          ffmpeg, ffprobe, maxAttempts: 1,
+          httpAsr: { backend: "http", url: `http://127.0.0.1:${address.port}/v1/audio/transcriptions`, model: "local-asr" },
+        });
+        await r.drain();
+        const [job] = await t.db.query<{ status: string; error: string | null }>(
+          "SELECT status, error FROM jobs WHERE recording_id = $1 AND type = 'transcribe_recording'", [t.recordingId],
+        );
+        expect(job).toEqual({ status: "done", error: null });
+        const [output] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE file_name = 'Transcript.txt'");
+        expect(storage.objects.get(output!.storage_key)?.data.toString()).toContain("Guest: The HTTP transcript.");
+        expect(await processing()).toBe("ready");
+      } finally {
+        engine.close();
+        engine.closeAllConnections();
+        await once(engine, "close");
+      }
     });
 
     it("leaves transcripts off when no Whisper model is configured", async () => {

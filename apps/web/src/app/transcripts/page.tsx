@@ -32,10 +32,12 @@ export default async function TranscriptsPage({ searchParams }: { searchParams: 
         <PageTitle>Transcripts</PageTitle>
         <span className={cn("text-[14px]", model?.found === false ? "text-accent-strong" : "text-muted")}>
           {!model
-            ? "Transcripts are off on this server"
-            : model.found === false
-              ? `whisper.cpp · ${model.name} not found on the server, so transcripts fail`
-              : `whisper.cpp · ${model.name} · on this server`}
+            ? "Transcripts are off on this server (WHISPER_MODEL)"
+            : model.backend === "http"
+              ? `HTTP ASR · ${model.name} · on this server`
+              : model.found === false
+                ? `whisper.cpp · ${model.name} not found on the server, so transcripts fail`
+                : `whisper.cpp · ${model.name} · on this server`}
         </span>
       </div>
       <TranscriptSearch initial={q} />
@@ -51,7 +53,7 @@ export default async function TranscriptsPage({ searchParams }: { searchParams: 
               ? "Only finished transcripts are searched."
               : model
                 ? "Each recording is transcribed on this server once its files are ready."
-                : "The admin can configure a local transcription engine."}
+                : "The admin can turn them on with WHISPER_MODEL. Nothing leaves this server."}
           </span>
         </div>
       ) : (

@@ -323,7 +323,7 @@ function TranscriptBody({ state, turns, ready, on }: { state: string; turns: Arr
   if (state === "queued" || state === "processing") return note("Writing the transcript on this server. It appears here when it's done.", true);
   if (state === "failed") return note("The transcript couldn't be made. The audio and video files are fine.");
   if (state === "ready") return note("Couldn't read the transcript just now. The files above still download.");
-  if (!on) return note("Transcripts are off on this server.");
+  if (!on) return note("Transcripts are off on this server (the admin turns them on with WHISPER_MODEL).");
   if (!ready) return note("The transcript is written once the files are ready.");
   return note("No transcript for this recording: it was made before transcripts were on.");
 }

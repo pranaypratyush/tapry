@@ -148,20 +148,26 @@ They appear on the recording a little after its audio and video files.
 
 ### Local HTTP transcription
 
-Set `TRANSCRIBE_BACKEND=http` and `TRANSCRIBE_URL=http://127.0.0.1:18580/v1/audio/transcriptions`
+Set `TRANSCRIBE_BACKEND=http` and `TRANSCRIBE_URL=http://127.0.0.1:18580/v1/audio/transcriptions/details`
 to select an audio.cpp-compatible engine. The engine must be reachable on loopback in the worker's
 network namespace. Use `127.0.0.1`, `localhost` (IPv4 loopback), or `[::1]` over plain HTTP.
 The worker sends multipart `file` (16 kHz mono PCM WAV), `model` (`TRANSCRIBE_MODEL`,
 default `qwen3-asr`), and an optional `language` field. Set `TRANSCRIBE_LANGUAGE=hi` or
 `en` to send `Hindi` or `English` to the engine. `auto` (default) omits the hint. For the benchmark sidecar at
-`/transcribe`, the same field takes `auto`, `hi`, or `en` directly. The API does not report the detected
-language. `TRANSCRIBE_TIMEOUT_MS` bounds each attempt (default 120,000 ms). Transient
-connection errors, timeouts, HTTP 429 and server errors get up to two retries.
+`/transcribe`, the same field takes `auto`, `hi`, or `en` directly. `TRANSCRIBE_TIMEOUT_MS`
+bounds each attempt (default 120,000 ms). Transient connection errors, HTTP 429 and server
+errors get up to two retries. A timed-out request is left to the job retry policy.
 
-The [audio.cpp offline API](https://github.com/0xShug0/audio.cpp/blob/main/app/server/api.md#post-v1audiotranscriptions)
-returns text without speech timestamps. Tapry uses **approximate timing** from 30-second windows
-with one second of overlap and removes matching words across adjacent boundaries. Transcript and
-subtitle cues show the window times. They can differ from when the words were spoken.
+The [audio.cpp details endpoint](https://github.com/0xShug0/audio.cpp/blob/v0.9.8/app/server/api.md#post-v1audiotranscriptionsdetails)
+can return aligned words or timed speech segments. For Qwen, configure the server model with a
+forced aligner and set the default request option `return_timestamps` to true. Tapry converts
+sample offsets to the recording timeline and assigns each timed span in a shared window boundary
+to one cue. The worker also accepts the plain `/v1/audio/transcriptions` endpoint.
+
+For text-only responses, Tapry estimates cue timing from energy-detected speech regions on each
+track. Cues last at most eight seconds. At a continuous-speech cut, up to 320 ms of shared audio
+helps recognition and the worker compares one normalized boundary token. Background sound and
+quiet speech can affect approximate cues.
 
 ## Names on the combined video
 

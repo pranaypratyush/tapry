@@ -1,16 +1,14 @@
 import { open } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { ASR_SAMPLE_RATE, BYTES_PER_MS, readPcm, speechRanges } from "./asr-audio.js";
 import { currentCancelSignal, throwIfCancelled } from "./ffmpeg.js";
 import type { HttpAsrOptions, Segment } from "./transcribe.js";
 
 export const DEFAULT_HTTP_ASR_MODEL = "qwen3-asr";
 export const DEFAULT_HTTP_ASR_TIMEOUT_MS = 120_000;
 
-const SAMPLE_RATE = 16_000;
-const BYTE_RATE = SAMPLE_RATE * 2;
-const WINDOW_BYTES = 30 * BYTE_RATE;
-const OVERLAP_BYTES = BYTE_RATE;
+const CONTEXT_BYTES = 320 * BYTES_PER_MS;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const BACKOFF_MS = [250, 500];
 const TRANSIENT_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
@@ -39,8 +37,8 @@ function wavHeader(bytes: number): Buffer {
   header.writeUInt32LE(16, 16);
   header.writeUInt16LE(1, 20); // PCM
   header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(SAMPLE_RATE, 24);
-  header.writeUInt32LE(BYTE_RATE, 28);
+  header.writeUInt32LE(ASR_SAMPLE_RATE, 24);
+  header.writeUInt32LE(ASR_SAMPLE_RATE * 2, 28);
   header.writeUInt16LE(2, 32); // one int16 sample per frame
   header.writeUInt16LE(16, 34);
   header.write("data", 36);
@@ -54,16 +52,22 @@ class AsrRequestError extends Error {
   }
 }
 
-/** audio.cpp POST /v1/audio/transcriptions: multipart WAV + model + optional language.
- * The offline JSON response has text and inference timing, with no speech timestamps.
- */
-async function requestTranscript(url: URL, wav: Buffer<ArrayBuffer>, opts: HttpAsrOptions): Promise<string> {
+interface AsrResponse {
+  text: string;
+  language?: unknown;
+  sample_rate?: unknown;
+  segments?: unknown;
+  words?: unknown;
+}
+
+/** audio.cpp offline multipart WAV with model and optional language. The details route can return alignment. */
+async function requestTranscript(url: URL, wav: Buffer<ArrayBuffer>, opts: HttpAsrOptions): Promise<AsrResponse> {
   const form = new FormData();
   form.set("model", opts.model ?? DEFAULT_HTTP_ASR_MODEL);
   // Qwen3 feeds the language string directly into its recognition prompt.
   const hints = { hi: "Hindi", en: "English" };
   const language = opts.language ?? "auto";
-  if (url.pathname === "/transcribe") form.set("language", language); // Benchmark sidecar contract.
+  if (/\/transcribe\/?$/.test(url.pathname)) form.set("language", language); // Benchmark sidecar contract.
   else if (language !== "auto") form.set("language", hints[language]);
   form.set("file", new Blob([wav], { type: "audio/wav" }), "chunk.wav");
   const multipart = new Response(form);
@@ -95,20 +99,22 @@ async function requestTranscript(url: URL, wav: Buffer<ArrayBuffer>, opts: HttpA
         if (bytes > MAX_RESPONSE_BYTES) throw new AsrRequestError("HTTP ASR response is too large");
         chunks.push(chunk);
       }
-      let json: { text?: unknown } | null;
+      let json: AsrResponse | null;
       try {
         json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       } catch {
         throw new AsrRequestError("HTTP ASR returned invalid JSON");
       }
       if (typeof json?.text !== "string") throw new AsrRequestError("HTTP ASR response is missing text");
-      return json.text.trim();
+      return json;
     } catch (cause) {
       throwIfCancelled();
       const code = (cause as NodeJS.ErrnoException).code;
       const error = cause instanceof AsrRequestError ? cause :
-        timeout.aborted ? new AsrRequestError("HTTP ASR request timed out", true) :
-        new AsrRequestError(`HTTP ASR request failed (${code ?? "unknown error"})`, TRANSIENT_CODES.has(code ?? ""));
+        timeout.aborted ? new AsrRequestError("HTTP ASR request timed out") :
+        new AsrRequestError(code === "ECONNREFUSED"
+          ? "HTTP ASR engine unreachable (ECONNREFUSED). Start the local transcription engine."
+          : `HTTP ASR request failed (${code ?? "unknown error"})`, TRANSIENT_CODES.has(code ?? ""));
       const backoff = BACKOFF_MS[attempt];
       if (!error.transient || backoff === undefined) throw error;
       await delay(backoff, undefined, { signal: cancelled }).catch((err) => {
@@ -119,50 +125,94 @@ async function requestTranscript(url: URL, wav: Buffer<ArrayBuffer>, opts: HttpA
   }
 }
 
-// A one-second overlap can repeat a few words. Only compare the preceding suffix
-// against this window's prefix, without changing the spelling of retained words.
-function trimOverlap(previous: string, current: string): string {
-  if (!previous || !current) return current;
-  const before = previous.split(/\s+/u);
-  const after = current.split(/\s+/u);
-  const normalize = (word: string) => word.normalize("NFC").toLowerCase().replace(/^\p{P}+|\p{P}+$/gu, "") || word;
-  const suffix = before.slice(-8).map(normalize);
-  const prefix = after.slice(0, 8).map(normalize);
-  for (let words = Math.min(suffix.length, prefix.length); words > 0; words--) {
-    if (suffix.slice(-words).every((word, index) => word === prefix[index])) return after.slice(words).join(" ");
+/** Convert audio.cpp sample offsets to the window's local milliseconds. */
+function timedSpans(items: unknown, rate: unknown, textField: "word" | "text"): Segment[] {
+  if (!Array.isArray(items) || typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) return [];
+  const spans: Segment[] = [];
+  for (const item of items) {
+    const start = item?.start_sample;
+    const end = item?.end_sample;
+    const text = item?.[textField];
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start ||
+        typeof text !== "string" || !text.trim()) return [];
+    spans.push({ startMs: start * 1000 / rate, endMs: end * 1000 / rate, text: text.trim() });
   }
-  return current;
+  return spans.sort((a, b) => a.startMs - b.startMs);
 }
 
-/** Read a normalized mono PCM file one window at a time, wrapping each in a WAV header. */
+/** Pair aligned words into cues while retaining pauses and the engine's offsets. */
+function wordCues(words: Segment[]): Segment[] {
+  const cues: Segment[] = [];
+  for (const word of words) {
+    const last = cues.at(-1);
+    if (last && word.startMs - last.endMs < 180 && word.endMs - last.startMs <= 2500) {
+      last.endMs = Math.max(last.endMs, word.endMs);
+      last.text += ` ${word.text}`;
+    } else {
+      cues.push({ ...word });
+    }
+  }
+  return cues;
+}
+
+// Untimed text only has up to 320 ms of shared audio at a continuous cut. Compare
+// one token, and preserve a complete cue even if that cue is one repeated word.
+function stripContext(previous: string, text: string): string {
+  const last = previous.match(/\S+$/u)?.[0];
+  const next = /^(\S+)\s+(\S[\s\S]*)$/u.exec(text);
+  if (!last || !next) return text;
+  const normalize = (token: string) => token.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Cf}]/gu, "");
+  const normalized = normalize(last);
+  return normalized && normalized === normalize(next[1]!) ? next[2]! : text;
+}
+
 export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOptions) {
   const file = await open(pcmPath, "r");
   const segments: Segment[] = [];
-  let previous = "";
+  let language: string | null = null;
+  let approximate = false;
+  let previousEnd = -1;
+  let previousText = "";
   try {
     const { size } = await file.stat();
-    let covered = 0;
-    for (let start = 0; covered < size; start += WINDOW_BYTES - OVERLAP_BYTES) {
+    for await (const { start, end } of speechRanges(file, size)) {
       throwIfCancelled();
-      const bytes = Math.min(WINDOW_BYTES, size - start);
+      const uploadStart = start === previousEnd ? Math.max(0, start - CONTEXT_BYTES) : start;
+      const bytes = end - uploadStart;
       const wav = Buffer.alloc(44 + bytes);
       wavHeader(bytes).copy(wav);
-      for (let offset = 0; offset < bytes;) {
-        const { bytesRead } = await file.read(wav, 44 + offset, bytes - offset, start + offset);
-        if (!bytesRead) throw new Error("Unexpected end of normalized ASR audio");
-        offset += bytesRead;
+      await readPcm(file, wav.subarray(44), uploadStart);
+      const response = await requestTranscript(url, wav, opts);
+      if (typeof response.language === "string" && response.language.trim()) language ??= response.language.trim();
+      const words = timedSpans(response.words, response.sample_rate, "word");
+      const spans = words.length ? words : timedSpans(response.segments, response.sample_rate, "text");
+      const low = start / BYTES_PER_MS;
+      const high = end / BYTES_PER_MS;
+      if (spans.length) {
+        const origin = uploadStart / BYTES_PER_MS;
+        // The preceding window owns spans centered in the shared context.
+        const owned = spans.flatMap((span) => {
+          const from = origin + span.startMs;
+          const to = origin + span.endMs;
+          if ((from + to) / 2 < low || from >= high) return [];
+          return [{ startMs: Math.max(low, from), endMs: Math.min(high, to), text: span.text }];
+        });
+        segments.push(...(words.length ? wordCues(owned) : owned));
+        previousText = "";
+      } else {
+        const text = response.text.trim();
+        const cue = uploadStart < start ? stripContext(previousText, text) : text;
+        if (cue) {
+          segments.push({ startMs: low, endMs: high, text: cue });
+          approximate = true;
+        }
+        previousText = text;
       }
-      const current = await requestTranscript(url, wav, opts);
-      const text = trimOverlap(previous, current);
-      const end = start + bytes;
-      if (text) {
-        segments.push({ startMs: covered * 1000 / BYTE_RATE, endMs: end * 1000 / BYTE_RATE, text });
-      }
-      covered = end;
-      previous = current;
+      previousEnd = end;
     }
   } finally {
     await file.close();
   }
-  return { language: segments.length && opts.language && opts.language !== "auto" ? opts.language : null, segments, timing: "approximate" as const };
+  language ??= segments.length && opts.language && opts.language !== "auto" ? opts.language : null;
+  return { language, segments, timing: approximate || !segments.length ? "approximate" as const : "engine" as const };
 }
