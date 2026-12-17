@@ -441,13 +441,9 @@ export function timedCleanFilters(clean: string, ranges: Array<[number, number]>
 }
 
 /**
- * The longest stretch of a person's video the mask may leave uncovered (before it starts, after
- * it ends, or between two of its frames) and still be used. Where there is no mask the picture
- * could be shown as it is (which shows the room someone asked to hide) or blurred whole (which
- * hides the person, in a file that's meant to show them). Neither is right for long, so: up to
- * a second is blurred whole at the start and end (a recorder starting or stopping its two
- * tracks a moment apart) or keeps the last mask frame in between; anything longer and the mask
- * isn't used at all, the file is rendered without the blur, and the host is told.
+ * Mask tolerance in ms. Short edges are blurred whole, and short interior gaps hold the
+ * last mask frame. Timeline masks blur the whole picture during longer interior gaps.
+ * Legacy masks require coverage within this tolerance across the full camera track.
  */
 export const MASK_MAX_GAP_MS = 1000;
 
@@ -494,27 +490,37 @@ export function backgroundBlurGraph(o: { look: string; align: string; scale: str
 export interface TimedMask {
   maskOffsetMs: number;
   ranges: Array<[number, number]>;
+  /** Interior stretches within ranges that need whole-frame blur. */
+  gaps?: Array<[number, number]>;
 }
 
 /**
  * Background blur for part of the time only (-filter_complex, video out as [v]). Input 0 is
  * the camera, inputs 1.. the masks, in order. Each mask makes the blurred picture exactly as
- * `backgroundBlurGraph` does, and that picture is laid over the plain one only during the
- * mask's stretches: outside them the frames are the camera's own.
+ * `backgroundBlurGraph` does. Lay whole-frame blur over the plain picture during gaps,
+ * then layer each mask's picture during the stretches where it can be used.
  */
 export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; height: number; fps?: string; mirror?: string }): string {
   const n = o.masks.length;
+  const gaps = o.masks.flatMap((m) => m.gaps ?? []);
+  const backgrounds = o.masks.map((_, k) => `[bg${k}]`);
+  if (gaps.length) backgrounds.push("[whole]");
   const graph = [
     `[0:v]${o.look ? `${o.look},` : ""}${o.align},${o.scale},format=yuv420p,split=${n + 2}[base][soft]${o.masks.map((_, k) => `[sharp${k}]`).join("")}`,
-    `[soft]gblur=sigma=${num(o.height / 54)}${n > 1 ? `,split=${n}${o.masks.map((_, k) => `[bg${k}]`).join("")}` : "[bg0]"}`,
+    `[soft]gblur=sigma=${num(o.height / 54)}${backgrounds.length > 1 ? `,split=${backgrounds.length}` : ""}${backgrounds.join("")}`,
   ];
   let last = "base";
+  if (gaps.length) {
+    graph.push(`[base][whole]overlay=format=yuv420:enable='${duringAny(gaps)}'[gapBlur]`);
+    last = "gapBlur";
+  }
   o.masks.forEach((m, k) => {
     const late = Math.max(0, Math.round(m.maskOffsetMs));
     const early = Math.max(0, Math.round(-m.maskOffsetMs));
     const mask = [
       "format=gray",
-      early ? `trim=start=${sec(early)},setpts=PTS-STARTPTS` : "",
+      // Preserve the remaining gap if the recording starts partway through one.
+      early ? `setpts=PTS-${sec(early)}/TB` : "",
       `fps=${o.fps ?? FPS}:start_time=0`,
       late ? `tpad=start_duration=${sec(late)}:start_mode=add:color=black` : "",
       "tpad=stop=-1:stop_mode=add:color=black",
@@ -522,13 +528,15 @@ export function timedBlurGraph(o: { look: string; align: string; scale: string; 
     ]
       .filter(Boolean)
       .join(",");
+    const when = duringAny(m.ranges);
+    const enabled = m.gaps?.length ? `(${when})*not(${duringAny(m.gaps)})` : when;
     graph.push(
       `[${k + 1}:v]${mask}[mask${k}]`,
       `[mask${k}][sharp${k}]scale2ref=flags=bilinear[fit${k}][person${k}]`,
       `[fit${k}]gblur=sigma=${num(o.height / 270)}[edge${k}]`,
       `[person${k}][edge${k}]alphamerge[fg${k}]`,
       `[bg${k}][fg${k}]overlay=format=yuv420[blur${k}]`,
-      `[${last}][blur${k}]overlay=format=yuv420:enable='${duringAny(m.ranges)}'[out${k}]`,
+      `[${last}][blur${k}]overlay=format=yuv420:enable='${enabled}'[out${k}]`,
     );
     last = `out${k}`;
   });
@@ -882,7 +890,7 @@ async function directCameraPicture(
   if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
-    timedBlurGraph({ ...picture, masks: timed!.masks.map((entry) => ({ maskOffsetMs: entry.offsetMs, ranges: entry.ranges })) });
+    timedBlurGraph({ ...picture, masks: timed!.masks });
   const firstMask = inputCount + maskInputs.length;
   maskInputs.push(...masks.map((entry) => entry.rawPath));
   // Keep the conventional blur graph's own pads local to this camera.
@@ -1429,12 +1437,12 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
     }
     const picture = timedBlur?.masks.length
       ? [...timedBlur.masks.flatMap((m) => [...RAW_INPUT_FLAGS, "-i", m.rawPath]),
-          "-filter_complex", timedBlurGraph({
+          ...await complexFilterArgs(timedBlurGraph({
             look, align, height: h, fps: video.fps, mirror,
-            masks: timedBlur.masks.map((m) => ({ maskOffsetMs: m.offsetMs, ranges: m.ranges })),
+            masks: timedBlur.masks,
             scale: multi ? `${scale}:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
-          }),
+          }), opts.ffmpeg, opts.workDir),
           "-map", "[v]", ...(hasAudio ? ["-map", "0:a:0"] : [])]
       : mask
       ? [...RAW_INPUT_FLAGS, "-i", mask.rawPath,
@@ -1476,21 +1484,16 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
 }
 
 /**
- * For a person whose blur came and went: which of their masks blur which stretches of this
- * video. A mask is used for the time its own frames cover (read from the file, and whole: one
- * with a hole of more than MASK_MAX_GAP_MS isn't used), within the stretches blur was on and
- * within this video. Up to MASK_MAX_GAP_MS at either end of a stretch that the mask doesn't
- * reach is blurred whole, as for a mask that covers the whole file. `missed`: blur was on for
- * longer than that with no mask to make it from, so that part is as recorded and the host is told.
+ * Intersect the masks with the camera's blur-on stretches. Short edges and long interior
+ * gaps get whole-frame blur. A stretch outside every mask's reach is a miss.
  */
-async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">): Promise<{ masks: Array<MaskInput & { ranges: Array<[number, number]> }>; missed: boolean }> {
+async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">): Promise<{ masks: Array<TimedMask & Pick<MaskInput, "rawPath">>; missed: boolean }> {
   const videoStart = Math.max(0, track.offsetMs);
   const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
   const wanted = spanRanges(spans, (f) => f.background === "blur", opts.durationMs)
     .map(([a, b]): [number, number] => [Math.max(a, videoStart), Math.min(b, videoEnd)])
     .filter(([a, b]) => b > a);
-  const masks: Array<MaskInput & { ranges: Array<[number, number]> }> = [];
-  let covered = 0;
+  const masks: Array<TimedMask & Pick<MaskInput, "rawPath">> = [];
   for (const mask of selectedMasks ?? []) {
     let times: number[];
     try {
@@ -1499,7 +1502,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
       if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
       continue;
     }
-    if (times.length < 2 || times.some((t, i) => i > 0 && t - times[i - 1]! > MASK_MAX_GAP_MS)) continue;
+    if (times.length < 2) continue;
     const from = mask.offsetMs + times[0]!;
     const to = mask.offsetMs + times.at(-1)!;
     const ranges: Array<[number, number]> = [];
@@ -1509,11 +1512,31 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
       if (end > start && start < b && end > a) ranges.push([Math.max(a, start), Math.min(b, end)]);
     }
     if (ranges.length === 0) continue;
-    covered += ranges.reduce((sum, [a, b]) => sum + (b - a), 0);
-    masks.push({ ...mask, ranges });
+    const gaps: Array<[number, number]> = [];
+    for (let i = 1; i < times.length; i++) {
+      const before = times[i - 1]!;
+      const after = times[i]!;
+      if (after - before <= MASK_MAX_GAP_MS) continue;
+      for (const [a, b] of ranges) {
+        const start = Math.max(a, mask.offsetMs + before);
+        const end = Math.min(b, mask.offsetMs + after);
+        if (end > start) gaps.push([start, end]);
+      }
+    }
+    masks.push({ rawPath: mask.rawPath, maskOffsetMs: mask.offsetMs, ranges, gaps });
   }
-  const asked = wanted.reduce((sum, [a, b]) => sum + (b - a), 0);
-  return { masks, missed: asked - covered > MASK_MAX_GAP_MS };
+  // Sweep the union of masked and whole-frame stretches so overlaps only cover time once.
+  const coverage = masks.flatMap((m) => m.ranges).sort(([a], [b]) => a - b);
+  const missed = wanted.some(([start, end]) => {
+    let reached = start;
+    for (const [a, b] of coverage) {
+      if (a > reached) break;
+      reached = Math.max(reached, b);
+      if (reached >= end) return false;
+    }
+    return true;
+  });
+  return { masks, missed };
 }
 
 /**

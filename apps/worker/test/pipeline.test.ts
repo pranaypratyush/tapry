@@ -1123,13 +1123,14 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       const camera = (over: Partial<TrackInput> = {}): TrackInput =>
         ({ trackId: "trk_v", participantId: "par_s", participantName: "Sam", kind: "video", rawPath: cam, offsetMs: 0, filters: BLUR, ...over });
       async function render(name: string, track: TrackInput, durationMs = 3000) {
+        const directFallback = vi.fn();
         const failed: FilterFailure[] = [];
         const skipped: SkippedTrack[] = [];
         const outputs = await renderRecording([track], {
           ffmpeg, ffprobe, workDir: join(dir, name), durationMs, videoQuality: "720p", font: null,
-          onFilterFailed: (f) => failed.push(f), onSkipped: (s) => skipped.push(s),
+          onFilterFailed: (f) => failed.push(f), onSkipped: (s) => skipped.push(s), onDirectCompositionFallback: directFallback,
         });
-        return { video: outputs[0]!, combined: outputs.find((o) => o.kind === "combined")!, failed, skipped };
+        return { video: outputs[0]!, combined: outputs.find((o) => o.kind === "combined")!, failed, skipped, directFallback };
       }
       const SAM_VIDEO = [{ participantId: "par_s", name: "Sam", kind: "video" }];
       let asRecorded: Awaited<ReturnType<typeof render>>;
@@ -1257,6 +1258,33 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           expect(kept(0.5)).toBeLessThan(0.25);
           expect(kept(1.5)).toBeGreaterThan(0.8);
           expect(kept(2.5)).toBeLessThan(0.25);
+        });
+
+        it.each([undefined, "true"])("blurs across an interior mask gap (direct %s)", async (direct) => {
+          const gapped = join(dir, "mask-interior-gap.webm");
+          await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=black:s=256x144:r=15:d=3,drawbox=x=0:y=0:w=128:h=144:color=white:t=fill",
+            "-vf", "select='lt(t,0.6)+gt(t,2.1)'", "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "200k", "-an", gapped]);
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const spans = [{ fromMs: 0, toMs: 1800, filters: BLUR }, ...from(2100)];
+            const out = await render(`blur-interior-gap-${direct}`, camera({
+              filters: undefined, filterSpans: spans, masks: [{ rawPath: gapped, offsetMs: 0 }],
+            }));
+            const kept = (part: "left" | "right", t: number) => detail(out.video.path, part, t) / detail(asRecorded.video.path, part, t);
+            for (const t of [0.3, 1.5, 2.5]) {
+              expect(kept("right", t), `background detail at ${t}s`).toBeLessThan(0.25);
+            }
+            expect(kept("left", 0.3)).toBeGreaterThan(0.8);
+            expect(kept("left", 1.5)).toBeLessThan(0.25);
+            expect(kept("right", 1.9)).toBeGreaterThan(0.8);
+            expect(kept("left", 2.5)).toBeGreaterThan(0.8);
+            expect(out.directFallback).not.toHaveBeenCalled();
+            expect(out.failed).toEqual([]);
+            expect(out.skipped).toEqual([]);
+            expect(shape(out.video.path)).toBe(shape(asRecorded.video.path));
+          } finally {
+            vi.unstubAllEnvs();
+          }
         });
 
         it("a stretch with no mask to make it from stays as recorded, and the host is told; the rest is blurred", async () => {
