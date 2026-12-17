@@ -7,6 +7,7 @@ import type { HttpAsrOptions, Segment } from "./transcribe.js";
 
 export const DEFAULT_HTTP_ASR_MODEL = "qwen3-asr";
 export const DEFAULT_HTTP_ASR_TIMEOUT_MS = 120_000;
+export const HTTP_ASR_UNREACHABLE = "HTTP ASR engine unreachable (ECONNREFUSED)";
 
 const CONTEXT_BYTES = 320 * BYTES_PER_MS;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -113,7 +114,7 @@ async function requestTranscript(url: URL, wav: Buffer<ArrayBuffer>, opts: HttpA
       const error = cause instanceof AsrRequestError ? cause :
         timeout.aborted ? new AsrRequestError("HTTP ASR request timed out") :
         new AsrRequestError(code === "ECONNREFUSED"
-          ? "HTTP ASR engine unreachable (ECONNREFUSED). Start the local transcription engine."
+          ? `${HTTP_ASR_UNREACHABLE}. Start the local transcription engine.`
           : `HTTP ASR request failed (${code ?? "unknown error"})`, TRANSIENT_CODES.has(code ?? ""));
       const backoff = BACKOFF_MS[attempt];
       if (!error.transient || backoff === undefined) throw error;
@@ -155,6 +156,19 @@ function wordCues(words: Segment[]): Segment[] {
   return cues;
 }
 
+function appendTimedCues(segments: Segment[], cues: Segment[]) {
+  for (const cue of cues) {
+    const last = segments.at(-1);
+    if (!last || cue.startMs >= last.endMs) {
+      segments.push(cue);
+    } else if (cue.endMs <= last.endMs) {
+      last.text += ` ${cue.text}`;
+    } else {
+      segments.push({ ...cue, startMs: last.endMs });
+    }
+  }
+}
+
 function normalizeComparison(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Cf}]/gu, "");
 }
@@ -185,11 +199,14 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
   let approximate = false;
   let previousEnd = -1;
   let previousText = "";
+  let crossingToken = "";
   try {
     const { size } = await file.stat();
     for await (const { start, end } of speechRanges(file, size)) {
       throwIfCancelled();
       const uploadStart = start === previousEnd ? Math.max(0, start - CONTEXT_BYTES) : start;
+      const previousCrossingToken = uploadStart < start ? crossingToken : "";
+      crossingToken = "";
       const bytes = end - uploadStart;
       const wav = Buffer.alloc(44 + bytes);
       wavHeader(bytes).copy(wav);
@@ -208,10 +225,15 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
           const from = origin + span.startMs;
           const to = origin + span.endMs;
           if ((from + to) / 2 < low || from >= high) return [];
+          // If both responses place the same token across the cut, keep the
+          // copy already emitted by the preceding window.
+          const token = normalizeComparison(span.text);
+          if (from < low && previousCrossingToken && token === previousCrossingToken) return [];
+          if (to > high) crossingToken = token;
           return [{ startMs: Math.max(low, from), endMs: Math.min(high, to), text: span.text }];
         });
-        segments.push(...(useWords ? wordCues(owned) : owned));
-        previousText = "";
+        appendTimedCues(segments, useWords ? wordCues(owned) : owned);
+        previousText = owned.at(-1)?.text ?? "";
       } else {
         const text = response.text.trim();
         const cue = uploadStart < start ? stripContext(previousText, text) : text;

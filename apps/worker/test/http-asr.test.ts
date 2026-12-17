@@ -160,6 +160,48 @@ describe("local HTTP ASR", () => {
     });
   });
 
+  it("trims a shared word when an aligned cue is followed by a text-only cue", async () => {
+    const url = await listen((res, count) => {
+      if (count === 1) {
+        json(res, "Meet.", { words: [{ word: "Meet", start_sample: 121600, end_sample: 126400 }], sample_rate: 16000 });
+      } else {
+        json(res, "meet again");
+      }
+    });
+    const { segments } = await run(await audio(10), url + "/details");
+    expect(segments.map((s) => s.text)).toEqual(["Meet", "again"]);
+  });
+
+  it("publishes a word straddling a cut once and keeps its later repetition", async () => {
+    const word = (text: string, start: number, end: number) =>
+      ({ word: text, start_sample: start * 16, end_sample: end * 16 });
+    const url = await listen((res, count) => {
+      const words = count === 1 ? [word("boundary", 7900, 8200)] :
+        [word("boundary", 220, 550), word("boundary", 760, 920)];
+      json(res, words.map((span) => span.word).join(" "), { words, sample_rate: 16000 });
+    });
+    const { segments } = await run(await audio(10), url + "/details");
+    expect(segments).toEqual([
+      { text: "boundary", startMs: 7900, endMs: 8000 },
+      { text: "boundary", startMs: 8440, endMs: 8600 },
+    ]);
+  });
+
+  it("keeps both consecutive aligned cues without a same-speaker overlap", async () => {
+    const url = await listen((res) => json(res, "One two", {
+      sample_rate: 16000,
+      words: [
+        { word: "One", start_sample: 0, end_sample: 39680 },
+        { word: "two", start_sample: 36800, end_sample: 48000 },
+      ],
+    }));
+    const { segments } = await run(await audio(4), url + "/details");
+    expect(segments).toEqual([
+      { text: "One", startMs: 0, endMs: 2480 },
+      { text: "two", startMs: 2480, endMs: 3000 },
+    ]);
+  });
+
   it("prefers valid segment sample offsets to energy bounds", async () => {
     const url = await listen((res) => json(res, "hello", {
       segments: [{ text: "hello", start_sample: 4000, end_sample: 8000 }], sample_rate: 16000,

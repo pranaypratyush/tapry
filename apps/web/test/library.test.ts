@@ -167,6 +167,21 @@ describe("transcripts", () => {
     expect((await expectOk(t.admin.get(`/recordings/${t.recordingId}/transcript`))).body).toEqual({ state: "off", turns: null });
   });
 
+  it("reports an unavailable ASR engine to the recording owner without exposing the job error", async () => {
+    const t = await twoHosts();
+    const path = `/recordings/${t.recordingId}/transcript`;
+    await t.db.query("UPDATE recordings SET transcript = 'failed' WHERE id = $1", [t.recordingId]);
+    await t.db.query(
+      `INSERT INTO jobs (id, type, recording_id, status, error, finished_at)
+       VALUES ('job_asr_down', 'transcribe_recording', $1, 'failed', $2, now())`,
+      [t.recordingId, "Error: HTTP ASR engine unreachable (ECONNREFUSED). Private diagnostics."],
+    );
+    expect((await expectOk(t.admin.get(path))).body).toEqual({ state: "failed", turns: null, engineUnavailable: true });
+    expect((await t.other.get(path)).status).toBe(404);
+    await t.db.query("UPDATE jobs SET error = 'Different cause' WHERE id = 'job_asr_down'");
+    expect((await expectOk(t.admin.get(path))).body).toEqual({ state: "failed", turns: null });
+  });
+
   it("lists transcripts with words and first line, and searches what was said", async () => {
     const t = await twoHosts();
     await addTranscript(t);

@@ -3,6 +3,7 @@
 // job. Transcript text is read from storage to show and search it, and never logged.
 import { basename } from "node:path";
 import type { StudioSettings, TechCheckResult } from "@tapry/shared";
+import { HTTP_ASR_UNREACHABLE } from "@tapry/worker";
 import type { User } from "./auth";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
@@ -368,9 +369,24 @@ export class LibraryService {
   }
 
   /** What was said in one recording, turn by turn (speaker = track), or null before it's ready. */
-  async transcriptTurns(owner: User, recordingId: string): Promise<{ state: OwnedRecording["transcript"]; turns: TranscriptTurn[] | null }> {
+  async transcriptTurns(owner: User, recordingId: string): Promise<{
+    state: OwnedRecording["transcript"];
+    turns: TranscriptTurn[] | null;
+    engineUnavailable?: true;
+  }> {
     const r = await this.processing.getForOwner(owner, recordingId);
     const parsed = await this.read(r);
+    if (r.transcript === "failed") {
+      const [job] = await this.db.query<{ error: string | null }>(
+        `SELECT error FROM jobs
+         WHERE recording_id = $1 AND type = 'transcribe_recording' AND status = 'failed'
+         ORDER BY finished_at DESC NULLS LAST, created_at DESC, id DESC LIMIT 1`,
+        [recordingId],
+      );
+      if (job?.error?.includes(HTTP_ASR_UNREACHABLE)) {
+        return { state: r.transcript, turns: parsed?.turns ?? null, engineUnavailable: true };
+      }
+    }
     return { state: r.transcript, turns: parsed?.turns ?? null };
   }
 
