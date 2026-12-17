@@ -163,6 +163,9 @@ function appendTimedCues(segments: Segment[], cues: Segment[]) {
       segments.push(cue);
     } else if (cue.endMs <= last.endMs) {
       last.text += ` ${cue.text}`;
+    } else if (cue.startMs > last.startMs) {
+      last.endMs = cue.startMs;
+      segments.push(cue);
     } else {
       segments.push({ ...cue, startMs: last.endMs });
     }
@@ -182,14 +185,18 @@ function coversTranscript(spans: Segment[], text: string): boolean {
   return Boolean(transcript) && compact(spans.map((span) => span.text).join(" ")) === transcript;
 }
 
-// Untimed text only has up to 320 ms of shared audio at a continuous cut. Compare
-// one token, and preserve a complete cue even if that cue is one repeated word.
-function stripContext(previous: string, text: string): string {
+// Compare one token inside the shared audio, narrowed by any reliable
+// offsets. Keep an entire cue and keep a repeat with disjoint timings.
+function stripContext(previous: string, text: string, contextStart: number, contextEnd: number, leadingWord?: Segment): string {
+  if (contextStart >= contextEnd) return text;
   const last = previous.match(/\S+$/u)?.[0];
   const next = /^(\S+)\s+(\S[\s\S]*)$/u.exec(text);
   if (!last || !next) return text;
   const normalized = normalizeComparison(last);
-  return normalized && normalized === normalizeComparison(next[1]!) ? next[2]! : text;
+  if (!normalized || normalized !== normalizeComparison(next[1]!)) return text;
+  if (leadingWord && normalizeComparison(leadingWord.text) === normalized &&
+      (leadingWord.startMs >= contextEnd || leadingWord.endMs <= contextStart)) return text;
+  return next[2]!;
 }
 
 export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOptions) {
@@ -199,14 +206,12 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
   let approximate = false;
   let previousEnd = -1;
   let previousText = "";
-  let crossingToken = "";
+  let previousAligned: Segment | undefined;
   try {
     const { size } = await file.stat();
     for await (const { start, end } of speechRanges(file, size)) {
       throwIfCancelled();
       const uploadStart = start === previousEnd ? Math.max(0, start - CONTEXT_BYTES) : start;
-      const previousCrossingToken = uploadStart < start ? crossingToken : "";
-      crossingToken = "";
       const bytes = end - uploadStart;
       const wav = Buffer.alloc(44 + bytes);
       wavHeader(bytes).copy(wav);
@@ -216,27 +221,32 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
       const words = timedSpans(response.words, response.sample_rate, "word");
       const useWords = coversTranscript(words, response.text);
       const spans = useWords ? words : timedSpans(response.segments, response.sample_rate, "text");
+      const origin = uploadStart / BYTES_PER_MS;
       const low = start / BYTES_PER_MS;
       const high = end / BYTES_PER_MS;
       if (useWords || coversTranscript(spans, response.text)) {
-        const origin = uploadStart / BYTES_PER_MS;
         // The preceding window owns spans centered in the shared context.
         const owned = spans.flatMap((span) => {
           const from = origin + span.startMs;
           const to = origin + span.endMs;
           if ((from + to) / 2 < low || from >= high) return [];
-          // If both responses place the same token across the cut, keep the
-          // copy already emitted by the preceding window.
-          const token = normalizeComparison(span.text);
-          if (from < low && previousCrossingToken && token === previousCrossingToken) return [];
-          if (to > high) crossingToken = token;
+          // An earlier upload can end exactly at the cut with a clipped word.
+          // Keep that copy if this response overlaps its actual time span.
+          if (from < low && previousAligned && from < previousAligned.endMs && to > previousAligned.startMs) {
+            const token = normalizeComparison(span.text);
+            if (token && token === normalizeComparison(previousAligned.text)) return [];
+          }
           return [{ startMs: Math.max(low, from), endMs: Math.min(high, to), text: span.text }];
         });
         appendTimedCues(segments, useWords ? wordCues(owned) : owned);
-        previousText = owned.at(-1)?.text ?? "";
+        previousAligned = owned.at(-1);
+        previousText = previousAligned?.text ?? "";
       } else {
         const text = response.text.trim();
-        const cue = uploadStart < start ? stripContext(previousText, text) : text;
+        const contextStart = Math.max(origin, previousAligned?.startMs ?? origin) - origin;
+        const contextEnd = Math.min(low, previousAligned?.endMs ?? low) - origin;
+        const cue = stripContext(previousText, text, contextStart, contextEnd, words[0]);
+        previousAligned = undefined;
         if (cue) {
           segments.push({ startMs: low, endMs: high, text: cue });
           approximate = true;

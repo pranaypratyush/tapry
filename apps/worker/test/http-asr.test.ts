@@ -172,11 +172,35 @@ describe("local HTTP ASR", () => {
     expect(segments.map((s) => s.text)).toEqual(["Meet", "again"]);
   });
 
+  it.each([
+    { prior: [112000, 120000], partial: [], label: "disjoint previous word" },
+    { prior: [121600, 127000], partial: [{ word: "No", start_sample: 7000, end_sample: 12000 }], label: "disjoint partial alignment" },
+    { prior: [112000, 120000], partial: [{ word: "No", start_sample: 7000, end_sample: 12000 }], label: "both disjoint" },
+  ])("keeps the genuine repeat at a continuous cut ($label)", async ({ prior, partial }) => {
+    const url = await listen((res, count) => {
+      if (count === 1) {
+        json(res, "Say no.", { sample_rate: 16000, words: [
+          { word: "Say", start_sample: 96000, end_sample: 102400 },
+          { word: "no.", start_sample: prior[0], end_sample: prior[1] },
+        ] });
+      } else {
+        json(res, "No, धन्यवाद", { sample_rate: 16000, words: partial });
+      }
+    });
+    const { segments, timing } = await run(await audio(10), url + "/details");
+    expect(timing).toBe("approximate");
+    expect(segments).toEqual([
+      { text: "Say", startMs: 6000, endMs: 6400 },
+      { text: "no.", startMs: prior[0]! / 16, endMs: prior[1]! / 16 },
+      { text: "No, धन्यवाद", startMs: 8000, endMs: 10000 },
+    ]);
+  });
+
   it("publishes a word straddling a cut once and keeps its later repetition", async () => {
     const word = (text: string, start: number, end: number) =>
       ({ word: text, start_sample: start * 16, end_sample: end * 16 });
     const url = await listen((res, count) => {
-      const words = count === 1 ? [word("boundary", 7900, 8200)] :
+      const words = count === 1 ? [word("boundary", 7900, 8000)] :
         [word("boundary", 220, 550), word("boundary", 760, 920)];
       json(res, words.map((span) => span.word).join(" "), { words, sample_rate: 16000 });
     });
@@ -197,8 +221,8 @@ describe("local HTTP ASR", () => {
     }));
     const { segments } = await run(await audio(4), url + "/details");
     expect(segments).toEqual([
-      { text: "One", startMs: 0, endMs: 2480 },
-      { text: "two", startMs: 2480, endMs: 3000 },
+      { text: "One", startMs: 0, endMs: 2300 },
+      { text: "two", startMs: 2300, endMs: 3000 },
     ]);
   });
 
