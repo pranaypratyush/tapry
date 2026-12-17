@@ -1150,6 +1150,42 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         }
       });
 
+      it("measures deterministic detail and a feathered mask boundary", async () => {
+        const fixture = join(dir, "blur-pattern.webm");
+        // Checkerboard outside the central band; a horizontal step crosses the mask edge.
+        await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "nullsrc=size=640x360:rate=24:duration=3,geq=lum='if(between(Y,100,260),if(lt(Y,180),32,224),if(eq(mod(floor(X/8)+floor(Y/8),2),0),32,224))':cb=128:cr=128",
+          "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "3M", "-an", fixture]);
+        const reference = await render("pattern-reference", camera({ rawPath: fixture, filters: undefined }));
+        const result = await render("pattern-blur", camera({ rawPath: fixture, mask: { rawPath: leftMask, offsetMs: 0 } }));
+        expect(result.failed).toEqual([]);
+        expect(result.skipped).toEqual([]);
+        const refLeft = detail(reference.video.path, "left");
+        const refRight = detail(reference.video.path, "right");
+        const leftRatio = detail(result.video.path, "left") / refLeft;
+        const rightRatio = detail(result.video.path, "right") / refRight;
+        // Sample grayscale rows near the horizontal step in the source.
+        const frame = execFileSync(ffmpeg, ["-v", "error", "-ss", "1.5", "-i", result.video.path, "-frames:v", "1", "-vf", "format=gray", "-f", "rawvideo", "pipe:1"], { maxBuffer: 2_000_000 });
+        const widths = [354, 355, 356, 357, 362, 363, 364, 365].map((y) => {
+          const row = frame.subarray(y * 1280, (y + 1) * 1280);
+          const avg = (start: number, end: number) => row.subarray(start, end).reduce((a, b) => a + b, 0) / (end - start);
+          const a = avg(570, 600), b = avg(680, 710);
+          const norm = (x: number) => (row[x]! - a) / (b - a);
+          const crossing = (target: number) => {
+            for (let x = 600; x < 680; x++) if (norm(x) >= target) return x;
+            return NaN;
+          };
+          return { contrast: Math.abs(b - a), width: crossing(0.9) - crossing(0.1) };
+        });
+        console.log("BLUR_PATTERN", { refLeft, refRight, leftRatio, rightRatio, widths });
+        expect(refLeft).toBeGreaterThan(20);
+        expect(refRight).toBeGreaterThan(20);
+        expect(leftRatio).toBeGreaterThan(0.9);
+        expect(rightRatio).toBeLessThan(0.25);
+        expect(widths.every((v) => v.contrast > 10)).toBe(true);
+        const sorted = widths.map((v) => v.width).sort((a, b) => a - b);
+        expect(sorted[4]).toBeGreaterThan(4);
+      });
+
       it("blurs the picture where the mask is black and leaves the person as recorded, with a soft edge", async () => {
         const blurred = await render("blur-on", camera({ mask: { rawPath: leftMask, offsetMs: 0 } }));
         expect(blurred.failed).toEqual([]);
