@@ -151,14 +151,25 @@ const offlineDigests = (page: Page, chunks: StoredChunk[]) => page.evaluate(asyn
 }, chunks);
 
 test("reports delivered cadence and reads both native recording paths after a codec fails", async ({ page: host, browser }) => {
-  const { inviteUrl } = await studio(host);
+  const { inviteUrl } = await studio(host, { frameRate: "24" });
   await guestPage(browser, async guest => {
+    // Give the native 30 fps fake source headroom over the studio's 24 fps requirement.
+    await guest.addInitScript(() => {
+      const devices = navigator.mediaDevices;
+      const open = devices.getUserMedia.bind(devices);
+      devices.getUserMedia = constraints => {
+        const video = constraints?.video;
+        return open(typeof video === "object"
+          ? { ...constraints, video: { ...video, frameRate: { ideal: 30, max: 30 } } }
+          : constraints);
+      };
+    });
     await instrumentSamples(guest, { firstVideo: true });
     const requests = recordingRequests(guest);
     await greenRoom(guest, inviteUrl);
     await expect(join(guest)).toBeDisabled();
     await expect(qualified(guest)).toBeVisible({ timeout: 20_000 });
-    const cadence = guest.getByText(/Camera sample: \d+ × \d+, [\d.]+ fps \(requested 30 fps\)/);
+    const cadence = guest.getByText(/Camera sample: \d+ × \d+, [\d.]+ fps \(requested 24 fps\)/);
     await expect(cadence).toBeVisible();
     const [, width, height, fps] = (await cadence.innerText()).match(/(\d+) × (\d+), ([\d.]+) fps/)!;
     expect(Number(width)).toBeGreaterThan(0);

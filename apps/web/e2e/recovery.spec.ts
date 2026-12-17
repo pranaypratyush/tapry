@@ -35,12 +35,23 @@ function trackRecorders(preflightTimeslice: number) {
 }
 
 async function joinAs(page: Page, inviteUrl: string, name: string) {
-  await page.goto(inviteUrl);
-  await page.getByLabel("Your name").fill(name);
-  await page.getByRole("checkbox").check();
-  await page.getByRole("button", { name: /^(Continue|Join as someone new)$/ }).click();
-  await page.getByRole("button", { name: "Join the studio" }).click({ timeout: 20_000 });
-  await expect(page.getByText("Waiting for the host to start recording.")).toBeVisible();
+  await test.step(`Set up the studio connection for ${name}`, async () => {
+    await page.goto(inviteUrl, { timeout: 45_000 });
+    await page.getByLabel("Your name").fill(name);
+    await page.getByRole("checkbox").check();
+    const [joined] = await Promise.all([
+      page.waitForResponse(response =>
+        response.request().method() === "POST" && new URL(response.url()).pathname === "/api/join",
+      { timeout: 45_000 }),
+      page.getByRole("button", { name: /^(Continue|Join as someone new)$/ }).click(),
+    ]);
+    expect(joined.ok(), `Guest join setup for ${name} returned HTTP ${joined.status()}`).toBe(true);
+    await expect(page, `Studio navigation did not finish for ${name}`).toHaveURL(/\/session\//, { timeout: 45_000 });
+    const enter = page.getByRole("button", { name: "Join the studio" });
+    await expect(enter, `Green-room checks did not enable Join for ${name}`).toBeEnabled({ timeout: 45_000 });
+    await enter.click();
+    await expect(page.getByText("Waiting for the host to start recording.")).toBeVisible();
+  }, { timeout: 90_000 });
 }
 
 test("a second tab waits instead of recording the same person twice", async ({ page: host, browser }) => {
@@ -57,7 +68,23 @@ test("a second tab waits instead of recording the same person twice", async ({ p
 
 test("joining again as someone new doesn't strand what was recorded before", async ({ page: host, browser }) => {
   const { context, guest, inviteUrl } = await hostAndGuest(host, browser);
-  await host.getByRole("button", { name: "Record", exact: true }).click();
+  await test.step("Start recording and register the guest's camera and microphone tracks", async () => {
+    const registered = (kind: "audio" | "video") => guest.waitForResponse(response => {
+      const request = response.request();
+      return request.method() === "POST" && response.ok() &&
+        /^\/api\/sessions\/[^/]+\/tracks$/.test(new URL(response.url()).pathname) &&
+        request.postDataJSON()?.kind === kind;
+    }, { timeout: 45_000 });
+    const [started] = await Promise.all([
+      host.waitForResponse(response =>
+        response.request().method() === "POST" && /^\/api\/sessions\/[^/]+\/recordings$/.test(new URL(response.url()).pathname),
+      { timeout: 45_000 }),
+      registered("audio"),
+      registered("video"),
+      host.getByRole("button", { name: "Record", exact: true }).click(),
+    ]);
+    expect(started.ok(), `Recording setup returned HTTP ${started.status()}`).toBe(true);
+  }, { timeout: 60_000 });
   await expect(host.getByTestId("participant-upload").nth(1)).toContainText("Recording", { timeout: 15_000 });
   await context.setOffline(true);
   await guest.waitForTimeout(6_000); // chunks pile up on the device
