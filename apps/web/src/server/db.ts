@@ -83,16 +83,17 @@ const MIGRATION_LOCK = 7472736; // arbitrary key: "migrations"
 async function migrationTransaction(db: Db, step: string, run: (tx: Queryable) => Promise<void>) {
   try {
     await db.transaction(async (tx) => {
-      // Give other sessions their turn if a backup or long transaction blocks a migration.
-      await tx.query("SET LOCAL lock_timeout = '3s'");
+      // Serialize migrators without limiting their wait; only DDL lock waits need a bound.
       await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+      await tx.query("SET LOCAL lock_timeout = '3s'");
       await run(tx);
     });
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === "55P03") {
       throw new Error(
         `${step} timed out waiting for a database lock. Stop the other Tapry services, ` +
-          "let backups and open database transactions finish, then restart Tapry to retry.",
+          "let backups and open database transactions finish. Web retries on its next health check; " +
+          "restart the worker if it exited and does not restart automatically.",
         { cause: error },
       );
     }

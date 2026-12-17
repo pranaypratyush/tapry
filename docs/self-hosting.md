@@ -210,15 +210,17 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 ## Operating
 
 - **Update:** Read the [changelog](../CHANGELOG.md) and build or pull the new image before the
-  maintenance window. Database migrations run when the new app starts. Schedule the window away
+  maintenance window: `docker compose build` for local images or `docker compose pull` for release
+  images. Database migrations run when the new app starts. Schedule the window away
   from the backup job and wait for active recordings, uploads, jobs, and database transactions to finish.
   From the Compose directory, stop external traffic with `docker compose stop caddy`, then stop the
   app with `docker compose stop worker web`. Leave PostgreSQL running. Run `./backup.sh` **after**
   the stop, verify the dump, and copy the backup off-host. Start only `web` with
   `docker compose up -d --no-deps web`. Once web is healthy on the updated database, bring up the
-  updated worker with `docker compose up -d worker`, then restore traffic with `docker compose up -d caddy`.
-  If startup reports a migration lock timeout, let the blocking backup or transaction finish before
-  restarting web. The next start retries from the last committed version.
+  updated worker with `docker compose up -d worker`, then converge the remaining services and restore
+  traffic with `docker compose up -d` (including LiveKit). If startup reports a migration lock timeout,
+  let the blocking backup or transaction finish; web retries on its next health check from the last
+  committed version. Restart the worker if it exited and does not restart automatically.
 - **Updating an install made before 0.4:** add `DATA_NAME=opentake` to `.env` first. It names
   the Compose project (so the volumes), the database and the bucket; new installs get
   `DATA_NAME=tapry` from `setup.sh`, and Compose refuses to start without it, so an older install

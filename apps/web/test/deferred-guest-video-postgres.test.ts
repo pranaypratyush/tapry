@@ -596,7 +596,7 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
       console.log("Migration 46 with reader still open:", result.state, Math.round(performance.now() - started), "ms");
       expect(result).toMatchObject({
         state: "failed",
-        error: { message: expect.stringMatching(/migration 46.*lock.*restart/i), cause: { code: "55P03" } },
+        error: { message: expect.stringMatching(/migration 46.*lock.*health check.*worker/i), cause: { code: "55P03" } },
       });
       await expect.poll(async () => {
         await before.query("SELECT pg_stat_clear_snapshot()");
