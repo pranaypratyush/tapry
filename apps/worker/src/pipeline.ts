@@ -533,7 +533,10 @@ export interface TimedMask {
  * `backgroundBlurGraph` does. Lay whole-frame blur over the plain picture during uncovered times,
  * then layer each mask's picture during the stretches where it can be used.
  */
-export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; uncovered?: TimeRange[]; height: number; fps?: string; mirror?: string }): string {
+export function timedBlurGraph(o: {
+  look: string; align: string; scale: string; frame: string; masks: TimedMask[]; uncovered?: TimeRange[];
+  blurOffAt?: ReadonlySet<number>; height: number; fps?: string; mirror?: string;
+}): string {
   const n = o.masks.length;
   const gaps = mergeTimeRanges([...o.uncovered ?? [], ...o.masks.flatMap((m) => m.gaps ?? [])]);
   const backgrounds = o.masks.map((_, k) => `[bg${k}]`);
@@ -544,7 +547,11 @@ export function timedBlurGraph(o: { look: string; align: string; scale: string; 
   ];
   let last = "base";
   if (gaps.length) {
-    graph.push(`[base][whole]overlay=format=yuv420:enable='${duringAny(gaps)}'[gapBlur]`);
+    // At a switch-off the frame belongs to the next state. At mask handoffs keep
+    // covering the endpoint so it stays blurred while the gap disables the mask.
+    const when = sumEnableTerms(gaps.map(([a, b]) =>
+      o.blurOffAt?.has(b) ? `gte(t,${sec(a)})*lt(t,${sec(b)})` : during(a, b)));
+    graph.push(`[base][whole]overlay=format=yuv420:enable='${when}'[gapBlur]`);
     last = "gapBlur";
   }
   o.masks.forEach((m, k) => {
@@ -925,7 +932,7 @@ async function directCameraPicture(
   if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
-    timedBlurGraph({ ...picture, masks: timed!.masks, uncovered: timed!.uncovered });
+    timedBlurGraph({ ...picture, masks: timed!.masks, uncovered: timed!.uncovered, blurOffAt: timed!.blurOffAt });
   const firstMask = inputCount + maskInputs.length;
   maskInputs.push(...masks.map((entry) => entry.rawPath));
   // Keep the conventional blur graph's own pads local to this camera.
@@ -1483,6 +1490,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
             look, align, height: h, fps: video.fps, mirror,
             masks: timedBlur.masks,
             uncovered: timedBlur.uncovered,
+            blurOffAt: timedBlur.blurOffAt,
             scale: multi ? `${scale}:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
           }), opts.ffmpeg, `${path}.filter.txt`),
@@ -1552,7 +1560,8 @@ function blurFallbackNotices(opts: PipelineOptions) {
 async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">) {
   const videoStart = Math.max(0, track.offsetMs);
   const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
-  const wanted = spanRanges(spans, (f) => f.background === "blur", opts.durationMs)
+  const blurOn = spanRanges(spans, (f) => f.background === "blur", opts.durationMs);
+  const wanted = blurOn
     .map(([a, b]): [number, number] => [Math.max(a, videoStart), Math.min(b, videoEnd)])
     .filter(([a, b]) => b > a);
   const masks: Array<TimedMask & { rawPath: string; sourceRange: TimeRange; gaps: TimeRange[] }> = [];
@@ -1601,7 +1610,10 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
       ...subtractTimeRanges(enabled, [sourceRange]),
     ]);
   }
-  return { masks, uncovered, fallback, missed };
+  // A look change can split a blur-on span. A camera cut can shorten it.
+  // Only an actual end of blur-on time switches off the fallback.
+  const blurOffAt = new Set(mergeTimeRanges(blurOn).map(([, end]) => end).filter((end) => end < opts.durationMs));
+  return { masks, uncovered, fallback, missed, blurOffAt };
 }
 
 /**

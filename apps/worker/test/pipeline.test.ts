@@ -1291,6 +1291,12 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
             }
             expect(kept("left", 0.3)).toBeGreaterThan(0.8);
             expect(kept("left", 1.5)).toBeLessThan(0.25);
+            // The packet gap crosses blur-off and the next blur-on switch.
+            for (const side of ["left", "right"] as const) {
+              expect(kept(side, 1.7666), `${side} before blur turns off`).toBeLessThan(0.25);
+              expect(kept(side, 1.8), `${side} on the first blur-off frame`).toBeGreaterThan(0.8);
+              expect(kept(side, 2.1), `${side} on the first frame after blur turns on again`).toBeLessThan(0.25);
+            }
             expect(kept("right", 1.9)).toBeGreaterThan(0.8);
             expect(kept("left", 2.5)).toBeGreaterThan(0.8);
             expect(out.directFallback).not.toHaveBeenCalled();
@@ -1311,9 +1317,13 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
               filters: undefined, filterSpans: from(0),
               masks: [{ rawPath: first, offsetMs: 0 }, { rawPath: second, offsetMs: 2500 }],
             }));
+            const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
             for (const side of ["left", "right"] as const) {
-              expect(detail(out.video.path, side, 1.5) / detail(asRecorded.video.path, side, 1.5)).toBeLessThan(0.25);
+              expect(kept(side, 1.5)).toBeLessThan(0.25);
+              expect(kept(side, 2.4666), `${side} on the last frame before mask coverage`).toBeLessThan(0.25);
             }
+            expect(kept("left", 2.5)).toBeGreaterThan(0.8);
+            expect(kept("right", 2.5)).toBeLessThan(0.25);
             expect(out.failed).toEqual([]);
             expect(out.directFallback).not.toHaveBeenCalled();
           } finally {
@@ -1395,6 +1405,11 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
             }));
             const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
             expect(kept("right", 0.3)).toBeGreaterThan(0.8);
+            for (const side of ["left", "right"] as const) {
+              expect(kept(side, 0.4666), `${side} before blur turns on`).toBeGreaterThan(0.8);
+              expect(kept(side, 0.5), `${side} on the first blur-on frame`).toBeLessThan(0.25);
+              expect(kept(side, 2.8666), `${side} before blur turns off`).toBeLessThan(0.25);
+            }
             for (const t of [0.8, 2.5]) {
               for (const side of ["left", "right"] as const) {
                 expect(kept(side, t), `${side} edge detail at ${t}s`).toBeLessThan(0.25);
@@ -1402,6 +1417,8 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
             }
             expect(kept("left", 1.6)).toBeGreaterThan(0.8);
             expect(kept("right", 1.6)).toBeLessThan(0.25);
+            expect(kept("right", 2.9)).toBeGreaterThan(0.8);
+            expect(kept("left", 2.9)).toBeGreaterThan(0.8);
             expect(kept("right", 2.95)).toBeGreaterThan(0.8);
             expect(out.directFallback).not.toHaveBeenCalled();
             expect(out.failed).toEqual([]);
