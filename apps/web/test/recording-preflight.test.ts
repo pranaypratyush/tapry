@@ -116,11 +116,11 @@ it("allows time for readback when the sample arrives near the stop deadline", as
   expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", bytes: 6 });
 });
 
-it("ends a stalled stop without dismissing a format that started successfully", async () => {
+it("does not qualify a stalled stop that yielded no data", async () => {
   vi.useFakeTimers();
   const stopped = vi.fn();
   class Recorder extends EventTarget {
-    static isTypeSupported() { return true; }
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus"; }
     state = "inactive";
     start() { this.state = "recording"; }
     stop() { this.state = "inactive"; stopped(); }
@@ -129,8 +129,52 @@ it("ends a stalled stop without dismissing a format that started successfully", 
   const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
   const pending = sampleRecording(stream, { sampleMs: 500 });
   await vi.advanceTimersByTimeAsync(8500);
-  expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", slowStop: true });
+  expect(await pending).toBeNull();
   expect(stopped).toHaveBeenCalledOnce();
+});
+
+
+it("reads back an emitted timeslice before qualifying a stalled stop", async () => {
+  vi.useFakeTimers();
+  class Recorder extends EventTarget {
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus"; }
+    state = "inactive";
+    start(timeslice?: number) {
+      this.state = "recording";
+      if (timeslice) setTimeout(() => {
+        this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: new Blob(["sample"]) }));
+      }, timeslice);
+    }
+    stop() { this.state = "inactive"; }
+  }
+  vi.stubGlobal("MediaRecorder", Recorder);
+  const read = vi.spyOn(Blob.prototype, "arrayBuffer");
+  const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
+  const pending = sampleRecording(stream, { sampleMs: 500 });
+  await vi.advanceTimersByTimeAsync(8500);
+  expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", bytes: 6, slowStop: true });
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it("reports a fallback as untested when the remaining budget is shorter than its stop window", async () => {
+  vi.useFakeTimers();
+  const formats: string[] = [];
+  class Recorder extends EventTarget {
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus" || type === "audio/mp4;codecs=mp4a.40.2"; }
+    state = "inactive";
+    constructor(_stream: unknown, opts: { mimeType: string }) { super(); formats.push(opts.mimeType); }
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      if (formats.length === 1) setTimeout(() => this.dispatchEvent(new Event("stop")), 7100);
+    }
+  }
+  vi.stubGlobal("MediaRecorder", Recorder);
+  const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
+  const pending = sampleRecording(stream, { sampleMs: 500 });
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(await pending).toEqual({ untested: true });
+  expect(formats).toEqual(["audio/webm;codecs=opus"]);
 });
 
 

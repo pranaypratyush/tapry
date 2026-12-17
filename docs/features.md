@@ -71,9 +71,10 @@ section lists what has been tested and what hasn't.
   improves the measured rate and meets the target, or returns to the studio mode.
 - **Recording check**: Tapry records and reads back short samples in memory, then
   discards them on the device. Playback and sustained recording quality have their
-  own checks. If a sample takes too long to stop, a supported format is available
-  for the session. If a check fails, try again or change devices. If the browser
-  blocks permission, allow the camera and mic for this site and select **Try again**.
+  own checks. If a sample takes too long to stop, joining still works when
+  Tapry has recorded and read back some of that sample. If a check fails, try again
+  or change devices. If the browser blocks permission, allow the camera and mic for
+  this site and select **Try again**.
 - **Join call without recording**: when local recording checks fail, guests can use
   this option in a studio with a live call. The host sees that the guest's device
   is not recording. Rejoin and pass the recording check to contribute local tracks.

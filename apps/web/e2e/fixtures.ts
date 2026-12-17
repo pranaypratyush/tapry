@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as base, expect, webkit, type Browser, type BrowserContext, type BrowserContextOptions, type Locator, type Page } from "@playwright/test";
 
+import { PREFLIGHT_TIMESLICE_MS } from "../src/lib/media/recording-preflight";
+
 export const PASSWORD = "e2e-only-throwaway-password";
 export const HOST_EMAIL = "host@tapry.test";
 
@@ -71,9 +73,8 @@ export const test = base.extend<{
     await page.addInitScript(() => {
       document.addEventListener("play", (e) => ((e.target as HTMLMediaElement).muted = true), true);
     });
-    // TrackRecorder starts with a timeslice. Green-room samples stop the native
-    // recorder without a timeslice and must not count toward session recorders.
-    await page.addInitScript((mp4Only: boolean) => {
+    // Count session recorders separately from the short green-room samples.
+    await page.addInitScript(({ mp4Only, preflightTimeslice }) => {
       const MR = window.MediaRecorder;
       if (!MR) return;
       const w = window as unknown as { __recordedMimeTypes: string[] };
@@ -86,14 +87,14 @@ export const test = base.extend<{
         }
         start(timeslice?: number) {
           super.start(timeslice);
-          if (timeslice !== undefined) w.__recordedMimeTypes.push(this.format);
+          if (timeslice !== undefined && timeslice !== preflightTimeslice) w.__recordedMimeTypes.push(this.format);
         }
         static isTypeSupported(type: string) {
           return mp4Only && type.includes("webm") ? false : MR.isTypeSupported(type);
         }
       }
       window.MediaRecorder = Spy as typeof MediaRecorder;
-    }, forceMp4);
+    }, { mp4Only: forceMp4, preflightTimeslice: PREFLIGHT_TIMESLICE_MS });
     await use(page);
   },
 });

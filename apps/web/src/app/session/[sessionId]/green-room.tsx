@@ -110,9 +110,9 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
     setLowerRejected(!next);
   }, [trial, stream, status, cameraChecked, cadence, requestedSize, qualifyingRate]);
 
-  const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed">("idle");
+  const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed" | "untested">("idle");
   const [sampleAttempt, setSampleAttempt] = useState(0);
-  const [recordingMimes, setRecordingMimes] = useState<Awaited<ReturnType<typeof sampleRecordingPaths>>>(null);
+  const [recordingMimes, setRecordingMimes] = useState<{ audio: string; video?: string; slowStop?: true } | null>(null);
   const sampledStream = useRef<MediaStream | null>(null);
   useEffect(() => {
     sampledStream.current = null;
@@ -123,9 +123,13 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
     const apple = isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
     void sampleRecordingPaths(stream, { signal: stop.signal, preferMp4: apple }).then(result => {
       if (!stop.signal.aborted) {
-        sampledStream.current = result ? stream : null;
-        setRecordingMimes(result);
-        setRecordingSample(result ? "ready" : "failed");
+        if (result && "untested" in result) {
+          setRecordingSample("untested");
+        } else {
+          sampledStream.current = result ? stream : null;
+          setRecordingMimes(result);
+          setRecordingSample(result ? "ready" : "failed");
+        }
       }
     });
     return () => stop.abort();
@@ -165,6 +169,7 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const [producerProblem, setProducerProblem] = useState(false);
   const blocking = checks.some((c) => c.tone === "danger");
   // Waits for the clock estimate: without it this person's recording is placed by their own clock.
+  const retrySample = recordingSample === "failed" || recordingSample === "untested";
   const sampleReady = recordingSample === "ready" && sampledStream.current === stream && !!recordingMimes;
   const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining &&
     ((sampleReady && cameraChecked && !trial) || (ticket.role === "host" && producer));
@@ -278,10 +283,11 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
           </Notice>
         )}
         {recordingSample !== "idle" && (
-          <Notice tone={recordingSample === "failed" || recordingMimes?.slowStop ? "warn" : "info"}>
+          <Notice tone={retrySample || recordingMimes?.slowStop ? "warn" : "info"}>
             {t(recordingSample === "testing" ? "gr.sampleTesting" : recordingSample === "ready"
-              ? recordingMimes?.slowStop ? "gr.sampleSlowStop" : "gr.sampleReady" : "gr.sampleFailed")}
-            {recordingSample === "failed" && <Button variant="secondary" className="mt-3" onClick={() => setSampleAttempt(n => n + 1)}>{t("common.tryAgain")}</Button>}
+              ? recordingMimes?.slowStop ? "gr.sampleSlowStop" : "gr.sampleReady"
+              : recordingSample === "untested" ? "gr.sampleUntested" : "gr.sampleFailed")}
+            {retrySample && <Button variant="secondary" className="mt-3" onClick={() => setSampleAttempt(n => n + 1)}>{t("common.tryAgain")}</Button>}
           </Notice>
         )}
         <LevelAdvice state={level.state} live={status === "live"} suspended={level.suspended} />

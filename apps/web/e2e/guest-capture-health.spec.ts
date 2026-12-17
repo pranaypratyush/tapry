@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { SessionTicket, StudioSettings } from "@tapry/shared";
+import { PREFLIGHT_TIMESLICE_MS } from "../src/lib/media/recording-preflight";
 import { chromium, type Browser, type Page } from "@playwright/test";
 import { authenticateHost, expect, recordedMimeTypes, test } from "./fixtures";
 
@@ -164,12 +165,15 @@ test("reports delivered cadence and reads both native recording paths after a co
     expect(Number(height)).toBeGreaterThan(0);
     expect(Number(fps)).toBeGreaterThan(15);
     expect(Number(fps)).toBeLessThanOrEqual(32);
+    await expect(guest.getByText("Below the requested rate.")).toHaveCount(0);
     await expect(join(guest)).toBeEnabled();
     const { attempts, reads } = await sampleProbe(guest);
     expect(attempts.map(a => a.mime)).toEqual([
       "audio/webm;codecs=opus", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus",
     ]);
-    expect(reads).toEqual([attempts[0]!.chunks[0], attempts[2]!.chunks[0]]);
+    const samples = [attempts[0]!, attempts[2]!];
+    expect(samples.map(sample => sample.timeslice)).toEqual([PREFLIGHT_TIMESLICE_MS, PREFLIGHT_TIMESLICE_MS]);
+    expect(reads).toEqual(samples.map(sample => sample.chunks.reduce((total, bytes) => total + bytes, 0)));
     expect(reads.every(bytes => bytes > 0)).toBe(true);
     expect(requests).toEqual([]);
     expect(await localChunks(guest)).toEqual([]);
@@ -199,7 +203,7 @@ for (const name of ["camera", "microphone"]) {
     // Fake devices still produce media, but the auto-accept UI flag overrides denials.
     const browser = await chromium.launch({
       channel: "chromium",
-      args: ["--use-fake-device-for-media-stream", "--mute-audio"],
+      args: ["--use-fake-device-for-media-stream=fps=30", "--mute-audio"],
       ignoreDefaultArgs: ["--use-fake-ui-for-media-stream"],
     });
     try {
@@ -249,7 +253,7 @@ test("a guest can send live video after a codec failure without recording their 
     await stopRecording(host);
     await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "off", { timeout: 30_000 });
     await expect(guest.getByText("Your device is not recording.", { exact: false }).first()).toBeVisible();
-    expect((await sampleProbe(guest)).attempts.some(a => a.timeslice !== undefined)).toBe(false);
+    expect((await sampleProbe(guest)).attempts.some(a => a.timeslice !== undefined && a.timeslice !== PREFLIGHT_TIMESLICE_MS)).toBe(false);
     expect(requests).toEqual([]);
   });
 });
@@ -409,7 +413,7 @@ test.describe("camera mode qualification", () => {
 type UploadEvidence = ReturnType<typeof uploadEvidence>;
 
 async function expectEveryChunk(guest: Page, evidence: UploadEvidence) {
-  const sessionRecorders = (await sampleProbe(guest)).attempts.filter(a => a.timeslice !== undefined);
+  const sessionRecorders = (await sampleProbe(guest)).attempts.filter(a => a.timeslice !== undefined && a.timeslice !== PREFLIGHT_TIMESLICE_MS);
   expect(sessionRecorders).toHaveLength(2);
   expect(evidence.tracks.size).toBe(2);
   for (const [id, track] of evidence.tracks) {

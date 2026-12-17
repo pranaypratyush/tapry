@@ -2,6 +2,7 @@
 // recorder that stops by itself. Each should end with nothing lost.
 import { randomBytes } from "node:crypto";
 import { createStudio, expect, otherPerson, signInHost, test } from "./fixtures";
+import { PREFLIGHT_TIMESLICE_MS } from "../src/lib/media/recording-preflight";
 import type { Browser, BrowserContext, Page } from "@playwright/test";
 
 test.skip(({ browserName }) => browserName !== "chromium" && !process.env.E2E_ALL, "the same in every engine (E2E_ALL=1 runs it everywhere)");
@@ -11,23 +12,24 @@ async function hostAndGuest(host: Page, browser: Browser) {
   const { studioUrl, inviteUrl } = await createStudio(host, `Recovery ${randomBytes(2).toString("hex")}`);
   await host.getByRole("button", { name: "Enter studio" }).click();
   await host.getByRole("button", { name: "Enter the studio" }).click({ timeout: 20_000 });
+  // A cold dev server compiles session and call routes while the host connects.
   await expect(host.getByText("Connected", { exact: true })).toBeVisible({ timeout: 45_000 });
   const context: BrowserContext = await otherPerson(browser);
   const guest = await context.newPage();
-  await guest.addInitScript(trackRecorders);
+  await guest.addInitScript(trackRecorders, PREFLIGHT_TIMESLICE_MS);
   await joinAs(guest, inviteUrl, "Sam Guest");
   return { context, guest, studioUrl, inviteUrl };
 }
 
-/** Keep session recorders, which use a timeslice. Preflight recorders do not. */
-function trackRecorders() {
+/** Track the session recorders while leaving preflight samples out of the restart count. */
+function trackRecorders(preflightTimeslice: number) {
   const MR = window.MediaRecorder;
   const w = window as unknown as { __recorders: MediaRecorder[] };
   w.__recorders = [];
   window.MediaRecorder = class extends MR {
     start(timeslice?: number) {
       super.start(timeslice);
-      if (timeslice !== undefined) w.__recorders.push(this);
+      if (timeslice !== undefined && timeslice !== preflightTimeslice) w.__recorders.push(this);
     }
   } as typeof MediaRecorder;
 }
@@ -71,6 +73,7 @@ test("joining again as someone new doesn't strand what was recorded before", asy
 });
 
 test("a recorder that stops by itself carries on in a new track", async ({ page: host, browser }) => {
+  // Allow cold setup, upload and rendering within the overall limit. The restart check stays at 15 s.
   test.setTimeout(300_000);
   const { context, guest, studioUrl } = await hostAndGuest(host, browser);
   await host.getByRole("button", { name: "Record", exact: true }).click();
