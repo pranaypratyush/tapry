@@ -69,11 +69,32 @@ it("does not report success when local sample readback fails", async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("times out a recorder that never finishes stopping", async () => {
+it("accepts data from a device that takes five seconds to stop", async () => {
+  vi.useFakeTimers();
+  class Recorder extends EventTarget {
+    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus"; }
+    state = "inactive";
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      setTimeout(() => {
+        this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: new Blob(["sample"]) }));
+        this.dispatchEvent(new Event("stop"));
+      }, 5000);
+    }
+  }
+  vi.stubGlobal("MediaRecorder", Recorder);
+  const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
+  const pending = sampleRecording(stream, { sampleMs: 500 });
+  await vi.advanceTimersByTimeAsync(5500);
+  expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", bytes: 6 });
+});
+
+it("ends a stalled stop without dismissing a format that started successfully", async () => {
   vi.useFakeTimers();
   const stopped = vi.fn();
   class Recorder extends EventTarget {
-    static isTypeSupported(type: string) { return type === "audio/webm;codecs=opus"; }
+    static isTypeSupported() { return true; }
     state = "inactive";
     start() { this.state = "recording"; }
     stop() { this.state = "inactive"; stopped(); }
@@ -81,8 +102,8 @@ it("times out a recorder that never finishes stopping", async () => {
   vi.stubGlobal("MediaRecorder", Recorder);
   const stream = { getVideoTracks: () => [], getAudioTracks: () => [{}] } as unknown as MediaStream;
   const pending = sampleRecording(stream, { sampleMs: 500 });
-  await vi.advanceTimersByTimeAsync(4000);
-  expect(await pending).toBeNull();
+  await vi.advanceTimersByTimeAsync(8500);
+  expect(await pending).toEqual({ mimeType: "audio/webm;codecs=opus", slowStop: true });
   expect(stopped).toHaveBeenCalledOnce();
 });
 
@@ -117,6 +138,8 @@ it("offers a guest call-only participation after a failed recording check", asyn
   expect(callOnlyAvailability({ ...base, hasStream: false })).toEqual({ offered: true, allowed: false });
   expect(callOnlyAvailability({ ...base, hasClock: false })).toEqual({ offered: true, allowed: false });
   expect(callOnlyAvailability({ ...base, role: "host" })).toEqual({ offered: false, allowed: false });
+  const solo = { ...base, solo: true };
+  expect(callOnlyAvailability(solo)).toEqual({ offered: false, allowed: false });
   expect(callOnlyAvailability({ ...base, sample: "ready" })).toEqual({ offered: false, allowed: false });
   expect(callOnlyAvailability({ ...base, sample: "ready", checks: [{ id: "storage-api", tone: "danger" }] })).toEqual({ offered: true, allowed: true });
   expect(callOnlyAvailability({ ...base, checks: [{ id: "https", tone: "danger" }] })).toEqual({ offered: true, allowed: false });

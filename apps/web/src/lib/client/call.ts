@@ -17,7 +17,7 @@ import { apiFetch } from "./api";
 import { deviceLine, diagFor, errorLine, isAppleWebKit, receivedVideoLine, sentFrames, sentVideoLine, type Note } from "./diag";
 import { startFilteredTrack, type FilteredTrack } from "./filter-picture";
 import { getPersonMask } from "./person-mask";
-import { setCallSenderLoad } from "./capture-health";
+import { CALL_VIDEO_ENCODING, setCallSenderLoad } from "./capture-health";
 
 export type CallStatus = "off" | "connecting" | "connected" | "reconnecting" | "failed";
 
@@ -45,7 +45,7 @@ export interface CallState {
   cameraUnavailable: boolean;
 }
 
-const CALL_VIDEO = { width: 640, height: 360, frameRate: 24 };
+const CALL_VIDEO = { width: 640, height: 360, frameRate: CALL_VIDEO_ENCODING.maxFramerate };
 const CALL_TOKEN_TIMEOUT_MS = 10_000;
 
 /** What the call holds of this person: the published tracks, and the camera/mic copies behind them. */
@@ -489,7 +489,7 @@ async function publishDrawnCamera(r: Room, cam: MediaStreamTrack, local: LocalTr
       await r.localParticipant.publishTrack(video, {
         source: Track.Source.Camera,
         simulcast: false,
-        videoEncoding: { maxBitrate: 600_000, maxFramerate: CALL_VIDEO.frameRate },
+        videoEncoding: CALL_VIDEO_ENCODING,
       });
       const s = cam.getSettings();
       note("call.video_published", `try ${attempt}, ${Math.round(performance.now() - began)} ms, drawn from ${s.width ?? "?"}x${s.height ?? "?"}`);
@@ -553,7 +553,7 @@ async function publishCamera(r: Room, cam: MediaStreamTrack, local: LocalTracks,
       await r.localParticipant.publishTrack(video, {
         source: Track.Source.Camera,
         simulcast: false,
-        videoEncoding: { maxBitrate: 600_000, maxFramerate: CALL_VIDEO.frameRate },
+        videoEncoding: CALL_VIDEO_ENCODING,
       });
       // Firefox ignores those constraints on a cloned camera track and keeps its full size.
       // Scale the copy by its short side in the encoder (2160x3840 becomes 360x640).

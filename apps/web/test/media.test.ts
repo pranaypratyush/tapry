@@ -12,6 +12,7 @@ import {
   meterFraction,
   meterRelease,
   networkCheck,
+  smallerCameraModes,
   storageCheck,
   withoutDeviceIds,
   type BrowserEnv,
@@ -33,6 +34,19 @@ describe("buildConstraints", () => {
   it("uses 720p when the studio says so", () => {
     const c = buildConstraints({ ...defaults, videoQuality: "720p" }, { headphones: false });
     expect(c.video).toMatchObject({ width: { ideal: 1280 }, height: { ideal: 720 } });
+  });
+
+  it("keeps the studio rate when qualifying a smaller camera size", () => {
+    const choice = { headphones: false, cameraQuality: "720p" as const };
+    expect(buildConstraints(defaults, choice).video).toEqual({
+      width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 },
+    });
+  });
+
+  it("tries feasible smaller sizes in highest-quality order", () => {
+    expect(smallerCameraModes("2160p", 1920, 1080)).toEqual(["1080p", "720p"]);
+    expect(smallerCameraModes("1080p", 640, 480)).toEqual([]);
+    expect(smallerCameraModes("720p", 1280, 720)).toEqual([]);
   });
 
   it("turns echo cancellation and noise suppression off for headphone users", () => {

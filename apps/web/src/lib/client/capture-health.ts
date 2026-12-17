@@ -1,3 +1,5 @@
+export const CALL_VIDEO_ENCODING = { maxFramerate: 24, maxBitrate: 600_000 };
+
 /** Low capture cadence is evidence of a symptom, not its cause. */
 export class CaptureHealth {
   level: 0 | 1 | 2 = 0;
@@ -32,7 +34,7 @@ export async function setCallSenderLoad(sender: RTCRtpSender, level: 0 | 1 | 2):
   try {
     const params = sender.getParameters();
     if (!params.encodings?.length) return false;
-    const rates = [{ maxFramerate: 24, maxBitrate: 600_000 }, { maxFramerate: 12, maxBitrate: 300_000 }, { maxFramerate: 6, maxBitrate: 150_000 }];
+    const rates = [CALL_VIDEO_ENCODING, { maxFramerate: 12, maxBitrate: 300_000 }, { maxFramerate: 6, maxBitrate: 150_000 }];
     for (const encoding of params.encodings) Object.assign(encoding, rates[level]);
     await sender.setParameters(params);
     return true;

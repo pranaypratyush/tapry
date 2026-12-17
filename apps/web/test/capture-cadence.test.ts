@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { sampleCameraCadence } from "../src/lib/media/capture-cadence";
+import { CaptureHealth } from "../src/lib/client/capture-health";
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -28,16 +29,22 @@ it("reports unavailable without a frame processor and never touches the source",
   expect(track.clone).not.toHaveBeenCalled();
 });
 
-it("stops a stalled sample at its deadline and releases the clone", async () => {
+it("warns and reduces call load after two fully stalled samples, releasing each clone", async () => {
   vi.useFakeTimers();
   const clone = { stop: vi.fn() };
   const cancel = vi.fn();
+  const health = new CaptureHealth();
   vi.stubGlobal("MediaStreamTrackProcessor", class { readable = new ReadableStream({ cancel }); });
-  const result = sampleCameraCadence({ clone: () => clone } as unknown as MediaStreamTrack, { durationMs: 1000 });
-  await vi.advanceTimersByTimeAsync(1000);
-  expect(await result).toBeNull();
-  expect(clone.stop).toHaveBeenCalledOnce();
-  expect(cancel).toHaveBeenCalledOnce();
+  const track = { clone: () => clone } as unknown as MediaStreamTrack;
+  for (const level of [0, 1]) {
+    const sample = sampleCameraCadence(track, { durationMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    const result = await sample;
+    expect(result).toEqual({ fps: 0, width: null, height: null });
+    expect(health.observe(result?.fps ?? null, 30)).toEqual({ low: true, level });
+  }
+  expect(clone.stop).toHaveBeenCalledTimes(2);
+  expect(cancel).toHaveBeenCalledTimes(2);
 });
 
 it("includes a stall after a short burst in the measured cadence", async () => {

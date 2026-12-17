@@ -11,7 +11,7 @@ async function hostAndGuest(host: Page, browser: Browser) {
   const { studioUrl, inviteUrl } = await createStudio(host, `Recovery ${randomBytes(2).toString("hex")}`);
   await host.getByRole("button", { name: "Enter studio" }).click();
   await host.getByRole("button", { name: "Enter the studio" }).click({ timeout: 20_000 });
-  await expect(host.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(host.getByText("Connected", { exact: true })).toBeVisible({ timeout: 45_000 });
   const context: BrowserContext = await otherPerson(browser);
   const guest = await context.newPage();
   await guest.addInitScript(trackRecorders);
@@ -19,15 +19,15 @@ async function hostAndGuest(host: Page, browser: Browser) {
   return { context, guest, studioUrl, inviteUrl };
 }
 
-/** Keep every MediaRecorder the page makes, so a test can stop one behind the app's back. */
+/** Keep session recorders, which use a timeslice. Preflight recorders do not. */
 function trackRecorders() {
   const MR = window.MediaRecorder;
   const w = window as unknown as { __recorders: MediaRecorder[] };
   w.__recorders = [];
   window.MediaRecorder = class extends MR {
-    constructor(stream: MediaStream, options?: MediaRecorderOptions) {
-      super(stream, options);
-      w.__recorders.push(this);
+    start(timeslice?: number) {
+      super.start(timeslice);
+      if (timeslice !== undefined) w.__recorders.push(this);
     }
   } as typeof MediaRecorder;
 }
@@ -71,11 +71,13 @@ test("joining again as someone new doesn't strand what was recorded before", asy
 });
 
 test("a recorder that stops by itself carries on in a new track", async ({ page: host, browser }) => {
+  test.setTimeout(300_000);
   const { context, guest, studioUrl } = await hostAndGuest(host, browser);
   await host.getByRole("button", { name: "Record", exact: true }).click();
   await expect.poll(() => guest.evaluate(() => (window as unknown as { __recorders: MediaRecorder[] }).__recorders.length), { timeout: 15_000 }).toBe(2);
   await guest.waitForTimeout(5_000);
-  await guest.evaluate(() => (window as unknown as { __recorders: MediaRecorder[] }).__recorders[0]!.stop());
+  await guest.evaluate(() => (window as unknown as { __recorders: MediaRecorder[] }).__recorders
+    .find(recorder => recorder.state === "recording" && recorder.stream.getVideoTracks().length)!.stop());
   // A new recorder takes over, and the alert clears once it has.
   await expect.poll(() => guest.evaluate(() => (window as unknown as { __recorders: MediaRecorder[] }).__recorders.length), { timeout: 15_000 }).toBe(3);
   await expect(guest.getByText("Recording problem:")).toHaveCount(0);

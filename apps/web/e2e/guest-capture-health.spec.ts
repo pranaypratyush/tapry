@@ -1,24 +1,17 @@
 import { randomBytes } from "node:crypto";
-import type { SessionTicket } from "@tapry/shared";
+import type { SessionTicket, StudioSettings } from "@tapry/shared";
 import { chromium, type Browser, type Page } from "@playwright/test";
-import { expect, HOST_EMAIL, PASSWORD, recordedMimeTypes, test } from "./fixtures";
+import { authenticateHost, expect, recordedMimeTypes, test } from "./fixtures";
 
 test.skip(({ browserName }) => browserName !== "chromium", "uses Chromium permissions and frame processing");
 
 const join = (page: Page) => page.getByRole("button", { name: "Join the studio", exact: true });
 const callOnly = (page: Page) => page.getByRole("button", { name: "Join call without recording" });
 const qualified = (page: Page) => page.getByText("A short recording was created and read on this device.", { exact: false });
-const failed = (page: Page) => page.getByText("The recording sample could not be read.", { exact: false });
+const failed = (page: Page) => page.getByText("The local recording check failed.", { exact: false });
 
-async function studio(host: Page, settings?: { videoQuality: "720p"; frameRate: "24" }) {
-  const credentials = { email: HOST_EMAIL, password: PASSWORD };
-  const login = await host.request.post("/api/auth/login", { data: credentials });
-  if (login.status() === 401) {
-    const signup = await host.request.post("/api/auth/signup", {
-      data: { ...credentials, name: "Dev Host", setupToken: "e2e-setup-code-12345" },
-    });
-    expect(signup.status()).toBe(201);
-  } else expect(login.status()).toBe(200);
+async function studio(host: Page, settings?: Partial<StudioSettings>) {
+  await authenticateHost(host);
   const created = await host.request.post("/api/studios", {
     data: { name: `Capture health ${randomBytes(4).toString("hex")}`, settings },
   });
@@ -353,7 +346,7 @@ function uploadEvidence(guest: Page) {
 }
 
 test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host, browser }) => {
-  const { inviteUrl } = await studio(host);
+  const { inviteUrl } = await studio(host, { frameRate: "24" });
   await guestPage(browser, async guest => {
     await instrumentHealth(guest);
     await guest.addInitScript(() => {
@@ -368,11 +361,35 @@ test("below-target capture offers a lower camera mode and measures it again befo
       };
     });
     await greenRoom(guest, inviteUrl);
-    const low = guest.getByText(/Camera sample: \d+ × \d+, 4\.\d+ fps \(requested 30 fps\)|Camera sample: \d+ × \d+, 5(?:\.\d+)? fps \(requested 30 fps\)/);
+    const low = guest.getByText(/Camera sample: \d+ × \d+, (?:4\.\d+|5(?:\.\d+)?) fps \(requested 24 fps\)/);
     await expect(low).toBeVisible({ timeout: 15_000 });
     await expect(guest.getByText("Below the requested rate.")).toBeVisible();
     await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
     await expect(guest.getByText(/Camera sample: 1280 × 720, [\d.]+ fps \(requested 24 fps\)/)).toBeVisible({ timeout: 15_000 });
+    await expect(guest.getByText("Below the requested rate.")).toHaveCount(0);
+    await expect(qualified(guest)).toBeVisible();
+    await expect(join(guest)).toBeEnabled();
+  });
+});
+
+test("a smaller mode with poorer cadence returns to the studio mode", async ({ page: host, browser }) => {
+  const { inviteUrl } = await studio(host);
+  await guestPage(browser, async guest => {
+    await guest.addInitScript(() => {
+      const devices = navigator.mediaDevices;
+      const open = devices.getUserMedia.bind(devices);
+      devices.getUserMedia = constraints => {
+        const video = constraints?.video;
+        if (typeof video !== "object") return open(constraints);
+        const lower = typeof video.height === "object" && video.height.ideal === 720;
+        return open({ ...constraints, video: { ...video, frameRate: { exact: lower ? 2 : 8 } } });
+      };
+    });
+    await greenRoom(guest, inviteUrl);
+    await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
+    await expect(guest.getByText("The smaller camera modes did not qualify.")).toBeVisible({ timeout: 20_000 });
+    await expect(guest.getByText(/Camera sample: 1920 × 1080/)).toBeVisible();
+    await expect(guest.getByRole("button", { name: "Try a lower camera mode" })).toHaveCount(0);
     await expect(qualified(guest)).toBeVisible();
     await expect(join(guest)).toBeEnabled();
   });

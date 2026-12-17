@@ -1,9 +1,6 @@
 /** A local measurement from actual delivered camera frames, never a requested constraint. */
-export interface CameraCadence {
-  fps: number;
-  width: number;
-  height: number;
-}
+export type CameraCadence = { fps: number; width: number; height: number } |
+  { fps: 0; width: null; height: null };
 
 type Frame = { timestamp: number; displayWidth: number; displayHeight: number; close(): void };
 type Processor = new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<Frame> };
@@ -37,7 +34,10 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
         void pending.then(result => { if (!result.done) result.value.close(); }).catch(() => {});
         break;
       }
-      if (next.done) break;
+      if (next.done) {
+        if (count === 0) return null;
+        break;
+      }
       const frame = next.value;
       try {
         if (!Number.isFinite(frame.timestamp) || frame.timestamp < 0 || (last !== undefined && frame.timestamp <= last)) return null;
@@ -53,7 +53,11 @@ export async function sampleCameraCadence(track: MediaStreamTrack, opts: { durat
       } finally { frame.close(); }
       if (count >= 300) break;
     }
-    if (opts.signal?.aborted || count < 2 || first === undefined || last === undefined || last <= first || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+    if (opts.signal?.aborted) return null;
+    if (count === 0) return { fps: 0, width: null, height: null };
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+    if (count === 1) return { fps: 0, width, height };
+    if (first === undefined || last === undefined || last <= first) return null;
     const frameSpan = (last - first) / 1000;
     const period = frameSpan / (count - 1);
     const leading = firstArrival - sampleStarted;

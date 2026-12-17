@@ -66,12 +66,13 @@ section lists what has been tested and what hasn't.
 - **Join by link**, no account and nothing to install.
 - **Green room**: choose a camera and mic, or turn the camera off for audio only. Tapry
   shows the camera size and rate it measured alongside the requested rate where the
-  browser can measure frames. If the camera falls short, try the lower camera mode and
-  check the new measurement before joining. The studio mode remains available.
-- **Recording check**: Tapry tries the browser's recording formats, writes and reads
-  short samples on the device, then discards them without uploading them. The check
-  confirms that the samples can be read, with playback and sustained recording quality
-  outside its scope. If a check fails, try again or change devices. If the browser
+  browser can measure frames. If the camera delivers too few frames and a smaller size
+  is available, try it at the studio's frame rate. Tapry keeps the largest size that
+  improves the measured rate and meets the target, or returns to the studio mode.
+- **Recording check**: Tapry records and reads back short samples in memory, then
+  discards them on the device. Playback and sustained recording quality have their
+  own checks. If a sample takes too long to stop, a supported format is available
+  for the session. If a check fails, try again or change devices. If the browser
   blocks permission, allow the camera and mic for this site and select **Try again**.
 - **Join call without recording**: when local recording checks fail, guests can use
   this option in a studio with a live call. The host sees that the guest's device

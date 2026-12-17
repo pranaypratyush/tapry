@@ -62,7 +62,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const hasCamera = !!cameraTrack;
   const [captureLow, setCaptureLow] = useState(false);
   const setCaptureLoad = call.setCaptureLoad;
-  const captureRate = requestedCameraRate(ticket.studio.settings, ready.choice);
+  const captureRate = requestedCameraRate(ticket.studio.settings);
   useEffect(() => {
     if (!localActive || !cameraTrack) { setCaptureLow(false); void setCaptureLoad(0); return; }
     const health = new CaptureHealth();
@@ -198,7 +198,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const blurLate = !!recording && !blurAtStart.current?.covered;
 
   // Closing the tab now would lose what hasn't reached the server yet.
-  const unsent = (!producer && !!recording) || localActive || (upload !== null && !upload.idle);
+  const unsent = (!ready.callOnly && !!recording) || localActive || (upload !== null && !upload.idle);
   useEffect(() => {
     if (!unsent) return;
     const warn = (e: BeforeUnloadEvent) => {
