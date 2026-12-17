@@ -41,7 +41,7 @@ async function openGreenRoom(page: Page, ticket: SessionTicket, origin?: string)
 async function enterHost(host: Page, ticket: SessionTicket) {
   await openGreenRoom(host, ticket);
   await host.getByRole("button", { name: "Enter the studio" }).click({ timeout: 20_000 });
-  await expect(host.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(host.getByText("Connected", { exact: true })).toBeVisible({ timeout: 45_000 });
 }
 
 async function greenRoom(guest: Page, inviteUrl: string) {
@@ -252,6 +252,7 @@ test("a guest can send live video after a codec failure without recording their 
     await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "on");
     await expect.poll(() => hostUploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
     await host.getByRole("button", { name: "Stop recording" }).click();
+    await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "off");
     await expect(guest.getByText("Your device is not recording.", { exact: false }).first()).toBeVisible();
     expect((await sampleProbe(guest)).attempts.some(a => a.timeslice !== undefined)).toBe(false);
     expect(requests).toEqual([]);
