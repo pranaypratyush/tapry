@@ -104,11 +104,13 @@ export interface SkippedTrack {
   reason: string;
 }
 
-/** A person's file that came out as recorded, because ffmpeg couldn't run their filters on it. */
+/** A filter notice for a person's rendered file. */
 export interface FilterFailure {
   participantId: string;
   name: string;
   kind: "audio" | "video";
+  /** Time rendered with whole-frame blur when a background mask was unavailable. */
+  blurFallbackMs?: number;
 }
 
 export interface DirectCompositionFallback {
@@ -121,7 +123,7 @@ export interface DirectCompositionFallback {
 export interface PipelineOptions {
   /** A track was left out and the rest rendered without it. */
   onSkipped?: (skipped: SkippedTrack) => void;
-  /** A person's filters couldn't be applied to one of their files, which is as recorded instead. Once per file. */
+  /** A person's filters were missed or whole-frame blur was needed for more than five seconds. */
   onFilterFailed?: (failed: FilterFailure) => void;
   ffmpeg: string;
   ffprobe: string;
@@ -486,12 +488,43 @@ export function backgroundBlurGraph(o: { look: string; align: string; scale: str
   ].join(";");
 }
 
+type TimeRange = [number, number];
+
+function mergeTimeRanges(ranges: TimeRange[]): TimeRange[] {
+  const merged: TimeRange[] = [];
+  for (const [start, end] of [...ranges].sort(([a], [b]) => a - b)) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+/** Both inputs are sorted and merged. Endpoints have zero duration. */
+function subtractTimeRanges(ranges: TimeRange[], covered: TimeRange[]): TimeRange[] {
+  const remaining: TimeRange[] = [];
+  let index = 0;
+  for (const [start, end] of ranges) {
+    let cursor = start;
+    while (index < covered.length) {
+      const [a, b] = covered[index]!;
+      if (a >= end) break;
+      if (a > cursor) remaining.push([cursor, a]);
+      cursor = Math.max(cursor, b);
+      if (cursor >= end) break;
+      index++;
+    }
+    if (cursor < end) remaining.push([cursor, end]);
+  }
+  return remaining;
+}
+
 /** A mask and the stretches (ms from the recording's start) it blurs the background for. */
 export interface TimedMask {
   maskOffsetMs: number;
-  ranges: Array<[number, number]>;
+  ranges: TimeRange[];
   /** Interior stretches within ranges that need whole-frame blur. */
-  gaps?: Array<[number, number]>;
+  gaps?: TimeRange[];
 }
 
 /**
@@ -500,9 +533,9 @@ export interface TimedMask {
  * `backgroundBlurGraph` does. Lay whole-frame blur over the plain picture during gaps,
  * then layer each mask's picture during the stretches where it can be used.
  */
-export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; height: number; fps?: string; mirror?: string }): string {
+export function timedBlurGraph(o: { look: string; align: string; scale: string; frame: string; masks: TimedMask[]; betweenMasks?: TimeRange[]; height: number; fps?: string; mirror?: string }): string {
   const n = o.masks.length;
-  const gaps = o.masks.flatMap((m) => m.gaps ?? []);
+  const gaps = mergeTimeRanges([...o.betweenMasks ?? [], ...o.masks.flatMap((m) => m.gaps ?? [])]);
   const backgrounds = o.masks.map((_, k) => `[bg${k}]`);
   if (gaps.length) backgrounds.push("[whole]");
   const graph = [
@@ -529,7 +562,7 @@ export function timedBlurGraph(o: { look: string; align: string; scale: string; 
       .filter(Boolean)
       .join(",");
     const when = duringAny(m.ranges);
-    const enabled = m.gaps?.length ? `(${when})*not(${duringAny(m.gaps)})` : when;
+    const enabled = m.gaps?.length ? `(${when})*not(${duringAny(mergeTimeRanges(m.gaps))})` : when;
     graph.push(
       `[${k + 1}:v]${mask}[mask${k}]`,
       `[mask${k}][sharp${k}]scale2ref=flags=bilinear[fit${k}][person${k}]`,
@@ -824,6 +857,7 @@ interface DirectPictureContext {
   filters: string[];
   maskInputs: string[];
   unfiltered: Map<string, TrackInput>;
+  recordBlurFallback: (track: TrackInput, ranges: TimeRange[]) => void;
 }
 
 async function directPieces(
@@ -865,7 +899,7 @@ async function directPieces(
 
 async function directCameraPicture(
   track: TrackInput, index: number,
-  { opts, inputCount, height, fps, filters, maskInputs, unfiltered }: DirectPictureContext,
+  { opts, inputCount, height, fps, filters, maskInputs, unfiltered, recordBlurFallback }: DirectPictureContext,
   multi = false,
 ): Promise<string> {
   const effects = effectiveEffects(track);
@@ -885,12 +919,13 @@ async function directCameraPicture(
     unfiltered.set(track.participantId, track);
   }
 
+  if (timed) recordBlurFallback(track, timed.fallback);
   const picture = { look, align, scale: multi ? `${scale}:force_divisible_by=2` : scale, frame, height, fps, mirror };
   const masks = timed?.masks ?? (mask ? [mask] : []);
   if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
-    timedBlurGraph({ ...picture, masks: timed!.masks });
+    timedBlurGraph({ ...picture, masks: timed!.masks, betweenMasks: timed!.betweenMasks });
   const firstMask = inputCount + maskInputs.length;
   maskInputs.push(...masks.map((entry) => entry.rawPath));
   // Keep the conventional blur graph's own pads local to this camera.
@@ -910,9 +945,8 @@ async function filterScriptProbe(ffmpeg: string, args: string[]): Promise<string
   }
 }
 
-async function complexFilterArgs(graph: string, ffmpeg: string, workDir: string): Promise<string[]> {
+async function complexFilterArgs(graph: string, ffmpeg: string, script: string): Promise<string[]> {
   if (Buffer.byteLength(graph) <= 100_000) return ["-filter_complex", graph];
-  const script = join(workDir, "combined-filter.txt");
   await writeFile(script, graph);
   let legacy: string | undefined;
   try {
@@ -949,6 +983,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
   const checks: string[] = [];
   const maskInputs: string[] = [];
   const unfiltered = new Map<string, TrackInput>();
+  const blurFallback = blurFallbackNotices(opts);
   const reconnect = recipes.some((recipe) => recipe.mergePieces) || tracks.some((track) =>
     track.hasGaps || (recipeByPiece.get(track)!.kind === "video" && (track.endOffsetMs ?? opts.durationMs) < opts.durationMs));
   try {
@@ -976,7 +1011,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
       return recipe.kind !== "audio" || !stagedAudio.has(recipe.participantId) || recipe.pieces[0] === track;
     });
     const inputs = new Map(graphTracks.map((track, i) => [track, i]));
-    const pictureContext = { opts, inputCount: inputs.size, height, fps, filters, maskInputs, unfiltered };
+    const pictureContext = { opts, inputCount: inputs.size, height, fps, filters, maskInputs, unfiltered, recordBlurFallback: blurFallback.record };
     for (const [i, recipe] of recipes.entries()) {
       const track = recipe.pieces[0]!;
       const audio = recipe.kind === "audio";
@@ -1060,7 +1095,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
           [...RAW_INPUT_FLAGS, ...(recipe.kind !== "audio" ? ["-threads", decodeThreads] : []), "-i", track.rawPath];
       }),
       ...maskInputs.flatMap((path) => [...RAW_INPUT_FLAGS, "-threads", decodeThreads, "-i", path]),
-      ...await complexFilterArgs(filters.join(";"), opts.ffmpeg, workDir), ...mappings,
+      ...await complexFilterArgs(filters.join(";"), opts.ffmpeg, join(workDir, "combined-filter.txt")), ...mappings,
       "-map", `[${canvas}]`, ...(voices.length ? ["-map", "[a]", ...AAC_ARGS] : []),
       "-t", duration, ...h264Args("libx264", 23), "-threads:v", encodeThreads, "-r", fps,
       "-pix_fmt", "yuv420p", "-movflags", "+faststart", path,
@@ -1079,6 +1114,7 @@ async function renderDirect(tracks: TrackInput[], opts: PipelineOptions): Promis
     });
     for (const output of outputs) output.durationMs = await probeDurationMs(opts.ffprobe, output.path, opts.timeoutMs);
     for (const track of unfiltered.values()) opts.onFilterFailed?.({ participantId: track.participantId, name: track.participantName, kind: "video" });
+    blurFallback.report(outputs);
     return outputs;
   } catch (err) {
     try {
@@ -1183,7 +1219,8 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
     unfiltered.add(key);
     opts.onFilterFailed?.({ participantId: t.participantId, name: t.participantName, kind: t.kind === "audio" ? "audio" : "video" });
   };
-  const shared = { opts, encoder, duration, timeoutMs, filterFailed };
+  const blurFallback = blurFallbackNotices(opts);
+  const shared = { opts, encoder, duration, timeoutMs, filterFailed, recordBlurFallback: blurFallback.record };
   const recipes = buildOutputRecipes(tracks);
   const groups = recipes.map((recipe) => recipe.pieces);
   const recipeForGroup = new Map(recipes.map((recipe) => [recipe.pieces, recipe]));
@@ -1296,7 +1333,10 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   // Nothing readable at all: more likely the machine than the media, so the job fails and retries.
   if (outputs.length === 0) throw firstFailure ?? new Error("No tracks to render");
 
-  if (opts.guestVideoOnly) return outputs.filter((o) => o.kind === "video");
+  if (opts.guestVideoOnly) {
+    blurFallback.report(outputs);
+    return outputs.filter((o) => o.kind === "video");
+  }
 
   const hasVideo = outputs.some((o) => o.kind === "video" || o.kind === "screen");
   opts.onProgress?.({ done: groups.length, total: groups.length + 1, current: hasVideo ? "Side-by-side video" : "Everyone, mixed" });
@@ -1311,6 +1351,7 @@ async function renderWithEncoder(tracks: TrackInput[], opts: PipelineOptions, en
   if (opts.audioFormat === "flac") {
     for (const o of outputs) if (o.contentType === "audio/wav") await toFlac(o, opts, timeoutMs);
   }
+  blurFallback.report(outputs);
   return outputs;
 }
 
@@ -1338,6 +1379,7 @@ interface RenderContext {
   noiseFloorDb?: number | null;
   /** This track's file is as recorded, because its filters couldn't be run. */
   filterFailed?: (track: TrackInput) => void;
+  recordBlurFallback?: (track: TrackInput, ranges: TimeRange[]) => void;
   /** The height this person's video is made at (see PipelineOptions.videoQuality). Unset: the studio's own. */
   videoHeight?: VideoHeight;
 }
@@ -1440,9 +1482,10 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
           ...await complexFilterArgs(timedBlurGraph({
             look, align, height: h, fps: video.fps, mirror,
             masks: timedBlur.masks,
+            betweenMasks: timedBlur.betweenMasks,
             scale: multi ? `${scale}:force_divisible_by=2` : frame,
             frame: multi ? pad : "",
-          }), opts.ffmpeg, opts.workDir),
+          }), opts.ffmpeg, `${path}.filter.txt`),
           "-map", "[v]", ...(hasAudio ? ["-map", "0:a:0"] : [])]
       : mask
       ? [...RAW_INPUT_FLAGS, "-i", mask.rawPath,
@@ -1478,22 +1521,41 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
     ctx.filterFailed?.(track);
     return rendered;
   }
-  // The file is there, without the blur its person asked for.
   if (spans ? timedBlur?.missed : wantsBlur && !mask) ctx.filterFailed?.(track);
+  if (timedBlur) ctx.recordBlurFallback?.(track, timedBlur.fallback);
   return hasAudio;
 }
 
+function blurFallbackNotices(opts: PipelineOptions) {
+  const byPerson = new Map<string, { name: string; ranges: TimeRange[] }>();
+  return {
+    record(track: TrackInput, ranges: TimeRange[]) {
+      if (!ranges.length || !opts.onFilterFailed) return;
+      const person = byPerson.get(track.participantId) ?? { name: track.participantName, ranges: [] };
+      person.ranges.push(...ranges);
+      byPerson.set(track.participantId, person);
+    },
+    report(outputs: OutputFile[]) {
+      for (const [participantId, { name, ranges }] of byPerson) {
+        if (!outputs.some((o) => o.kind === "video" && o.participantId === participantId)) continue;
+        const blurFallbackMs = mergeTimeRanges(ranges).reduce((sum, [a, b]) => sum + b - a, 0);
+        if (blurFallbackMs > 5000) opts.onFilterFailed?.({ participantId, name, kind: "video", blurFallbackMs });
+      }
+    },
+  };
+}
+
 /**
- * Intersect the masks with the camera's blur-on stretches. Short edges and long interior
- * gaps get whole-frame blur. A stretch outside every mask's reach is a miss.
+ * Intersect the masks with the camera's blur-on stretches. Long interior gaps and holes
+ * between masks get whole-frame blur. Uncovered outer edges and unserved stretches are misses.
  */
-async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">): Promise<{ masks: Array<TimedMask & Pick<MaskInput, "rawPath">>; missed: boolean }> {
+async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">) {
   const videoStart = Math.max(0, track.offsetMs);
   const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
   const wanted = spanRanges(spans, (f) => f.background === "blur", opts.durationMs)
     .map(([a, b]): [number, number] => [Math.max(a, videoStart), Math.min(b, videoEnd)])
     .filter(([a, b]) => b > a);
-  const masks: Array<TimedMask & Pick<MaskInput, "rawPath">> = [];
+  const masks: Array<TimedMask & { rawPath: string; sourceRange: TimeRange; gaps: TimeRange[] }> = [];
   for (const mask of selectedMasks ?? []) {
     let times: number[];
     try {
@@ -1505,7 +1567,7 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
     if (times.length < 2) continue;
     const from = mask.offsetMs + times[0]!;
     const to = mask.offsetMs + times.at(-1)!;
-    const ranges: Array<[number, number]> = [];
+    const ranges: TimeRange[] = [];
     for (const [a, b] of wanted) {
       const start = from - a <= MASK_MAX_GAP_MS ? a : from;
       const end = b - to <= MASK_MAX_GAP_MS ? b : to;
@@ -1523,20 +1585,29 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
         if (end > start) gaps.push([start, end]);
       }
     }
-    masks.push({ rawPath: mask.rawPath, maskOffsetMs: mask.offsetMs, ranges, gaps });
+    masks.push({ rawPath: mask.rawPath, maskOffsetMs: mask.offsetMs, ranges, sourceRange: [from, to], gaps: mergeTimeRanges(gaps) });
   }
-  // Sweep the union of masked and whole-frame stretches so overlaps only cover time once.
-  const coverage = masks.flatMap((m) => m.ranges).sort(([a], [b]) => a - b);
-  const missed = wanted.some(([start, end]) => {
-    let reached = start;
-    for (const [a, b] of coverage) {
-      if (a > reached) break;
-      reached = Math.max(reached, b);
-      if (reached >= end) return false;
+  const coverage = mergeTimeRanges(masks.flatMap((m) => m.ranges));
+  const betweenMasks: TimeRange[] = [];
+  let missed = false;
+  for (const [start, end] of mergeTimeRanges(wanted)) {
+    for (const [a, b] of subtractTimeRanges([[start, end]], coverage)) {
+      if (a === start || b === end) missed = true;
+      else betweenMasks.push([a, b]);
     }
-    return true;
-  });
-  return { masks, missed };
+  }
+
+  // Match the overlay order. A working mask can replace the fallback beneath it, while
+  // the mask's short padded edges contribute whole-frame blur of their own.
+  let fallback = mergeTimeRanges([...betweenMasks, ...masks.flatMap((m) => m.gaps)]);
+  for (const { ranges, gaps, sourceRange } of masks) {
+    const enabled = subtractTimeRanges(mergeTimeRanges(ranges), gaps);
+    fallback = mergeTimeRanges([
+      ...subtractTimeRanges(fallback, enabled),
+      ...subtractTimeRanges(enabled, [sourceRange]),
+    ]);
+  }
+  return { masks, betweenMasks, fallback, missed };
 }
 
 /**
@@ -1872,7 +1943,7 @@ async function renderCombined(
 
   const path = join(opts.workDir, "combined.mp4");
   const prefix = ["-y", "-hide_banner", "-nostdin"];
-  const filterArgs = await complexFilterArgs(filters.join(";"), opts.ffmpeg, opts.workDir);
+  const filterArgs = await complexFilterArgs(filters.join(";"), opts.ffmpeg, join(opts.workDir, "combined-filter.txt"));
   const compositeArgs = [
     ...prefix, ...args, ...filterArgs, "-map", `[${canvas}]`,
     ...(mixAudio ? ["-map", "[a]", ...AAC_ARGS] : []),

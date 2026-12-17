@@ -20,6 +20,7 @@ import {
   measureLoudness,
   PODCAST_LOUDNESS,
   renderRecording,
+  timedBlurGraph,
   type FilterFailure,
   type SkippedTrack,
   type TrackInput,
@@ -50,6 +51,20 @@ describe("alignmentFilters", () => {
     );
     expect(alignmentFilters("video", -40)).toBe("trim=start=0.040,setpts=PTS-STARTPTS,fps=30,tpad=stop=-1:stop_mode=clone");
   });
+});
+
+it("merges touching and overlapping gap ranges within and across masks", () => {
+  const picture = { look: "", align: "fps=30", scale: "scale=-2:720", frame: "", height: 720 };
+  const graph = timedBlurGraph({
+    ...picture,
+    masks: [
+      { maskOffsetMs: 0, ranges: [[0, 8000]], gaps: [[4000, 6000], [2000, 4000], [3000, 5000]] },
+      { maskOffsetMs: 0, ranges: [[0, 8000]], gaps: [[5000, 7000]] },
+    ],
+  });
+  expect(graph).toContain("enable='between(t,2.000,7.000)'[gapBlur]");
+  expect(graph).toContain("not(between(t,2.000,6.000))'[out0]");
+  expect(graph).toContain("not(between(t,5.000,7.000))'[out1]");
 });
 
 describe("filters as ffmpeg chains", () => {
@@ -1285,6 +1300,88 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           } finally {
             vi.unstubAllEnvs();
           }
+        });
+
+        it.each([undefined, "true"])("blurs between masks in one blur-on stretch (direct %s)", async (direct) => {
+          const first = await makeMask("mask-before-hole.webm", 0.5);
+          const second = await makeMask("mask-after-hole.webm", 0.5);
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const out = await render(`blur-between-masks-${direct}`, camera({
+              filters: undefined, filterSpans: from(0),
+              masks: [{ rawPath: first, offsetMs: 0 }, { rawPath: second, offsetMs: 2500 }],
+            }));
+            for (const side of ["left", "right"] as const) {
+              expect(detail(out.video.path, side, 1.5) / detail(asRecorded.video.path, side, 1.5)).toBeLessThan(0.25);
+            }
+            expect(out.failed).toEqual([]);
+            expect(out.directFallback).not.toHaveBeenCalled();
+          } finally {
+            vi.unstubAllEnvs();
+          }
+        });
+
+        it.each([5500, 5600])("reports only more than five seconds of whole-frame blur (resume at %s ms)", async (resume) => {
+          const mask = join(dir, `long-gap-${resume}.webm`);
+          await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=white:s=256x144:r=10:d=6.3",
+            "-vf", `select='lte(t,0.5)+gte(t,${resume / 1000})'`, "-fps_mode", "vfr",
+            "-c:v", "libvpx", "-deadline", "realtime", "-an", mask]);
+          const out = await render(`blur-long-gap-${resume}`, camera({
+            filters: undefined, endOffsetMs: 6200, filterSpans: from(0), masks: [{ rawPath: mask, offsetMs: 0 }],
+          }), 6200);
+          expect(out.failed).toEqual(resume === 5500 ? [] : [{ ...SAM_VIDEO[0], blurFallbackMs: 5100 }]);
+          expect(out.skipped).toEqual([]);
+        });
+
+        it("adds whole-frame blur across a person's rejoined pieces before applying the notice threshold", async () => {
+          const mask = join(dir, "rejoined-long-gap.webm");
+          await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=white:s=256x144:r=10:d=3.1",
+            "-vf", "select='lte(t,0.1)+gte(t,2.7)'", "-fps_mode", "vfr",
+            "-c:v", "libvpx", "-deadline", "realtime", "-an", mask]);
+          const pieces = [0, 3000].map((offsetMs, i) => camera({
+            trackId: `cam-${i}`, offsetMs, endOffsetMs: offsetMs + 3000,
+            filters: undefined, filterSpans: [{ fromMs: offsetMs, toMs: offsetMs + 3000, filters: BLUR }],
+            masks: [{ rawPath: mask, offsetMs }],
+          }));
+          const failed: FilterFailure[] = [];
+          await renderRecording(pieces, {
+            ffmpeg, ffprobe, workDir: join(dir, "blur-rejoined-notice"), durationMs: 6000,
+            videoQuality: "720p", font: null, onFilterFailed: (notice) => failed.push(notice),
+          });
+          expect(failed).toEqual([{ ...SAM_VIDEO[0], blurFallbackMs: 5200 }]);
+        });
+
+        it("preserves mask timing when a negative offset starts inside a gap", async () => {
+          const moving = await makeMask("mask-early-moving.webm", 4, 2.7);
+          const gapped = join(dir, "mask-early-gap.webm");
+          await run(ffmpeg, ["-y", "-i", moving, "-vf", "select='lt(t,0.6)+gt(t,2.1)'",
+            "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-an", gapped]);
+          const out = await render("blur-early-gap", camera({
+            filters: undefined, filterSpans: from(0), masks: [{ rawPath: gapped, offsetMs: -1000 }],
+          }));
+          const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
+          expect(kept("left", 0.5)).toBeLessThan(0.25);
+          expect(kept("left", 1.4)).toBeGreaterThan(0.8);
+          expect(kept("right", 1.4)).toBeLessThan(0.25);
+          expect(kept("right", 1.9)).toBeGreaterThan(0.8);
+          expect(out.failed).toEqual([]);
+        });
+
+        it("uses the other mask inside a gap and reports an uncovered tail despite mask overlap", async () => {
+          const covered = await makeMask("mask-overlap-left.webm", 1.8);
+          const right = await makeMask("mask-overlap-right.webm", 1.8, 0);
+          const gapped = join(dir, "mask-overlap-gapped.webm");
+          await run(ffmpeg, ["-y", "-i", right, "-vf", "select='lt(t,0.25)+gte(t,1.5)'",
+            "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-an", gapped]);
+          const out = await render("blur-overlap", camera({
+            filters: undefined, filterSpans: from(0),
+            masks: [{ rawPath: covered, offsetMs: 0 }, { rawPath: gapped, offsetMs: 0 }],
+          }));
+          const kept = (side: "left" | "right", t: number) => detail(out.video.path, side, t) / detail(asRecorded.video.path, side, t);
+          expect(kept("left", 1)).toBeGreaterThan(0.8);
+          expect(kept("right", 1)).toBeLessThan(0.25);
+          expect(kept("right", 2.5)).toBeGreaterThan(0.8);
+          expect(out.failed).toEqual(SAM_VIDEO);
         });
 
         it("a stretch with no mask to make it from stays as recorded, and the host is told; the rest is blurred", async () => {

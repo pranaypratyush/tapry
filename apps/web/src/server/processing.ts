@@ -1,3 +1,4 @@
+import type { FilterFailure } from "@tapry/worker";
 import { parseExportSelection, studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
 import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
@@ -98,8 +99,8 @@ export interface RecordingSummary {
   hasFilters: boolean;
   /** Whether processing applies people's filters (default), or leaves the files as recorded. */
   applyFilters: boolean;
-  /** Files of the last run that are as recorded because that person's filters couldn't be applied. */
-  filtersFailed: Array<{ name: string; kind: "audio" | "video" }>;
+  /** Missed filters and whole-frame blur notices from the last render. */
+  filtersFailed: Array<Omit<FilterFailure, "participantId">>;
   /** Everyone who recorded in it, host first, with how far their upload got. */
   people: Array<{
     participantId: string;

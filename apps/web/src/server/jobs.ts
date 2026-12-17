@@ -1841,15 +1841,17 @@ export class JobRunner {
       console.error(`[worker] ${rec.id}: ${e.kind} track of ${e.participant_id} has nothing in it`);
       skipped.push({ name: e.display_name, kind: e.kind });
     }
-    const filtersFailed: Array<{ name: string; kind: "audio" | "video" }> = [];
+    const filtersFailed: Array<Omit<FilterFailure, "participantId">> = [];
     const files = await renderRecording(inputs, {
       // Metadata in the log, never the name. One bad upload must not cost everyone their files.
       onSkipped: (s: SkippedTrack) => {
         console.error(`[worker] left ${s.kind} ${s.trackId ?? ""} out of ${rec.id}: ${s.reason.slice(0, 500)}`);
         if (s.kind !== "combined" && s.participantName) skipped.push({ name: s.participantName, kind: s.kind });
       },
-      // The file is there, as recorded: the host is told whose, the log only what kind.
-      onFilterFailed: (f: FilterFailure) => filtersFailed.push({ name: f.name, kind: f.kind }),
+      // Persist the notices for the host without participant IDs.
+      onFilterFailed: ({ name, kind, blurFallbackMs }) => filtersFailed.push({
+        name, kind, ...(blurFallbackMs !== undefined && { blurFallbackMs }),
+      }),
       ffmpeg: this.opts.ffmpeg,
       ffprobe: this.opts.ffprobe,
       videoEncoder: this.opts.videoEncoder,
@@ -1897,7 +1899,7 @@ export class JobRunner {
       if (!publish.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
     }
     for (const kind of ["audio", "video"] as const) {
-      const count = filtersFailed.filter((f) => f.kind === kind).length;
+      const count = filtersFailed.filter((f) => f.kind === kind && f.blurFallbackMs === undefined).length;
       if (count) console.error(`[worker] filters couldn't be applied in ${rec.id}: ${count} ${kind} file(s) left as recorded`);
     }
     return { outputs: uploaded, skipped, filtersFailed, settings, selection, deferredGuestIds: [...deferredGuestIds] };
