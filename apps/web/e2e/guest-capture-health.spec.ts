@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { SessionTicket } from "@tapry/shared";
 import { chromium, type Browser, type Page } from "@playwright/test";
-import { expect, HOST_EMAIL, PASSWORD, test } from "./fixtures";
+import { expect, HOST_EMAIL, PASSWORD, recordedMimeTypes, test } from "./fixtures";
 
 test.skip(({ browserName }) => browserName !== "chromium", "uses Chromium permissions and frame processing");
 
@@ -38,8 +38,9 @@ async function openGreenRoom(page: Page, ticket: SessionTicket, origin?: string)
   await page.goto(origin ? new URL(path, origin).href : path);
 }
 
-async function enterHost(host: Page, ticket: SessionTicket) {
+async function enterHost(host: Page, ticket: SessionTicket, cameraOff = false) {
   await openGreenRoom(host, ticket);
+  if (cameraOff) await host.getByRole("button", { name: "Record without video (audio only)" }).click();
   await host.getByRole("button", { name: "Enter the studio" }).click({ timeout: 20_000 });
   await expect(host.getByText("Connected", { exact: true })).toBeVisible({ timeout: 45_000 });
 }
@@ -251,6 +252,7 @@ test("a guest can send live video after a codec failure without recording their 
     await expect(host.getByText("Recording unavailable", { exact: true }).first()).toBeVisible();
     await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "on");
     await expect.poll(() => hostUploads.committed.size, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    expect(await recordedMimeTypes(host)).toEqual(["audio/webm;codecs=opus", "video/webm;codecs=vp9,opus"]);
     await stopRecording(host);
     await expect(guest.getByTestId("self-tile")).toHaveAttribute("data-recording", "off", { timeout: 30_000 });
     await expect(guest.getByText("Your device is not recording.", { exact: false }).first()).toBeVisible();
@@ -263,6 +265,7 @@ interface HealthProbe {
   slow: boolean;
   samples: { track: MediaStreamTrack; started: number; stopped?: number; frames: number; delivered: number; overlapping: boolean }[];
   caps: { fps: number; bitrate: number }[];
+  senderErrors: string[];
 }
 
 async function instrumentHealth(page: Page) {
@@ -271,7 +274,7 @@ async function instrumentHealth(page: Page) {
       healthProbe: HealthProbe;
       MediaStreamTrackProcessor: new (options: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> };
     };
-    const probe: HealthProbe = w.healthProbe = { slow: false, samples: [], caps: [] };
+    const probe: HealthProbe = w.healthProbe = { slow: false, samples: [], caps: [], senderErrors: [] };
     const Processor = w.MediaStreamTrackProcessor;
     w.MediaStreamTrackProcessor = class {
       readable: ReadableStream<VideoFrame>;
@@ -283,10 +286,14 @@ async function instrumentHealth(page: Page) {
         probe.samples.push(sample);
         const stop = track.stop;
         track.stop = () => { sample.stopped = performance.now(); stop.call(track); };
+        let lastDelivered = -Infinity;
         // Thin delivered diagnostic frames only. Leave the native source, call and recorder alone.
         this.readable = new Processor({ track }).readable.pipeThrough(new TransformStream({
           transform(frame, controller) {
-            if (++sample.frames % 8 === 0 || !probe.slow) {
+            sample.frames++;
+            const now = performance.now();
+            if (now - lastDelivered >= 200 || !probe.slow) {
+              lastDelivered = now;
               sample.delivered++;
               controller.enqueue(frame);
             }
@@ -297,7 +304,11 @@ async function instrumentHealth(page: Page) {
     };
     const setParameters = RTCRtpSender.prototype.setParameters;
     RTCRtpSender.prototype.setParameters = async function (parameters) {
-      await setParameters.call(this, parameters);
+      try { await setParameters.call(this, parameters); }
+      catch (err) {
+        if (this.track?.kind === "video") probe.senderErrors.push(String(err));
+        throw err;
+      }
       const [encoding] = this.getParameters().encodings;
       if (this.track?.kind === "video" && encoding?.maxFramerate && encoding.maxBitrate) {
         probe.caps.push({ fps: encoding.maxFramerate, bitrate: encoding.maxBitrate });
@@ -402,7 +413,7 @@ test("bounded health samples warn, reduce two sender levels and recover without 
   test.skip(!process.env.LIVEKIT_E2E_URL, "needs LiveKit (set LIVEKIT_BIN)");
   test.setTimeout(340_000);
   const { hostTicket, inviteUrl } = await studio(host, liveSettings);
-  await enterHost(host, hostTicket);
+  await enterHost(host, hostTicket, true);
   await guestPage(browser, async guest => {
     await instrumentSamples(guest, { firstVideo: true });
     await instrumentHealth(guest);
@@ -421,24 +432,28 @@ test("bounded health samples warn, reduce two sender levels and recover without 
     await guest.evaluate(() => { (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.slow = true; });
     await record(host);
     const warning = guest.getByText("The camera is delivering fewer frames than requested.", { exact: false });
-    await expect(warning).toBeVisible({ timeout: 35_000 });
     const caps = () => guest.evaluate(() => (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.caps);
     const steps = async () => (await caps()).filter((cap, i, list) => i === 0 || cap.fps !== list[i - 1]!.fps);
     const reduced = [{ fps: 12, bitrate: 300_000 }, { fps: 6, bitrate: 150_000 }];
-    await expect.poll(async () => (await steps()).filter(cap => cap.fps !== 24), { timeout: 75_000 }).toEqual(reduced);
-    expect(await cameraState()).toEqual(before);
-    await expect(warning).toBeVisible();
-    await guest.evaluate(() => { (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.slow = false; });
     try {
+      await expect(warning).toBeVisible({ timeout: 35_000 });
+      await expect.poll(async () => (await steps()).filter(cap => cap.fps !== 24), { timeout: 75_000 }).toEqual(reduced);
+      expect(await cameraState()).toEqual(before);
+      await expect(warning).toBeVisible();
+      await guest.evaluate(() => { (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.slow = false; });
       await expect.poll(async () => {
         const all = await steps();
         return all.slice(all.findIndex(cap => cap.fps === 12));
       }, { timeout: 135_000 }).toEqual([...reduced, { fps: 12, bitrate: 300_000 }, { fps: 24, bitrate: 600_000 }]);
     } finally {
-      await test.info().attach("sender-and-capture-samples", { contentType: "application/json", body: JSON.stringify(await guest.evaluate(() => ({
-        caps: (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.caps,
-        samples: (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe.samples.map(({ track, ...sample }) => sample),
-      }))) });
+      const diagnostics = await guest.evaluate(() => {
+        const { caps, senderErrors, samples } = (window as unknown as Window & { healthProbe: HealthProbe }).healthProbe;
+        return { caps, senderErrors, samples: samples.map(({ track, ...sample }) => sample) };
+      });
+      await test.info().attach("sender-and-capture-samples", {
+        contentType: "application/json",
+        body: JSON.stringify(diagnostics, null, 2),
+      });
     }
     await expect(warning).toHaveCount(0);
     expect(await cameraState()).toEqual(before);
