@@ -176,6 +176,30 @@ function normalizeComparison(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Cf}]/gu, "");
 }
 
+/** Match the carried word once, including candidates that will be discarded as context. */
+function matchPreviousSpan(spans: Segment[], previous: Segment | undefined, origin: number): Segment | undefined {
+  if (!previous) return;
+  const token = normalizeComparison(previous.text);
+  if (!token) return;
+
+  let best: Segment | undefined;
+  let bestScore = 0;
+  for (const span of spans) {
+    const start = origin + span.startMs;
+    const end = origin + span.endMs;
+    const overlap = Math.min(end, previous.endMs) - Math.max(start, previous.startMs);
+    if (overlap <= 0 || normalizeComparison(span.text) !== token) continue;
+    // Intersection over union distinguishes the same word from a later repeat
+    // whose start only grazes the preceding alignment.
+    const score = overlap / (Math.max(end, previous.endMs) - Math.min(start, previous.startMs));
+    if (score > bestScore) {
+      best = span;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 // An aligner can label only the Latin words in a mixed-script response.
 // Require the timed text to cover the transcript before using its offsets.
 function coversTranscript(spans: Segment[], text: string): boolean {
@@ -225,17 +249,12 @@ export async function transcribePcm(pcmPath: string, url: URL, opts: HttpAsrOpti
       const low = start / BYTES_PER_MS;
       const high = end / BYTES_PER_MS;
       if (useWords || coversTranscript(spans, response.text)) {
+        const sharedCopy = matchPreviousSpan(spans, previousAligned, origin);
         // The preceding window owns spans centered in the shared context.
         const owned = spans.flatMap((span) => {
           const from = origin + span.startMs;
           const to = origin + span.endMs;
-          if ((from + to) / 2 < low || from >= high) return [];
-          // An earlier upload can end exactly at the cut with a clipped word.
-          // Keep that copy if this response overlaps its actual time span.
-          if (from < low && previousAligned && from < previousAligned.endMs && to > previousAligned.startMs) {
-            const token = normalizeComparison(span.text);
-            if (token && token === normalizeComparison(previousAligned.text)) return [];
-          }
+          if (span === sharedCopy || (from + to) / 2 < low || from >= high) return [];
           return [{ startMs: Math.max(low, from), endMs: Math.min(high, to), text: span.text }];
         });
         appendTimedCues(segments, useWords ? wordCues(owned) : owned);

@@ -211,6 +211,28 @@ describe("local HTTP ASR", () => {
     ]);
   });
 
+  it.each([7860, 7870, 7880, 7890, 7900, 7910, 7920, 7930, 7940, 8000])(
+    "keeps both aligned repetitions with the preceding word ending at %i ms",
+    async (priorEnd) => {
+      const word = (text: string, start: number, end: number, origin = 0) =>
+        ({ word: text, start_sample: (start - origin) * 16, end_sample: (end - origin) * 16 });
+      const url = await listen((res, count) => {
+        const words = count === 1 ? [word("no", 7700, priorEnd)] : [
+          word("no", 7700, 7900, 7680), word("no", 7900, 8200, 7680), word("thanks", 8450, 8800, 7680),
+        ];
+        json(res, words.map((span) => span.word).join(" "), { words, sample_rate: 16000 });
+      });
+      const result = await run(await audio(10), url + "/details");
+      expect(result.timing).toBe("engine");
+      expect(result.segments).toEqual([
+        { text: "no", startMs: 7700, endMs: priorEnd },
+        { text: "no", startMs: 8000, endMs: 8200 },
+        { text: "thanks", startMs: 8450, endMs: 8800 },
+      ]);
+      expect(requests).toHaveLength(2);
+    },
+  );
+
   it("keeps both consecutive aligned cues without a same-speaker overlap", async () => {
     const url = await listen((res) => json(res, "One two", {
       sample_rate: 16000,
