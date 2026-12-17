@@ -336,60 +336,70 @@ function uploadEvidence(guest: Page) {
   return { tracks, committed, hashes, completed };
 }
 
-test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host, browser }) => {
-  const { inviteUrl } = await studio(host, { frameRate: "24" });
-  await guestPage(browser, async guest => {
-    await instrumentHealth(guest);
-    await guest.addInitScript(() => {
-      const devices = navigator.mediaDevices;
-      const open = devices.getUserMedia.bind(devices);
-      devices.getUserMedia = constraints => {
-        const video = constraints?.video as MediaTrackConstraints | undefined;
-        if (typeof video?.height === "object") {
-          // Model a device that can deliver the studio's target only at 720p.
-          // Both modes still provide actual native frames to preflight.
-          if (video.height.ideal === 1080) return open({ ...constraints, video: { ...video, frameRate: { exact: 5 } } });
-          if (video.height.ideal === 720) {
-            Object.assign(window, { lowerModeRate: video.frameRate });
-            return open({ ...constraints, video: { ...video, frameRate: { exact: 30 } } });
-          }
-        }
-        return open(constraints);
-      };
-    });
-    await greenRoom(guest, inviteUrl);
-    const low = guest.getByText(/Camera sample: \d+ × \d+, (?:4\.\d+|5(?:\.\d+)?) fps \(requested 24 fps\)/);
-    await expect(low).toBeVisible({ timeout: 15_000 });
-    await expect(guest.getByText("Below the requested rate.")).toBeVisible();
-    await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
-    await expect(guest.getByText(/Camera sample: 1280 × 720, [\d.]+ fps \(requested 24 fps\)/)).toBeVisible({ timeout: 15_000 });
-    expect(await guest.evaluate(() => Reflect.get(window, "lowerModeRate"))).toEqual({ ideal: 24, max: 30 });
-    await expect(guest.getByText("Below the requested rate.")).toHaveCount(0);
-    await expect(qualified(guest)).toBeVisible();
-    await expect(join(guest)).toBeEnabled();
+test.describe("camera mode qualification", () => {
+  // Chromium's default fake camera produces 20 fps even when getUserMedia requests more.
+  test.use({
+    launchOptions: {
+      args: ["--use-fake-device-for-media-stream=fps=30", "--use-fake-ui-for-media-stream", "--mute-audio"],
+    },
   });
-});
 
-test("a smaller mode with poorer cadence returns to the studio mode", async ({ page: host, browser }) => {
-  const { inviteUrl } = await studio(host);
-  await guestPage(browser, async guest => {
-    await guest.addInitScript(() => {
-      const devices = navigator.mediaDevices;
-      const open = devices.getUserMedia.bind(devices);
-      devices.getUserMedia = constraints => {
-        const video = constraints?.video;
-        if (typeof video !== "object") return open(constraints);
-        const lower = typeof video.height === "object" && video.height.ideal === 720;
-        return open({ ...constraints, video: { ...video, frameRate: { exact: lower ? 2 : 8 } } });
-      };
+  test("below-target capture offers a lower camera mode and measures it again before joining", async ({ page: host, browser }) => {
+    const { inviteUrl } = await studio(host, { frameRate: "24" });
+    await guestPage(browser, async guest => {
+      await instrumentHealth(guest);
+      await guest.addInitScript(() => {
+        const devices = navigator.mediaDevices;
+        const open = devices.getUserMedia.bind(devices);
+        devices.getUserMedia = constraints => {
+          const video = constraints?.video as MediaTrackConstraints | undefined;
+          if (typeof video?.height === "object") {
+            // Model a device that can deliver the studio's target only at 720p.
+            // Both modes still provide actual native frames to preflight.
+            if (video.height.ideal === 1080) return open({ ...constraints, video: { ...video, frameRate: { exact: 5 } } });
+            if (video.height.ideal === 720) {
+              Object.assign(window, { lowerModeRate: video.frameRate });
+              return open({ ...constraints, video: { ...video, frameRate: { exact: 30 } } });
+            }
+          }
+          return open(constraints);
+        };
+      });
+      await greenRoom(guest, inviteUrl);
+      const low = guest.getByText(/Camera sample: \d+ × \d+, (?:4\.\d+|5(?:\.\d+)?) fps \(requested 24 fps\)/);
+      await expect(low).toBeVisible({ timeout: 15_000 });
+      await expect(guest.getByText("Below the requested rate.")).toBeVisible();
+      await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
+      await expect(guest.getByText(/Camera sample: 1280 × 720, [\d.]+ fps \(requested 24 fps\)/)).toBeVisible({ timeout: 15_000 });
+      expect(await guest.evaluate(() => Reflect.get(window, "lowerModeRate"))).toEqual({ ideal: 24, max: 30 });
+      await expect(qualified(guest)).toBeVisible();
+      await expect(join(guest)).toBeEnabled();
+      await expect(guest.getByRole("button", { name: "Use the studio camera mode" })).toBeVisible();
+      await expect(guest.getByText("Below the requested rate.")).toHaveCount(0);
     });
-    await greenRoom(guest, inviteUrl);
-    await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
-    await expect(guest.getByText("The smaller camera modes did not qualify.")).toBeVisible({ timeout: 20_000 });
-    await expect(guest.getByText(/Camera sample: 1920 × 1080/)).toBeVisible();
-    await expect(guest.getByRole("button", { name: "Try a lower camera mode" })).toHaveCount(0);
-    await expect(qualified(guest)).toBeVisible();
-    await expect(join(guest)).toBeEnabled();
+  });
+
+  test("a smaller mode with poorer cadence returns to the studio mode", async ({ page: host, browser }) => {
+    const { inviteUrl } = await studio(host);
+    await guestPage(browser, async guest => {
+      await guest.addInitScript(() => {
+        const devices = navigator.mediaDevices;
+        const open = devices.getUserMedia.bind(devices);
+        devices.getUserMedia = constraints => {
+          const video = constraints?.video;
+          if (typeof video !== "object") return open(constraints);
+          const lower = typeof video.height === "object" && video.height.ideal === 720;
+          return open({ ...constraints, video: { ...video, frameRate: { exact: lower ? 2 : 8 } } });
+        };
+      });
+      await greenRoom(guest, inviteUrl);
+      await guest.getByRole("button", { name: "Try a lower camera mode" }).click();
+      await expect(guest.getByText("The smaller camera modes did not qualify.")).toBeVisible({ timeout: 20_000 });
+      await expect(guest.getByText(/Camera sample: 1920 × 1080/)).toBeVisible();
+      await expect(guest.getByRole("button", { name: "Try a lower camera mode" })).toHaveCount(0);
+      await expect(qualified(guest)).toBeVisible();
+      await expect(join(guest)).toBeEnabled();
+    });
   });
 });
 
