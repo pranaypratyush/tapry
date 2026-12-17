@@ -540,6 +540,27 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
   }), 120000);
 
 
+  it("waits beyond the DDL timeout for another migrator's advisory lock", () => withDatabase(async ({ url, open }) => {
+    const holder = new pg.Client({ connectionString: url.href });
+    await holder.connect();
+    let attempt: Promise<{ state: string; error?: unknown }> | undefined;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(7472736)");
+      attempt = open().then(() => ({ state: "opened" }), (error: unknown) => ({ state: "failed", error }));
+      await expect.poll(async () => (await holder.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")).rows[0].n,
+        { timeout: 2500, interval: 25 }).toBe(1);
+      const early = await Promise.race([attempt, delay(3600, { state: "waiting" })]);
+      expect(early).toEqual({ state: "waiting" });
+      await holder.query("ROLLBACK");
+      expect(await attempt).toEqual({ state: "opened" });
+    } finally {
+      await holder.query("ROLLBACK");
+      await attempt;
+      await holder.end();
+    }
+  }), 45000);
+
   it("bounds migration lock waits and resumes from the last committed version", () => withDatabase(async ({ url, open }) => {
     // Migration 46 needs ACCESS EXCLUSIVE on recordings. A real SELECT in an open
     // transaction holds the conflicting ACCESS SHARE lock until rollback.
