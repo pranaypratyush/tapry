@@ -331,19 +331,24 @@ export class JobRunner {
       if (!finished && this.deferredCurrent) await this.releaseDeferredAttempt(this.deferredCurrent, false);
       return null;
     }
+    const clipClaim = job.type === "clip_recording" ? job.claimedAt : null;
     if (!finished) {
       // Keep the lock, but don't charge a graceful stop against the crash ceiling.
       await this.db.query(
-        "UPDATE jobs SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1 AND status = 'running' AND attempts = $2",
-        [job.id, job.attempts],
+        `UPDATE jobs SET attempts = GREATEST(attempts - 1, 0)
+         WHERE id = $1 AND status = 'running' AND attempts = $2
+           AND ($3::timestamptz IS NULL OR (run_after = $3::timestamptz AND locked_until > clock_timestamp()))`,
+        [job.id, job.attempts, clipClaim],
       );
       return null;
     }
     return this.db.transaction(async (tx) => {
       const released = await tx.query<{ id: string }>(
         `UPDATE jobs SET status = 'queued', locked_until = NULL, finished_at = now(), run_after = now(), attempts = GREATEST(attempts - 1, 0)
-         WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id`,
-        [job.id, job.attempts],
+         WHERE id = $1 AND status = 'running' AND attempts = $2
+           AND ($3::timestamptz IS NULL OR (run_after = $3::timestamptz AND locked_until > clock_timestamp()))
+         RETURNING id`,
+        [job.id, job.attempts, clipClaim],
       );
       if (!released.length) return null;
       if (job.type === "notes_recording") {
@@ -403,12 +408,14 @@ export class JobRunner {
             if (current.renewing || current.checkingLease) return;
             // Raw retention carries the exact lease through both publication checks.
             const lease = current.type === "purge_raw" ? current.locked_until : null;
+            const clipClaim = current.type === "clip_recording" ? current.claimedAt : null;
             current.renewing = this.db.query<{ locked_until: string }>(
               `UPDATE jobs SET locked_until = now() + make_interval(secs => $2)
                WHERE id = $1 AND status = 'running' AND attempts = $3
                  AND ($4::timestamptz IS NULL OR locked_until = $4::timestamptz)
+                 AND ($5::timestamptz IS NULL OR (run_after = $5::timestamptz AND locked_until > clock_timestamp()))
                RETURNING locked_until::text AS locked_until`,
-              [id, lockSeconds, attempts, lease],
+              [id, lockSeconds, attempts, lease, clipClaim],
             ).then(([row]) => {
               if (row) current.locked_until = row.locked_until;
             }).catch((err) => {
@@ -1477,15 +1484,30 @@ export class JobRunner {
     await this.removeReplaced(replaced);
   }
 
-  private async finishClipBatch(job: JobRow) {
+  private async lockClipClaim(tx: Queryable, job: JobRow) {
+    // Serialize with recording changes and clip enqueue. A refunded attempt can
+    // reuse its attempt number, so also check the timestamp returned by claim().
+    await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [job.recording_id]);
+    const [owned] = await tx.query(
+      `SELECT 1 FROM jobs WHERE id = $1 AND status = 'running' AND attempts = $2
+       AND run_after = $3::timestamptz AND locked_until > clock_timestamp() FOR UPDATE`,
+      [job.id, job.attempts, job.claimedAt],
+    );
+    return !!owned;
+  }
+
+  private async finishClipBatch(job: JobRow, sourceMissing = false) {
     await this.db.transaction(async (tx) => {
-      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [job.recording_id]);
+      if (!await this.lockClipClaim(tx, job)) return;
+      if (sourceMissing) {
+        await tx.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [job.recording_id]);
+      }
       await tx.query(
         `UPDATE jobs SET status = CASE WHEN EXISTS (SELECT 1 FROM clips WHERE recording_id = $2 AND status = 'queued') THEN 'queued' ELSE 'done' END,
          attempts = 0, run_after = now(), locked_until = NULL, finished_at = CASE WHEN EXISTS
          (SELECT 1 FROM clips WHERE recording_id = $2 AND status = 'queued') THEN NULL ELSE now() END, error = NULL
-         WHERE id = $1 AND status = 'running' AND attempts = $3`,
-        [job.id, job.recording_id, job.attempts],
+         WHERE id = $1`,
+        [job.id, job.recording_id],
       );
     });
   }
@@ -1498,8 +1520,7 @@ export class JobRunner {
       : [];
     const [source] = rec ? await this.db.query<{ storage_key: string; file_name: string }>("SELECT storage_key, file_name FROM outputs WHERE recording_id = $1 AND kind = 'combined' LIMIT 1", [rec.id]) : [];
     if (!rec || clips.length === 0 || !source) {
-      if (rec && !source) await this.db.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND status = 'queued'", [rec.id]);
-      await this.finishClipBatch(job);
+      await this.finishClipBatch(job, !!rec && !source);
       return;
     }
     let work = "";
@@ -1550,21 +1571,28 @@ export class JobRunner {
           throwIfCancelled();
           const bytes = await this.storage.uploadFrom(key, out, type, currentCancelSignal());
           throwIfCancelled();
-          const kept = await this.db.transaction(async (tx) => {
+          const publication = await this.db.transaction(async (tx) => {
+            if (!await this.lockClipClaim(tx, job)) return "lost";
             // Deleted while it was being cut: the file isn't wanted.
-            const [still] = await tx.query("SELECT 1 FROM clips WHERE id = $1 FOR UPDATE", [clip.id]);
+            const [still] = await tx.query("SELECT 1 FROM clips WHERE id = $1 AND status = 'queued' FOR UPDATE", [clip.id]);
             throwIfCancelled();
-            if (!still) return false;
+            if (!still) return "discard";
             await insertOutput(tx, rec.id, { id, key, bytes, kind: "clip", fileName: clipFileName({ startMs: Number(clip.start_ms), endMs: Number(clip.end_ms), title: clip.title, shape }, ext), contentType: type, durationMs: Number(clip.end_ms) - Number(clip.start_ms) });
             await tx.query("UPDATE clips SET status = 'ready', output_id = $2 WHERE id = $1", [clip.id, id]);
             throwIfCancelled();
-            return true;
+            return "kept";
           });
-          if (!kept) await this.removeReplaced([key]);
+          if (publication !== "kept") await this.removeReplaced([key]);
+          if (publication === "lost") return;
         } catch (err) {
           if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
           console.error(`[worker] clip ${clip.id} of ${rec.id} failed: ${err.message}`);
-          await this.db.query("UPDATE clips SET status = 'failed' WHERE id = $1", [clip.id]);
+          const owned = await this.db.transaction(async (tx) => {
+            if (!await this.lockClipClaim(tx, job)) return false;
+            await tx.query("UPDATE clips SET status = 'failed' WHERE id = $1 AND status = 'queued'", [clip.id]);
+            return true;
+          });
+          if (!owned) return;
         }
       }
       await this.finishClipBatch(job);
@@ -1573,14 +1601,16 @@ export class JobRunner {
       const again = job.attempts < (this.opts.maxAttempts ?? 3);
       console.error(`[worker] clip_recording ${job.id} attempt ${job.attempts} failed:`, String(err).slice(0, 300));
       await this.db.transaction(async (tx) => {
-        await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [rec.id]);
-        const [owned] = await tx.query(
-          again
-            ? "UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now() + make_interval(secs => $2), error = $3 WHERE id = $1 AND status = 'running' AND attempts = $4 RETURNING id"
-            : "UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = $3 WHERE id = $1 AND $2 > 0 AND status = 'running' AND attempts = $4 RETURNING id",
-          [job.id, 30 * job.attempts, String(err).slice(0, 500), job.attempts],
-        );
-        if (!owned || again) return;
+        if (!await this.lockClipClaim(tx, job)) return;
+        const error = String(err).slice(0, 500);
+        if (again) {
+          await tx.query(
+            "UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = now() + make_interval(secs => $2), error = $3 WHERE id = $1",
+            [job.id, 30 * job.attempts, error],
+          );
+          return;
+        }
+        await tx.query("UPDATE jobs SET status = 'failed', finished_at = now(), locked_until = NULL, error = $2 WHERE id = $1", [job.id, error]);
         await tx.query("UPDATE clips SET status = 'failed' WHERE recording_id = $1 AND id = ANY($2::text[]) AND status = 'queued'", [rec.id, clips.map((clip) => clip.id)]);
         const [waiting] = await tx.query("SELECT 1 FROM clips WHERE recording_id = $1 AND status = 'queued' LIMIT 1", [rec.id]);
         if (waiting) await queueClips(tx, rec.id);
