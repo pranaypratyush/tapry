@@ -2,11 +2,13 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import type { FilterFailure as WorkerFilterFailure } from "@tapry/worker";
 import { apiFetch, ApiRequestError } from "@/lib/client/api";
+import { formatDuration } from "@/lib/format";
 import { Icon, Spinner } from "./ui-extra";
 import { Button } from "./ui";
 
-export type FilterFailure = { name: string; kind: "audio" | "video" };
+export type FilterFailure = Omit<WorkerFilterFailure, "participantId">;
 
 /** "Sam Guest's video", "Sam Guest's video and audio, and Bo's audio": each person once, with their files. */
 export function describeFilterFailures(failed: FilterFailure[]) {
@@ -35,7 +37,7 @@ export function RecordingFilters({
   studioId: string;
   recordingId: string;
   applyFilters: boolean;
-  /** Files of this run that are as recorded, because that person's filters couldn't be applied. */
+  /** Filter notices for the completed files. */
   filtersFailed?: FilterFailure[];
   /** The original uploads are gone (retention): the files can't be made again. */
   rawDeleted: boolean;
@@ -60,6 +62,8 @@ export function RecordingFilters({
     }
   }
 
+  const missed = filtersFailed.filter((f) => f.blurFallbackMs === undefined);
+
   return (
     <div className="flex flex-col gap-1.5" data-testid="recording-filters" data-filters={applyFilters ? "applied" : "off"}>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-[14px] text-muted">
@@ -82,9 +86,14 @@ export function RecordingFilters({
       {applyFilters && filtersFailed.length > 0 && (
         <div role="status" className="flex items-start gap-2 rounded-lg bg-warn-soft px-3.5 py-3 text-sm leading-normal text-pretty text-warn-strong" data-testid="filters-failed">
           <Icon name="alert" size={15} className="mt-0.5" />
-          <span>
-            Filters couldn&apos;t be applied to {describeFilterFailures(filtersFailed)}, so {filtersFailed.length === 1 ? "it's" : "they're"} as recorded.
-          </span>
+          <div>
+            {missed.length > 0 && (
+              <p>Filters couldn&apos;t be applied to {describeFilterFailures(missed)}, so {missed.length === 1 ? "it's" : "they're"} as recorded.</p>
+            )}
+            {filtersFailed.map(({ name, blurFallbackMs }, index) => blurFallbackMs !== undefined && (
+              <p key={index}>Background blur was unavailable for {formatDuration(blurFallbackMs, { includeSeconds: true })} in {name}&apos;s video. The whole picture was blurred during that time.</p>
+            ))}
+          </div>
         </div>
       )}
       {error && <p className="text-[14px] text-accent-strong">{error}</p>}

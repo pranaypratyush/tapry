@@ -209,6 +209,47 @@ it("returns the restored audio when probing the cleaned WAV fails", async () => 
   }
 });
 
+it("writes a conventional timed camera graph with many separate gaps to its own filter script", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "tapry-timed-camera-script-"));
+  const packetTimes = Array.from({ length: 3600 }, (_, i) => `${2 * i}.000\n${2 * i}.100\n`).join("");
+  vi.stubEnv("DIRECT_COMPOSITION", undefined);
+  vi.mocked(spawn).mockImplementation((bin, args) => {
+    const child = fakeChild();
+    const command = args as readonly string[];
+    queueMicrotask(() => {
+      if (bin === "stub-ffprobe") {
+        const result = command.includes("packet=pts_time") ? packetTimes :
+          command.includes("stream=codec_type") ? "video\n" : "7200.000\n";
+        child.stdout.emit("data", Buffer.from(result));
+      } else if (command.includes("-h")) {
+        child.stdout.emit("data", Buffer.from("  -filter_complex_script filename\n"));
+      }
+      child.emit("close", 0, null);
+    });
+    return child as unknown as ReturnType<typeof spawn>;
+  });
+
+  try {
+    const outputs = await renderRecording([{
+      trackId: "cam", participantId: "guest", participantName: "Guest",
+      kind: "video", rawPath: "camera.webm", offsetMs: 0, endOffsetMs: 7198100,
+      filterSpans: [{ fromMs: 0, toMs: null, filters: { ...NO_FILTERS, background: "blur" } }],
+      masks: [{ rawPath: "mask.webm", offsetMs: 0 }],
+    }], { ffmpeg: "stub-ffmpeg", ffprobe: "stub-ffprobe", workDir, durationMs: 7200000, videoQuality: "720p", font: null });
+    const script = join(workDir, "cam.mp4.filter.txt");
+    const calls = vi.mocked(spawn).mock.calls.map(([, args]) => args as string[]);
+    expect(calls.find((args) => args.at(-1) === join(workDir, "cam.mp4"))).toEqual(expect.arrayContaining(["-filter_complex_script", script, "[v]"]));
+    const graph = await readFile(script, "utf8");
+    expect(Buffer.byteLength(graph)).toBeGreaterThan(100000);
+    expect(graph).toContain("between(t,0.100,2.000)");
+    expect(graph).toContain("between(t,7196.100,7198.000)");
+    expect(outputs.map(({ kind }) => kind)).toEqual(["video", "combined"]);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 it.each(["No space left on device", "Disk quota exceeded", "ENOSPC", "EDQUOT"])("classifies storage exhaustion in a FFmpeg message: %s", async (reason) => {
   const { isStorageFailure } = await import("../src/ffmpeg.js");
   expect(isStorageFailure(new FfmpegError(reason, ""))).toBe(true);
