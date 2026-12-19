@@ -19,7 +19,12 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       # ffmpeg for the processing tests (they're skipped without it); python3 checks zip files.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - name: Install pinned FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --allow-downgrades ffmpeg=7:6.1.1-3ubuntu5 fonts-dejavu-core
+          test "$(dpkg-query -W -f='${Version}' ffmpeg)" = '7:6.1.1-3ubuntu5'
+          test "$(ffmpeg -version | sed -n '1s/^ffmpeg version \([^ ]*\).*/\1/p')" = '6.1.1-3ubuntu5'
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
