@@ -155,7 +155,7 @@ The worker sends multipart `file` (16 kHz mono PCM WAV), `model` (`TRANSCRIBE_MO
 default `qwen3-asr`), and an optional `language` field. Set `TRANSCRIBE_LANGUAGE=hi` or
 `en` to send `Hindi` or `English` to the engine. `auto` (default) omits the hint. For the benchmark sidecar at
 `/transcribe`, the same field takes `auto`, `hi`, or `en` directly. `TRANSCRIBE_TIMEOUT_MS`
-bounds each attempt (default 120,000 ms). Transient connection errors, HTTP 429 and server
+bounds each attempt (default 150,000 ms). Transient connection errors, HTTP 429 and server
 errors get up to two retries. A timed-out request is left to the job retry policy.
 
 The [audio.cpp details endpoint](https://github.com/0xShug0/audio.cpp/blob/v0.9.8/app/server/api.md#post-v1audiotranscriptionsdetails)

@@ -24,7 +24,7 @@ x-app-env: &app-env
   TRANSCRIBE_URL: ${TRANSCRIBE_URL:-}
   TRANSCRIBE_MODEL: ${TRANSCRIBE_MODEL:-qwen3-asr}
   TRANSCRIBE_LANGUAGE: ${TRANSCRIBE_LANGUAGE:-auto}
-  TRANSCRIBE_TIMEOUT_MS: ${TRANSCRIBE_TIMEOUT_MS:-120000}
+  TRANSCRIBE_TIMEOUT_MS: ${TRANSCRIBE_TIMEOUT_MS:-150000}
   # AI notes (summary, chapters, quotes from the transcript). Off unless one of these is set.
   # A model on your own server or network, through Ollama: nothing leaves it.
   AI_NOTES_LOCAL_URL: ${AI_NOTES_LOCAL_URL:-}

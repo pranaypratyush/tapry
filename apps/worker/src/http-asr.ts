@@ -6,7 +6,8 @@ import { currentCancelSignal, throwIfCancelled } from "./ffmpeg.js";
 import type { HttpAsrOptions, Segment } from "./transcribe.js";
 
 export const DEFAULT_HTTP_ASR_MODEL = "qwen3-asr";
-export const DEFAULT_HTTP_ASR_TIMEOUT_MS = 120_000;
+// Allow at least three times the 42-second cold Qwen startup observed on the benchmark host.
+export const DEFAULT_HTTP_ASR_TIMEOUT_MS = 150_000;
 export const HTTP_ASR_UNREACHABLE = "HTTP ASR engine unreachable (ECONNREFUSED)";
 
 const CONTEXT_BYTES = 320 * BYTES_PER_MS;
