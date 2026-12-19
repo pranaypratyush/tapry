@@ -171,6 +171,24 @@ describe("clips", () => {
     expect((await t.hostBrowser.get(path())).body.clips[0].status).toBe("queued");
   });
 
+  it.skipIf(!hasFfmpeg)("flags a shaped clip when its last camera export disappears", { timeout: 15_000 }, async () => {
+    const combined = execFileSync(ffmpeg, [
+      "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=2",
+      "-c:v", "libx264", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1",
+    ]);
+    await ready(2, { name: "Combined.mp4", data: combined, type: "video/mp4" });
+    await t.db.query(
+      "INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes) VALUES ('camera', $1, 'video', 'Guest.mp4', 'video/mp4', 'camera', 1)",
+      [t.recordingId],
+    );
+    const { status, body: clip } = await t.hostBrowser.post(path(), { startMs: 0, endMs: 1500, shape: "square" }, ORIGIN);
+    expect(status).toBe(201);
+    await t.db.query("DELETE FROM outputs WHERE id = 'camera'");
+    await new JobRunner(t.db, storage, { ffmpeg, ffprobe }).drain();
+    expect((await t.hostBrowser.get(path())).body.clips).toEqual([{ ...clip, status: "failed" }]);
+    expect(await t.db.query("SELECT id FROM outputs WHERE kind = 'clip'")).toEqual([]);
+  });
+
   it("lays people out so their pictures are cut as little as possible", () => {
     // Vertical: one above the other, never slivers side by side.
     expect(clipTiles(1, CLIP_FRAMES.vertical)).toEqual([{ x: 0, y: 0, w: 1080, h: 1920 }]);

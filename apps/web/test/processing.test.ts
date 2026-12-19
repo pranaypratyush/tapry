@@ -10,7 +10,7 @@ import { migrate, type Db, type Queryable } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
 import * as workerInfo from "../src/server/worker-info";
 import { MIGRATIONS } from "../src/server/migrations";
-import { FakeStorage, setup, sha256 } from "./harness";
+import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 const ffmpeg = process.env.FFMPEG_PATH ?? "ffmpeg";
 const ffprobe = process.env.FFPROBE_PATH ?? "ffprobe";
@@ -520,6 +520,105 @@ process.exit(spawnSync(${JSON.stringify(ffmpeg)}, args, { stdio: "inherit" }).st
         expect.soft(await listClips()).toEqual(clips);
         expect(storage.objects.get(key)).toEqual(file);
       });
+
+      it("keeps a clip queued while a recording render is pending", async () => {
+        const { clips } = await finishWithClip();
+        const { body: waiting } = await expectOk(t.hostBrowser.post(clipsPath(), { startMs: 0, endMs: 1000, title: "Waiting" }));
+        await expectOk(t.hostBrowser.post(`${recordingPath()}/process`));
+        await t.db.query("UPDATE jobs SET run_after = now() + interval '1 hour' WHERE type = 'process_recording' AND status = 'queued'");
+
+        await runner().drain();
+        expect(await listClips()).toEqual([waiting, ...clips]);
+        expect(await summary()).toMatchObject({ processing: "queued", revision: 1 });
+
+        await t.db.query("UPDATE jobs SET run_after = now() WHERE type = 'process_recording' AND status = 'queued'");
+        await runner().drain();
+        expect(await summary()).toMatchObject({ processing: "ready", revision: 2 });
+        expect(await listClips()).toEqual([{ ...waiting, status: "ready", output: expect.any(Object) }, ...clips]);
+      }, 15_000);
+
+      it.each(["succeeds", "fails"] as const)("keeps a captioned recut queued while replacement transcription runs and %s", async (outcome) => {
+        let onReplacementRequest: (() => Promise<void>) | undefined;
+        const engine = createHttpServer(async (req, res) => {
+          for await (const _ of req) { /* Receive the WAV before simulating inference. */ }
+          if (onReplacementRequest) {
+            await onReplacementRequest();
+            if (outcome === "fails") {
+              res.writeHead(400).end("Test transcription failure");
+              return;
+            }
+          }
+          const text = onReplacementRequest ? "Replacement captions." : "Original captions.";
+          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ text }));
+        });
+        engine.listen(0, "127.0.0.1");
+        await once(engine, "listening");
+        try {
+          const address = engine.address();
+          if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+          const render = new JobRunner(t.db, storage, {
+            ffmpeg, ffprobe, maxAttempts: 1,
+            httpAsr: { backend: "http", url: `http://127.0.0.1:${address.port}/v1/audio/transcriptions`, requestTimeoutMs: 10_000 },
+          });
+          const camera = join(dir, "camera.webm");
+          execFileSync(ffmpeg, ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=2", "-c:v", "libvpx", camera]);
+          await uploadTrack([readFileSync(camera)], { kind: "video" });
+          await uploadTrack([media]);
+          const lateId = await uploadTrack([], { token: t.host.token, complete: false });
+          const startedAt = t.now();
+          t.tick(2000);
+          const lateTrack = `/sessions/${t.sessionId}/tracks/${lateId}`;
+          const meta = { bytes: media.length, sha256: sha256(media) };
+          await expectOk(t.call(`${lateTrack}/chunks/0/upload-url`, { ...meta, mimeType: MIME }, t.host.token));
+          await expectOk(t.call(`${lateTrack}/complete`, { stoppedAt: t.now(), lastSeq: 0 }, t.host.token));
+          await expectOk(stop());
+          await render.drain();
+          expect(await summary()).toMatchObject({ revision: 1, transcript: "ready" });
+          const { body: clip } = await expectOk(t.hostBrowser.post(clipsPath(), {
+            startMs: 0, endMs: 1500, title: "Captioned excerpt", captions: true,
+          }));
+          await render.drain();
+          const [original] = await listClips();
+          expect(original).toEqual({ ...clip, status: "ready", output: expect.any(Object) });
+
+          storage.put(chunkStorageKey(t.sessionId, lateId, 0), media);
+          await expectOk(t.call(`${lateTrack}/chunks/0/commit`, { ...meta, startTs: startedAt, endTs: t.now() }, t.host.token));
+
+          let arrived!: () => void;
+          let resume!: () => void;
+          const transcribing = new Promise<void>((resolve) => { arrived = resolve; });
+          const gate = new Promise<void>((resolve) => { resume = resolve; });
+          onReplacementRequest = () => { arrived(); return gate; };
+          const downloads = vi.spyOn(storage, "downloadTo");
+          const replacement = render.drain();
+          try {
+            await Promise.race([transcribing, replacement.then(() => { throw new Error("Replacement stopped before transcription"); })]);
+            expect(await summary()).toMatchObject({ revision: 2, transcript: "processing" });
+            await runner().drain();
+            expect(await listClips()).toEqual([clip]);
+          } finally {
+            resume();
+            await replacement;
+          }
+
+          if (outcome === "fails") {
+            expect(await summary()).toMatchObject({ revision: 2, transcript: "failed" });
+            expect(await listClips()).toEqual([{ ...clip, status: "failed" }]);
+          } else {
+            expect(await summary()).toMatchObject({ revision: 2, transcript: "ready" });
+            const [recut] = await listClips();
+            expect(recut).toEqual({ ...clip, status: "ready", output: expect.any(Object) });
+            expect(recut.output.id).not.toBe(original.output.id);
+            const [vtt] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE file_name = 'Transcript.vtt'");
+            expect(storage.objects.get(vtt!.storage_key)?.data.toString()).toContain("Replacement captions.");
+            expect(downloads).toHaveBeenCalledWith(vtt!.storage_key, expect.any(String), expect.any(AbortSignal));
+          }
+        } finally {
+          engine.close();
+          engine.closeAllConnections();
+          await once(engine, "close");
+        }
+      }, 30_000);
 
       it("renders again for a newly committed chunk on a finished track, once across chunk and completion retries", async () => {
         const midpoint = Math.ceil(media.length / 2);

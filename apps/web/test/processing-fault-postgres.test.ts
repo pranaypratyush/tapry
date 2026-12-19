@@ -38,7 +38,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     if (suite) await rm(suite, { recursive: true, force: true });
   });
 
-  async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<void>, enqueueRerender = true) {
+  async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<void>, enqueueRerender = true, durationMs = 1000) {
     const database = `processing_faults_${randomUUID().replaceAll("-", "")}`;
     const admin = new pg.Client({ connectionString: serverUrl });
     const url = new URL(serverUrl!);
@@ -46,7 +46,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     await admin.connect();
     try {
       await admin.query(`CREATE DATABASE "${database}"`);
-      const f = await prepare(url.href, enqueueRerender);
+      const f = await prepare(url.href, enqueueRerender, durationMs);
       try { await run(f); }
       finally { await f.cleanup(); }
     } finally {
@@ -55,7 +55,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     }
   }
 
-  async function prepare(dbUrl: string, enqueueRerender: boolean) {
+  async function prepare(dbUrl: string, enqueueRerender: boolean, durationMs: number) {
     const root = await mkdtemp(join(suite, "scenario-"));
     const scratch = join(root, "scratch");
     const storage = new FakeStorage();
@@ -80,7 +80,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
       await mkdir(dirname(join(root, rawKey)), { recursive: true });
       await writeFile(join(root, rawKey), input);
       await expectOk(t.call(`${track}/chunks/0/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1000 }));
-      t.tick(1000);
+      t.tick(durationMs);
       await expectOk(t.call(`${track}/complete`, { stoppedAt: t.now(), lastSeq: 0 }));
       await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
 
@@ -130,9 +130,27 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
         "SELECT id, status, attempts, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording' ORDER BY created_at DESC LIMIT 1", [t.recordingId],
       ))[0]!;
       const enqueue = () => expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
-      const enqueueClip = (title: string) => expectOk(t.hostBrowser.post(
-        `/studios/${t.studio.id}/recordings/${t.recordingId}/clips`, { startMs: 0, endMs: 1000, title },
+      const clipsPath = `/studios/${t.studio.id}/recordings/${t.recordingId}/clips`;
+      const enqueueClip = (title: string, startMs = 0, endMs = 1000) => expectOk(t.hostBrowser.post(
+        clipsPath, { startMs, endMs, title },
       ));
+      const listClips = async () => (await expectOk(t.hostBrowser.get(clipsPath))).body.clips;
+      const uploadLateTrack = async () => {
+        const startedAt = t.now() - durationMs;
+        const { trackId } = (await expectOk(t.call(base, {
+          recordingId: t.recordingId, kind: "audio", mimeType: mediaType, startedAt,
+        }, t.host.token))).body;
+        const lateTrack = `${base}/${trackId}`;
+        const key = chunkStorageKey(t.sessionId, trackId, 0);
+        await expectOk(t.call(`${lateTrack}/chunks/0/upload-url`, { ...meta, mimeType: mediaType }, t.host.token));
+        await expectOk(t.call(`${lateTrack}/complete`, { stoppedAt: startedAt + 1000, lastSeq: 0 }, t.host.token));
+        storage.put(key, input, mediaType);
+        await mkdir(dirname(join(root, key)), { recursive: true });
+        await writeFile(join(root, key), input);
+        await expectOk(t.call(`${lateTrack}/chunks/0/commit`, {
+          ...meta, startTs: startedAt, endTs: startedAt + 1000,
+        }, t.host.token));
+      };
       const expire = () => t.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE status = 'running'");
       const assertPublished = async () => {
         const current = await snapshot();
@@ -153,7 +171,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
       const prior = await assertPublished();
       expect(await state()).toEqual({ revision: 1, processing: "ready", processing_error: null });
       if (enqueueRerender) await enqueue();
-      return { launch, files, snapshot, state, job, enqueue, enqueueClip, expire, assertPublished, assertNoOrphans, prior, cleanup, root, db: t.db, recordingId: t.recordingId };
+      return { launch, files, snapshot, state, job, enqueue, enqueueClip, listClips, uploadLateTrack, expire, assertPublished, assertNoOrphans, prior, cleanup, root, db: t.db, recordingId: t.recordingId };
     } catch (err) {
       await cleanup();
       throw err;
@@ -211,6 +229,57 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup")).toEqual([]);
     await f.assertNoOrphans();
   }, false), 40_000);
+
+  it("preserves edited clips and recuts them after a genuine media change", () => fixture(async (f) => {
+    const { body: excerpt } = await f.enqueueClip("Edited excerpt", 120, 1120);
+    const { body: beyondEnd } = await f.enqueueClip("Original ending", 850, 1850);
+    await f.launch().success();
+    expect(await f.listClips()).toEqual([
+      { ...excerpt, status: "ready", output: expect.any(Object) },
+      { ...beyondEnd, status: "ready", output: expect.any(Object) },
+    ]);
+    const { body: first } = await f.enqueueClip("First waiting excerpt", 25, 1025);
+    const { body: second } = await f.enqueueClip("Second waiting excerpt", 50, 1050);
+    const oldWorker = f.launch("upload");
+    const { key: staleKey } = await oldWorker.paused();
+    const priorClips = (await f.snapshot()).filter((row) => row.kind === "clip");
+    expect(priorClips).toHaveLength(3);
+
+    // Model a shorter replacement timeline while exercising a real late upload
+    // and publication. The upload itself advances media_version and queues the render.
+    await f.db.query("UPDATE recordings SET stopped_at = started_at + 1200 WHERE id = $1", [f.recordingId]);
+    await f.uploadLateTrack();
+    expect(await f.state()).toMatchObject({ revision: 1, processing: "queued" });
+    const render = f.launch("commit");
+    await render.paused();
+    expect(await f.state()).toEqual({ revision: 2, processing: "ready", processing_error: null });
+    const [publication] = await f.db.query<{ duration_ms: number; changed: boolean }>(
+      `SELECT o.duration_ms::int, r.published_media_version > 1 AND r.published_media_version = r.media_version AS changed
+       FROM recordings r JOIN outputs o ON o.recording_id = r.id WHERE r.id = $1 AND o.kind = 'combined'`,
+      [f.recordingId],
+    );
+    expect(publication).toEqual({ duration_ms: 1200, changed: true });
+    expect(await f.listClips()).toEqual([first, second, excerpt, { ...beyondEnd, status: "failed" }]);
+    const ledger = await f.db.query("SELECT storage_key, job_id FROM processing_output_cleanup");
+    expect(ledger).toEqual(expect.arrayContaining(priorClips.map(({ storage_key }) => ({ storage_key, job_id: null }))));
+    expect(ledger).toContainEqual({ storage_key: staleKey, job_id: expect.any(String) });
+
+    oldWorker.resume();
+    await oldWorker.success();
+    render.resume();
+    await render.success();
+
+    expect(await f.listClips()).toEqual([
+      ...[first, second, excerpt].map((clip) => ({ ...clip, status: "ready", output: expect.any(Object) })),
+      { ...beyondEnd, status: "failed" },
+    ]);
+    const clips = (await f.snapshot()).filter((row) => row.kind === "clip");
+    expect(clips).toHaveLength(3);
+    expect(clips.every(({ storage_key, bytes }) =>
+      bytes > 0 && storage_key !== staleKey && !priorClips.some((old) => old.storage_key === storage_key),
+    )).toBe(true);
+    await f.assertNoOrphans();
+  }, false, 2000), 40_000);
 
   it("fences a stale worker resumed after a replacement claim publishes", () => fixture(async (f) => {
     const stale = f.launch("upload");
