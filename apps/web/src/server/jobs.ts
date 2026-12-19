@@ -97,8 +97,8 @@ export interface JobRunnerOptions {
   /** Font file for names on the combined video. Unset: found automatically. */
   font?: string;
   /** Transcription; leave out to turn it off. */
-  whisper?: Omit<WhisperOptions, "ffmpeg">;
-  httpAsr?: Omit<HttpAsrOptions, "ffmpeg">;
+  whisper?: Omit<WhisperOptions, "ffmpeg" | "durationMs">;
+  httpAsr?: Omit<HttpAsrOptions, "ffmpeg" | "durationMs">;
   /**
    * A deleted recording's files are purged at once and again this long after, once every
    * upload URL signed before the delete has expired. Default: upload URL lifetime + 1 min.
@@ -1341,8 +1341,8 @@ export class JobRunner {
       (await q.query<{ at: string | null }>(`SELECT processed_at::text AS at FROM recordings WHERE id = $1 ${lock}`, [rec.id]))[0]?.at ?? null;
     const audioFrom = await processedAt(this.db);
     const audio = (
-      await this.db.query<{ storage_key: string; file_name: string }>(
-        `SELECT o.storage_key, o.file_name FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
+      await this.db.query<{ storage_key: string; file_name: string; duration_ms: number | null }>(
+        `SELECT o.storage_key, o.file_name, o.duration_ms FROM outputs o LEFT JOIN participants p ON p.id = o.participant_id
          WHERE o.recording_id = $1 AND o.kind = 'audio' ORDER BY p.created_at`,
         [rec.id],
       )
@@ -1353,7 +1353,11 @@ export class JobRunner {
       await this.progress(rec, { stage: "transcribing", done: i, total: audio.length, current: speaker });
       const path = join(work, `speaker-${i}.${a.file_name.split(".").pop()}`);
       await this.storage.downloadTo(a.storage_key, path, currentCancelSignal());
-      const { language, segments } = await transcribeAudio(path, { ...transcription, ffmpeg: this.opts.ffmpeg });
+      const { language, segments } = await transcribeAudio(path, {
+        ...transcription,
+        ffmpeg: this.opts.ffmpeg,
+        durationMs: a.duration_ms ?? (rec.stopped_at == null ? null : rec.stopped_at - rec.started_at),
+      });
       // The file name already holds the unique display name ("Sam (2) - audio.wav").
       speakers.push({ speaker, language, segments });
     }

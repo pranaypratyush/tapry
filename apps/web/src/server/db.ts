@@ -12,6 +12,8 @@ export interface Db extends Queryable {
 }
 
 const INT8_OID = 20;
+const PG_STATEMENT_TIMEOUT_MS = 30_000;
+const PG_QUERY_TIMEOUT_MS = PG_STATEMENT_TIMEOUT_MS + 5000;
 
 /**
  * postgres://… → node-postgres pool (production, Docker Compose).
@@ -36,25 +38,49 @@ async function openPg(url: string): Promise<Db> {
     getTypeParser: ((oid: number, format?: "text") =>
       oid === INT8_OID ? Number : pg.types.getTypeParser(oid, format)) as typeof pg.types.getTypeParser,
   };
-  const pool = new pg.Pool({ connectionString: url, types });
+  const pool = new pg.Pool({
+    connectionString: url,
+    types,
+    connectionTimeoutMillis: 5000,
+    statement_timeout: PG_STATEMENT_TIMEOUT_MS,
+    query_timeout: PG_QUERY_TIMEOUT_MS,
+  });
+  // An idle connection can disappear during a restart or network interruption.
+  pool.on("error", (err) => console.error("[db] idle PostgreSQL connection failed:", err.message));
   return {
     query: async <T,>(sql: string, params?: unknown[]) => (await pool.query(sql, params)).rows as T[],
     async transaction(fn) {
       const client = await pool.connect();
+      let connectionError: Error | undefined;
+      let rollbackFailed = false;
+      const onConnectionError = (err: Error) => { connectionError ??= err; };
+      client.on("error", onConnectionError);
+      const query: Queryable["query"] = async <T,>(sql: string, params?: unknown[]) => {
+        if (connectionError) throw connectionError;
+        try {
+          return (await client.query(sql, params)).rows as T[];
+        } catch (err) {
+          // pg's client-side deadline rejects the caller while the statement may
+          // still be active. No further commands are safe on that connection.
+          if (err instanceof Error && err.message === "Query read timeout" && !("code" in err)) {
+            onConnectionError(err);
+          }
+          throw err;
+        }
+      };
       try {
         // After waiting for a row lock, later statements must see the preceding
         // holder's commits. In particular, retention verifies chunks after locking.
-        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
-        const result = await fn({
-          query: async <T,>(sql: string, params?: unknown[]) => (await client.query(sql, params)).rows as T[],
-        });
-        await client.query("COMMIT");
+        await query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        const result = await fn({ query });
+        await query("COMMIT");
         return result;
       } catch (err) {
-        await client.query("ROLLBACK").catch(() => {});
+        if (!connectionError) await query("ROLLBACK").catch(() => { rollbackFailed = true; });
         throw err;
       } finally {
-        client.release();
+        client.removeListener("error", onConnectionError);
+        client.release(connectionError ?? rollbackFailed);
       }
     },
     close: () => pool.end(),
@@ -83,7 +109,8 @@ const MIGRATION_LOCK = 7472736; // arbitrary key: "migrations"
 async function migrationTransaction(db: Db, step: string, run: (tx: Queryable) => Promise<void>) {
   try {
     await db.transaction(async (tx) => {
-      // Serialize migrators without limiting their wait; only DDL lock waits need a bound.
+      // Allow the regular statement deadline for migration serialization. DDL lock waits
+      // get a shorter deadline so a backup or open transaction fails startup promptly.
       await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
       await tx.query("SET LOCAL lock_timeout = '3s'");
       await run(tx);
