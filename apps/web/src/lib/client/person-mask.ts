@@ -162,6 +162,22 @@ export interface PersonMask {
   stop(): void;
 }
 
+/** The window variant of the frame processor is available in some browsers. */
+function maskFrameReader(track: MediaStreamTrack): ReadableStreamDefaultReader<VideoFrame> | undefined {
+  const { MediaStreamTrackProcessor } = globalThis as typeof globalThis & {
+    MediaStreamTrackProcessor?: new (options: { track: MediaStreamTrack; maxBufferSize: number }) => {
+      readable: ReadableStream<VideoFrame>;
+    };
+  };
+  if (!MediaStreamTrackProcessor) return;
+  try {
+    // Drop intermediate frames if inference is busy. The reader holds only the latest queued frame.
+    return new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable.getReader();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Starts working out where the person is, from a copy of `camera`. `onState` hears "loading",
  * then "ready" with the first mask, or the reason it can't be done.
@@ -232,8 +248,6 @@ export function startPersonMask(camera: MediaStreamTrack, onState: (state: MaskS
     await clone
       .applyConstraints({ width: { ideal: SOURCE.width }, height: { ideal: SOURCE.height }, frameRate: { max: MASK.frameRate } })
       .catch(() => {});
-    video.srcObject = new MediaStream([clone]);
-    void video.play().catch(() => {});
     let { segmenter, delegate } = await loadSegmenter();
     if (stopped) return;
 
@@ -246,13 +260,13 @@ export function startPersonMask(camera: MediaStreamTrack, onState: (state: MaskS
     let busy = false;
     let ready = false;
 
-    const tick = () => {
-      if (stopped || busy || video.readyState < 2 || !video.videoWidth) return;
+    const tick = (source: HTMLVideoElement | VideoFrame) => {
+      if (stopped || busy) return;
       const now = performance.now();
       if (now - last < pace.intervalMs * 0.8) return;
       last = now;
       try {
-        inputCtx.drawImage(video, 0, 0, input.width, input.height);
+        inputCtx.drawImage(source, 0, 0, input.width, input.height);
         segmenter.segmentForVideo(input, now, (result) => {
           // One mask from the selfie model: how sure it is of a person. (Models with a
           // background class as well put the person last.)
@@ -291,9 +305,33 @@ export function startPersonMask(camera: MediaStreamTrack, onState: (state: MaskS
       if (!next) return fail("slow");
       pace = next;
     };
-    // In a hidden tab too: the recording goes on there, and so does its mask.
-    stopLoop = onEachFrame(video, MASK.frameRate, tick, true);
-    if (stopped) stopLoop();
+    // Camera frames keep arriving when Chromium clamps hidden-tab page timers to 1 Hz.
+    const reader = maskFrameReader(clone);
+    if (reader) {
+      stopLoop = () => { void reader.cancel().catch(() => {}); };
+      try {
+        while (!stopped) {
+          const result = await reader.read().catch(() => null);
+          if (!result || result.done) break;
+          try {
+            tick(result.value);
+          } finally {
+            result.value.close();
+          }
+        }
+      } finally {
+        stopLoop = () => {};
+        reader.releaseLock();
+      }
+    }
+    if (stopped || clone.readyState === "ended") return;
+
+    video.srcObject = new MediaStream([clone]);
+    void video.play().catch(() => {});
+    // Use video frame callbacks where available. Hidden tabs fall back to the interval.
+    stopLoop = onEachFrame(video, MASK.frameRate, () => {
+      if (video.readyState >= 2 && video.videoWidth) tick(video);
+    }, true);
   })().catch((err) => fail("failed", err));
 
   // The camera went away: nothing to segment (the recorder's own handling tells the person).
