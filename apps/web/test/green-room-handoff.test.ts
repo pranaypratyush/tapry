@@ -6,11 +6,12 @@ const f = vi.hoisted(() => {
   const request = new Promise<void>((r) => { resolve = r; });
   const track = { readyState: "live", stop() { this.readyState = "ended"; } };
   const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
-  return { request, resolve: () => resolve(), track, stream, handOff: vi.fn(() => null) };
+  let owned = true;
+  return { request, resolve: () => resolve(), track, stream, loseOwnership: () => { owned = false; }, handOff: vi.fn(() => owned ? stream : null), stateIndex: 0 };
 });
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
-  return { ...actual, useState: (initial: unknown) => [initial === null ? { offsetMs: 0, rttMs: 1 } : initial, vi.fn()], useMemo: (fn: () => unknown) => fn(), useRef: (value: unknown) => ({ current: value }), useEffect: () => {} };
+  return { ...actual, useState: (initial: unknown) => { const index = f.stateIndex++; return [index === 4 ? { offsetMs: 0, rttMs: 1 } : index === 12 ? true : initial, vi.fn()]; }, useMemo: (fn: () => unknown) => fn(), useRef: (value: unknown) => ({ current: value }), useEffect: () => {} };
 });
 vi.mock("@/lib/i18n/client", () => ({ useT: () => ({ t: (s: string) => s }) }));
 vi.mock("@tapry/recorder", () => ({ requestPersistentStorage: () => Promise.resolve(), checkStorage: vi.fn(), withDeadline: vi.fn() }));
@@ -32,12 +33,15 @@ it("does not hand a stopped preview to the room after a device change during joi
   vi.stubGlobal("React", React);
   const { GreenRoom } = await import("../src/app/session/[sessionId]/green-room");
   const onJoin = vi.fn();
-  const tree = GreenRoom({ ticket: { role: "host", sessionId: "session", token: "token", studio: { settings: {} } } as never, onJoin });
+  f.stateIndex = 0;
+  const tree = GreenRoom({ ticket: { role: "host", sessionId: "session", token: "token", studio: { settings: { videoQuality: "1080p" } } } as never, onJoin });
   const button = findJoin(tree);
   expect(button).toBeDefined();
   const joining = button.props.onClick();
   f.track.stop(); // the media hook stops its old preview when device constraints change
+  f.loseOwnership();
   f.resolve();
+  await vi.waitFor(() => expect(f.handOff).toHaveBeenCalled());
   await joining;
   expect(onJoin).not.toHaveBeenCalled();
 });
@@ -49,8 +53,29 @@ it("joins with the live owned preview", async () => {
   f.handOff.mockReturnValueOnce(f.stream as never);
   const { GreenRoom } = await import("../src/app/session/[sessionId]/green-room");
   const onJoin = vi.fn();
-  const tree = GreenRoom({ ticket: { role: "host", sessionId: "session", token: "token", studio: { settings: {} } } as never, onJoin });
-  await findJoin(tree).props.onClick();
-  expect(f.handOff).toHaveBeenCalledWith(f.stream);
+  f.stateIndex = 0;
+  const tree = GreenRoom({ ticket: { role: "host", sessionId: "session", token: "token", studio: { settings: { videoQuality: "1080p" } } } as never, onJoin });
+  findJoin(tree).props.onClick();
+  await vi.waitFor(() => expect(onJoin).toHaveBeenCalled());
+  expect(f.handOff).toHaveBeenCalledWith(f.stream, true);
   expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ stream: f.stream }));
+});
+
+it("joins with live tracks while retaining an independently ended track for room recovery", async () => {
+  vi.stubGlobal("React", React);
+  vi.stubGlobal("MediaStream", class {
+    constructor(private tracks: unknown[]) {}
+    getTracks() { return this.tracks; }
+  });
+  f.track.stop();
+  f.handOff.mockReturnValueOnce(f.stream);
+  const { GreenRoom } = await import("../src/app/session/[sessionId]/green-room");
+  const onJoin = vi.fn();
+  f.stateIndex = 0;
+  const tree = GreenRoom({ ticket: { role: "host", sessionId: "session", token: "token", studio: { settings: { videoQuality: "1080p" } } } as never, onJoin });
+  findJoin(tree).props.onClick();
+  await vi.waitFor(() => expect(onJoin).toHaveBeenCalled());
+  const ready = onJoin.mock.calls[0]![0];
+  expect(ready.stream.getTracks()).toEqual([]);
+  expect(ready.recoveryStream).toBe(f.stream);
 });

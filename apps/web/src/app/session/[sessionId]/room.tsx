@@ -165,6 +165,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
         if (mounts.current !== id) return;
         void controller.current?.stop();
         ready.stream.getTracks().forEach((t) => t.stop());
+        ready.recoveryStream?.getTracks().forEach((t) => t.stop());
       }, 0);
     };
   }, [ticket, ready]);
@@ -173,10 +174,18 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   // A producer's device records nothing: it never follows the recording.
   const producer = !!ready.producer || !!ready.callOnly;
   useEffect(() => {
-    if (ended || producer || !navigator.mediaDevices) return;
+    if (ended || (producer && !ready.recoveryStream) || !navigator.mediaDevices) return;
+    const recovery = ready.recoveryStream ?? ready.stream;
     return watchInputRecovery(
-      ready.stream, navigator.mediaDevices, buildConstraints(ticket.studio.settings, ready.choice),
-      () => setCapture(new MediaStream(ready.stream.getTracks())),
+      recovery, navigator.mediaDevices, buildConstraints(ticket.studio.settings, ready.choice),
+      () => {
+        if (recovery !== ready.stream) {
+          const live = recovery.getTracks().filter((track) => track.readyState === "live");
+          for (const track of ready.stream.getTracks()) if (!live.includes(track)) ready.stream.removeTrack(track);
+          for (const track of live) if (!ready.stream.getTracks().includes(track)) ready.stream.addTrack(track);
+        }
+        setCapture(new MediaStream(ready.stream.getTracks()));
+      },
       (err) => {
         console.warn("[recording] input recovery", err);
         setRecorderError(err instanceof Error ? err.message : String(err));

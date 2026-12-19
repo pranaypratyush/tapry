@@ -40,3 +40,34 @@ test("a device change during a delayed join never transfers the stopped preview"
   await page.evaluate(() => (window as unknown as { releaseMedia?: () => void }).releaseMedia?.());
   await expect(join).toBeEnabled({ timeout: 30_000 });
 });
+
+test("an independently ended preview joins and reacquires a live device", async ({ page }) => {
+  await page.addInitScript(() => {
+    const media = navigator.mediaDevices;
+    const get = media.getUserMedia.bind(media);
+    const state = window as unknown as { captures: MediaStream[] };
+    state.captures = [];
+    media.getUserMedia = async (constraints) => {
+      const stream = await get(constraints);
+      state.captures.push(stream);
+      return stream;
+    };
+  });
+  await signInHost(page);
+  await createStudio(page, `Ended device ${randomBytes(2).toString("hex")}`);
+  await page.getByRole("button", { name: "Enter studio" }).click();
+  const join = page.getByRole("button", { name: "Enter the studio" });
+  await expect(join).toBeEnabled({ timeout: 60_000 });
+  const previous = await page.evaluate(() => {
+    const state = window as unknown as { captures: MediaStream[] };
+    const stream = state.captures.at(-1)!;
+    stream.getAudioTracks()[0]!.stop();
+    return state.captures.length;
+  });
+  await join.click();
+  await expect(join).toHaveCount(0, { timeout: 30_000 });
+  await expect.poll(() => page.evaluate((n) => {
+    const state = window as unknown as { captures: MediaStream[] };
+    return state.captures.slice(n).some((s) => s.getAudioTracks().some((t) => t.readyState === "live"));
+  }, previous), { timeout: 30_000 }).toBe(true);
+});

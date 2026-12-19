@@ -33,6 +33,8 @@ import {
 
 export interface ReadyToJoin {
   stream: MediaStream;
+  /** Original stream, retained only to recover tracks that ended before joining. */
+  recoveryStream?: MediaStream;
   choice: DeviceChoice;
   clock: ClockEstimate | null;
   /** A host who joins without being recorded: in the call and at the controls only. */
@@ -198,12 +200,14 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    const ready = handOff(stream);
+    const ready = handOff(stream, true);
     if (!ready) {
       setJoining(false);
       return;
     }
-    onJoin({ stream: ready, choice: { ...choice, cameraQuality }, clock, producer: ticket.role === "host" && producer,
+    const ended = ready.getTracks().some((track) => track.readyState !== "live");
+    const callStream = ended ? new MediaStream(ready.getTracks().filter((track) => track.readyState === "live")) : ready;
+    onJoin({ stream: callStream, ...(ended ? { recoveryStream: ready } : {}), choice: { ...choice, cameraQuality }, clock, producer: ticket.role === "host" && producer,
       ...(callOnly ? { callOnly: true } : sampleReady && recordingMimes ? { recordingMimes } : {}) });
   }
 
