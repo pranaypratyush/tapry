@@ -116,7 +116,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer });
+    const ready = handOff(stream);
+    if (!ready) {
+      setJoining(false);
+      return;
+    }
+    onJoin({ stream: ready, choice, clock, producer: ticket.role === "host" && producer });
   }
 
   return (

@@ -593,7 +593,7 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       return json(200, { ok: true, version: APP_VERSION });
     }),
     sessionState: asParticipant(async (svc, p) => json(200, await svc.live.state(p.sessionId))),
-    sessionEvents: asParticipant(async (svc, p, req) => sseResponse(req, (send) => svc.live.subscribe(p.sessionId, send))),
+    sessionEvents: asParticipant(async (svc, p, req) => sseResponse(req, (send, signal) => svc.live.subscribe(p.sessionId, send, signal))),
     startRecording: asParticipant(async (svc, p) => {
       const started = await svc.live.startRecording(p);
       void svc.events.captureForSession(p.sessionId, "recording_started", { solo: p.solo });
@@ -735,40 +735,41 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
 export type ApiHandlers = ReturnType<typeof createApiHandlers>;
 
 /** Server-Sent Events stream of `state` snapshots, with keep-alive pings. Ends when the client disconnects. */
-function sseResponse(req: Request, subscribe: (send: (s: SessionState) => void) => Promise<() => void>) {
+function sseResponse(req: Request, subscribe: (send: (s: SessionState) => void, signal: AbortSignal) => Promise<() => void>) {
   const encoder = new TextEncoder();
   let cleanup = () => {};
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       let closed = false;
-      const write = (text: string) => {
-        if (closed) return;
-        try {
-          controller.enqueue(encoder.encode(text));
-        } catch {
-          cleanup();
-        }
-      };
-      // Tell EventSource-style clients to reconnect quickly; every reconnect starts with a full snapshot.
-      write("retry: 2000\n\n");
-      const unsubscribe = await subscribe((state) => write(`event: state\ndata: ${JSON.stringify(state)}\n\n`));
-      const ping = setInterval(() => write(": ping\n\n"), SSE_PING_MS);
+      const subscription = new AbortController();
+      let unsubscribe = () => {};
+      let ping: ReturnType<typeof setInterval> | undefined;
       cleanup = () => {
         if (closed) return;
         closed = true;
-        clearInterval(ping);
+        subscription.abort();
+        req.signal.removeEventListener("abort", cleanup);
+        if (ping) clearInterval(ping);
         unsubscribe();
-        try {
-          controller.close();
-        } catch {
-          // already closed by the client
-        }
+        try { controller.close(); } catch { /* already closed by the client */ }
       };
-      req.signal.addEventListener("abort", () => cleanup(), { once: true });
+      req.signal.addEventListener("abort", cleanup, { once: true });
+      if (req.signal.aborted) cleanup();
+      const write = (text: string) => {
+        if (closed) return;
+        try { controller.enqueue(encoder.encode(text)); } catch { cleanup(); }
+      };
+      write("retry: 2000\n\n");
+      try {
+        unsubscribe = await subscribe((state) => write(`event: state\ndata: ${JSON.stringify(state)}\n\n`), subscription.signal);
+        if (closed) unsubscribe();
+        else ping = setInterval(() => write(": ping\n\n"), SSE_PING_MS);
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
     },
-    cancel() {
-      cleanup();
-    },
+    cancel() { cleanup(); },
   });
   return new Response(stream, {
     headers: {

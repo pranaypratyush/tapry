@@ -307,15 +307,30 @@ export class LiveService {
   }
 
   /** Subscribe to state snapshots. The current state is delivered first. */
-  async subscribe(sessionId: string, listener: Listener): Promise<() => void> {
+  async subscribe(sessionId: string, listener: Listener, signal?: AbortSignal): Promise<() => void> {
     const set = this.hub.listeners.get(sessionId) ?? new Set();
     this.hub.listeners.set(sessionId, set);
     set.add(listener);
-    listener(await this.state(sessionId));
-    return () => {
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", unsubscribe);
       set.delete(listener);
-      if (set.size === 0) this.hub.listeners.delete(sessionId);
+      if (set.size === 0 && this.hub.listeners.get(sessionId) === set) this.hub.listeners.delete(sessionId);
     };
+    signal?.addEventListener("abort", unsubscribe, { once: true });
+    if (signal?.aborted) unsubscribe();
+    try {
+      if (active) {
+        const state = await this.state(sessionId);
+        if (active) listener(state);
+      }
+      return unsubscribe;
+    } catch (err) {
+      unsubscribe();
+      throw err;
+    }
   }
 
   /**
