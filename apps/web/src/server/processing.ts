@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FilterFailure } from "@tapry/worker";
 import { parseExportSelection, studioSettings, type ExportSelection, type OwnRecordings, type StudioSettings } from "@tapry/shared";
 import type { User } from "./auth";
@@ -6,6 +7,8 @@ import { ApiError } from "./errors";
 import { newId } from "./ids";
 import type { Participant } from "./live";
 import type { Storage } from "./storage";
+import { TimelineExports } from "./timeline-export";
+import { ZIP_IDLE_MS, ZIP_MAX_MS } from "./zip-stream";
 
 /** See `maybeEnqueue`: the most a mask still uploading holds processing back. */
 /** What a recording says after its host stopped its files being made. */
@@ -597,8 +600,8 @@ export class ProcessingService {
    * Who agreed to be recorded in this recording, when, and to which text (with its SHA-256), as a
    * plain-text file the host can keep with the recording (an ethics board asks for exactly this).
    */
-  async consentRecord(owner: User, studioId: string, recordingId: string) {
-    const [rec] = await this.db.query<{ number: number | null; started_at: number; stopped_at: number | null; studio_name: string; host: string }>(
+  async consentRecord(owner: User, studioId: string, recordingId: string, db: Queryable = this.db) {
+    const [rec] = await db.query<{ number: number | null; started_at: number; stopped_at: number | null; studio_name: string; host: string }>(
       `SELECT r.number, r.started_at, r.stopped_at, st.name AS studio_name, u.name AS host FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id JOIN users u ON u.id = st.owner_id
        WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
@@ -606,7 +609,7 @@ export class ProcessingService {
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
     // Everyone recorded in this recording.
-    const people = await this.db.query<{ display_name: string; role: "host" | "guest"; consented_at: Date | null; consent_hash: string | null; text: string | null }>(
+    const people = await db.query<{ display_name: string; role: "host" | "guest"; consented_at: Date | null; consent_hash: string | null; text: string | null }>(
       `SELECT p.display_name, p.role, p.consented_at, p.consent_hash, c.text
        FROM participants p LEFT JOIN consent_texts c ON c.hash = p.consent_hash
        WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = $1 AND t.participant_id = p.id AND t.kind <> 'mask')
@@ -638,7 +641,52 @@ export class ProcessingService {
   }
 
   async zipContents(owner: User, studioId: string, recordingId: string) {
-    const [rec] = await this.db.query<{
+    return this.db.transaction((tx) => this.readZipContents(tx, owner, studioId, recordingId));
+  }
+
+  async leaseZip(owner: User, studioId: string, recordingId: string, headOnly = false) {
+    const leaseId = randomUUID();
+    const { lease, ...archive } = await this.db.transaction(async (tx) => {
+      // The recording lock orders this snapshot and its pins with publication.
+      const contents = await this.readZipContents(tx, owner, studioId, recordingId);
+      const timelines = await new TimelineExports(tx).all(owner, studioId, recordingId);
+      if (headOnly || !contents.files.length) return { ...contents, timelines, lease: null };
+      const keys = [...new Set(contents.files.map((file) => file.key))];
+      const [deadline] = await tx.query<{ at: string }>(
+        "SELECT (clock_timestamp() + make_interval(secs => $1))::text AS at", [ZIP_MAX_MS / 1000],
+      );
+      await tx.query(
+        `INSERT INTO zip_download_leases (lease_id, storage_key, expires_at)
+         SELECT $1::text, key, statement_timestamp() + make_interval(secs => $3)
+         FROM unnest($2::text[]) AS key`,
+        [leaseId, keys, ZIP_IDLE_MS / 1000],
+      );
+      return { ...contents, timelines, lease: { keys: keys.length, deadline: deadline!.at } };
+    });
+    return {
+      ...archive,
+      renew: async (idleRemainingMs: number) => {
+        if (!lease) return true;
+        if (idleRemainingMs <= 0) return false;
+        const updated = await this.db.query(
+          `UPDATE zip_download_leases
+           SET expires_at = LEAST($2::timestamptz, statement_timestamp() + make_interval(secs => $3))
+           WHERE lease_id = $1 AND expires_at > clock_timestamp()
+           RETURNING storage_key`,
+          [leaseId, lease.deadline, idleRemainingMs / 1000],
+        );
+        return updated.length === lease.keys;
+      },
+      release: async () => {
+        // An interrupted process or failed release is covered by the expiry.
+        if (lease) await this.db.query("DELETE FROM zip_download_leases WHERE lease_id = $1", [leaseId])
+          .catch((err) => console.error("[zip] could not release download lease:", String(err)));
+      },
+    };
+  }
+
+  private async readZipContents(tx: Queryable, owner: User, studioId: string, recordingId: string) {
+    const [rec] = await tx.query<{
       processing: ProcessingStatus; started_at: number; studio_name: string; number: number | null;
       revision: number; processed_at: Date | null; skipped_tracks: RecordingSummary["skippedTracks"];
       published_guest_video_recipe: PublishedGuestVideoRecipe | null;
@@ -646,12 +694,13 @@ export class ProcessingService {
       `SELECT r.processing, r.started_at, st.name AS studio_name, r.number, r.revision, r.processed_at, r.skipped_tracks,
               r.published_guest_video_recipe FROM recordings r
        JOIN sessions s ON s.id = r.session_id JOIN studios st ON st.id = s.studio_id
-       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL`,
+       WHERE r.id = $1 AND st.id = $2 AND st.owner_id = $3 AND st.deleted_at IS NULL AND r.deleted_at IS NULL
+       FOR SHARE OF r`,
       [recordingId, studioId, owner.accountId],
     );
     if (!rec) throw new ApiError(404, "recording_not_found", "Recording not found");
     if (rec.processing !== "ready") throw new ApiError(409, "not_ready", "This recording hasn't been processed yet");
-    const files = await this.db.query<{
+    const files = await tx.query<{
       file_name: string; bytes: number; storage_key: string; created_at: Date; kind: string; participant_id: string | null;
     }>(
       `SELECT o.file_name, o.bytes, o.storage_key, o.created_at, o.kind, o.participant_id
@@ -663,19 +712,19 @@ export class ProcessingService {
     // Who is in these files, and whose recording isn't: still on its way (the files were made
     // before their upload finished) or unreadable. Someone downloading before a guest comes
     // back gets a zip that says so, and the next set of files has the next revision number.
-    const included = await this.db.query<{ display_name: string }>(
+    const included = await tx.query<{ display_name: string }>(
       `SELECT p.display_name FROM participants p
        WHERE EXISTS (SELECT 1 FROM outputs o WHERE o.recording_id = $1 AND o.participant_id = p.id)
        ORDER BY p.created_at`,
       [recordingId],
     );
-    const waiting = await this.db.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+    const waiting = await tx.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
       `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask' AND t.status <> 'complete'
        ORDER BY p.display_name, t.kind`,
       [recordingId],
     );
-    const gaps = await this.db.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
+    const gaps = await tx.query<{ display_name: string; kind: "audio" | "video" | "screen" }>(
       `SELECT DISTINCT p.display_name, t.kind FROM tracks t JOIN participants p ON p.id = t.participant_id
        WHERE t.recording_id = $1 AND t.kind <> 'mask' AND coalesce(cardinality(t.missing_seqs), 0) > 0
        ORDER BY p.display_name, t.kind`, [recordingId],
@@ -690,7 +739,7 @@ export class ProcessingService {
     const omittedGuests = recipe?.selection?.mode === "combined-first"
       ? (recipe.deferredGuestIds ?? []).filter((id) => !videoIds.has(id))
       : [];
-    const omitted = omittedGuests.length ? await this.db.query<{ display_name: string }>(
+    const omitted = omittedGuests.length ? await tx.query<{ display_name: string }>(
       "SELECT display_name FROM participants WHERE id = ANY($1::text[]) ORDER BY created_at, id",
       [omittedGuests],
     ) : [];
@@ -716,7 +765,7 @@ export class ProcessingService {
       fileName: `${rec.studio_name} - ${started.slice(0, 10)} ${started.slice(11, 13)}.${started.slice(14, 16)} UTC - r${revision}${label}.zip`,
       files: files.map((f) => ({ name: f.file_name, size: f.bytes, key: f.storage_key, lastModified: new Date(f.created_at) })),
       about: { fileName: "About these files.txt", body: about, missing: missing.length > 0 },
-      consent: await this.consentRecord(owner, studioId, recordingId),
+      consent: await this.consentRecord(owner, studioId, recordingId, tx),
     };
   }
 
@@ -797,6 +846,16 @@ export const RECORDING_BYTES = `(
   (SELECT coalesce(sum(c.bytes), 0) FROM chunks c JOIN tracks t ON t.id = c.track_id WHERE t.recording_id = r.id) +
   (SELECT coalesce(sum(o.bytes), 0) FROM outputs o WHERE o.recording_id = r.id)
 )::bigint`;
+
+export async function retireProcessingOutputs(tx: Queryable, recordingId: string, files: ReadonlyArray<{ storage_key: string }>) {
+  if (!files.length) return;
+  await tx.query(
+    `INSERT INTO processing_output_cleanup (storage_key, recording_id)
+     SELECT DISTINCT storage_key, $1::text FROM unnest($2::text[]) AS keys(storage_key)
+     ON CONFLICT (storage_key) DO NOTHING`,
+    [recordingId, files.map((file) => file.storage_key)],
+  );
+}
 
 /**
  * Marks a recording deleted inside `tx` and queues the purge of its files; returns its session.

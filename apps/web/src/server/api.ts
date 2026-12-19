@@ -46,7 +46,8 @@ import {
   verifyEmailBody,
   type SessionState,
 } from "@tapry/shared";
-import { downloadZip } from "client-zip";
+import { downloadZip, predictLength } from "client-zip";
+import { zipDownloadBody } from "./zip-stream";
 import { z } from "zod";
 import type { User } from "./auth";
 import { readWebhook } from "./billing-webhooks";
@@ -514,35 +515,45 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
       return new Response(file.body, { headers: { "content-type": file.contentType, "content-disposition": contentDisposition(file.fileName), "cache-control": "no-store" } });
     }),
     downloadZip: asUser(async (svc, user, req, params) => {
-      const { fileName, files, about, consent } = await svc.processing.zipContents(user, params.studioId!, params.recordingId!);
-      svc.events.capture(user.accountId, "files_downloaded", { what: "zip", files: files.length, missing: about.missing });
-      const storage = svc.storage;
-      const consentBytes = new TextEncoder().encode(consent.body);
-      // Small text files made on the spot: the timeline projects, then the consent record.
-      const made = [
-        ...(await svc.timelines.all(user, params.studioId!, params.recordingId!)).map((t) => ({ name: t.fileName, bytes: new TextEncoder().encode(t.body) })),
-        { name: consent.fileName, bytes: consentBytes },
-      ];
-      // First in the zip: which revision this is, who is in it and whose recording is missing.
-      const aboutBytes = new TextEncoder().encode(about.body);
-      // Opened one at a time, when the zip reaches each file; the consent record goes last.
-      async function* entries() {
-        yield { name: about.fileName, size: aboutBytes.byteLength, lastModified: new Date(), input: aboutBytes };
-        for (const f of files) {
-          yield { name: f.name, size: f.size, lastModified: f.lastModified, input: await storage.openRead(f.key, req.signal) };
+      const stopReads = new AbortController();
+      const started = performance.now();
+      const headOnly = req.method === "HEAD";
+      const signal = AbortSignal.any([req.signal, stopReads.signal]);
+      const { fileName, files, about, consent, timelines, renew, release } = await svc.processing.leaseZip(user, params.studioId!, params.recordingId!, headOnly);
+      try {
+        signal.throwIfAborted();
+        const storage = svc.storage;
+        const encoder = new TextEncoder();
+        const aboutBytes = encoder.encode(about.body);
+        // The revision note goes first, then storage files, timeline projects and the consent record.
+        const made = [...timelines, consent].map((file) => ({ name: file.fileName, bytes: encoder.encode(file.body) }));
+        async function* entries() {
+          yield { name: about.fileName, size: aboutBytes.byteLength, lastModified: new Date(), input: aboutBytes };
+          for (const file of files) {
+            signal.throwIfAborted();
+            const source = await storage.openRead(file.key, signal);
+            // client-zip owns the reader. Abort the pipe to cancel the underlying storage body.
+            const input = source.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal });
+            yield { name: file.name, size: file.size, lastModified: file.lastModified, input };
+          }
+          for (const file of made) yield { name: file.name, size: file.bytes.byteLength, lastModified: new Date(), input: file.bytes };
         }
-        for (const m of made) yield { name: m.name, size: m.bytes.byteLength, lastModified: new Date(), input: m.bytes };
-      }
-      const metadata = [{ name: about.fileName, size: aboutBytes.byteLength }, ...files.map((f) => ({ name: f.name, size: f.size })), ...made.map((m) => ({ name: m.name, size: m.bytes.byteLength }))];
-      const zip = downloadZip(entries(), { metadata });
-      return new Response(zip.body, {
-        headers: {
+        const metadata = [{ name: about.fileName, size: aboutBytes.byteLength }, ...files.map((f) => ({ name: f.name, size: f.size })), ...made.map((m) => ({ name: m.name, size: m.bytes.byteLength }))];
+        const headers = {
           "content-type": "application/zip",
-          "content-length": zip.headers.get("content-length")!,
+          "content-length": String(predictLength(metadata)),
           "content-disposition": contentDisposition(fileName),
           "cache-control": "no-store",
-        },
-      });
+        };
+        if (headOnly) return new Response(null, { headers });
+        svc.events.capture(user.accountId, "files_downloaded", { what: "zip", files: files.length, missing: about.missing });
+        const zip = downloadZip(entries());
+        return new Response(zipDownloadBody(zip.body!, signal, stopReads, release, renew, started), { headers });
+      } catch (err) {
+        stopReads.abort(err);
+        await release();
+        throw err;
+      }
     }, { log: "Downloaded all files of a recording" }),
 
     // ── Guests ─────────────────────────────────────────────────────────────────

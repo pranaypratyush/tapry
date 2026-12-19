@@ -10,7 +10,7 @@
 //   Timeline.rpp     REAPER project (sound only: each person's audio on its own track)
 import { ffmpegFrameRate, studioSettings, type FrameRate } from "@tapry/shared";
 import type { User } from "./auth";
-import type { Db } from "./db";
+import type { Queryable } from "./db";
 import { ApiError } from "./errors";
 
 export interface TimelineFile {
@@ -252,7 +252,7 @@ const MAKE: Record<TimelineFormat, (t: TimelineInput) => string> = { otio: toOti
 const personOf = (fileName: string) => fileName.replace(/ - (audio|video|screen)\.\w+$/, "");
 
 export class TimelineExports {
-  constructor(private db: Db) {}
+  constructor(private db: Queryable) {}
 
   /** What goes on a recording's timeline: its per-person files and its markers. */
   async input(user: User, studioId: string, recordingId: string): Promise<TimelineInput> {

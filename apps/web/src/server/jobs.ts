@@ -46,7 +46,7 @@ import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
 import { NOTES_ERROR_TEXT, NOTES_FILE, NOTES_MAX_CHARS, NotesError, notesModelFor, notesModels, queueNotes, type NotesConfig, type NotesModel } from "./notes";
-import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type PublishedGuestVideoRecipe, type QueuedExportRecipe, type RecordingProgress } from "./processing";
+import { deleteRecordingIn, retireProcessingOutputs, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type PublishedGuestVideoRecipe, type QueuedExportRecipe, type RecordingProgress } from "./processing";
 import { sendDueRecaps, sweepRecaps, type RecapMail } from "./recap";
 import { probeStorage } from "./storage-probe";
 import { APP_VERSION, freeBytes, gatherWorkerInfo, type WorkerInfo } from "./worker-info";
@@ -996,7 +996,10 @@ export class JobRunner {
       return tx.query<{ storage_key: string; recording_id: string; expired: boolean }>(
         `UPDATE deferred_guest_video_cleanup SET run_after = now() + interval '1 hour'
          WHERE storage_key IN (
-           SELECT storage_key FROM deferred_guest_video_cleanup WHERE run_after <= now()
+           SELECT c.storage_key FROM deferred_guest_video_cleanup c WHERE c.run_after <= now()
+           AND NOT EXISTS (
+             SELECT 1 FROM zip_download_leases z WHERE z.storage_key = c.storage_key AND z.expires_at > now()
+           )
            ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED
          ) RETURNING storage_key, recording_id, retired_at + interval '24 hours' <= now() AS expired`,
       );
@@ -1009,7 +1012,13 @@ export class JobRunner {
     for (const { storage_key: key, recording_id: recordingId, expired } of stages) {
       if (signal.aborted) break;
       try {
-        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [recordingId, key]);
+        const [refs] = await this.db.query<{ published: boolean; leased: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2) AS published,
+                  EXISTS (SELECT 1 FROM zip_download_leases WHERE storage_key = $2 AND expires_at > now()) AS leased`,
+          [recordingId, key],
+        );
+        const { published, leased } = refs!;
+        if (!published && leased) continue;
         if (!published) {
           signal.throwIfAborted();
           const object = await Promise.race([this.storage.head(key, signal), aborted]);
@@ -1229,6 +1238,12 @@ export class JobRunner {
   }
 
   private async sweepProcessingOutputs() {
+    await this.db.query(
+      `DELETE FROM zip_download_leases WHERE (lease_id, storage_key) IN (
+         SELECT lease_id, storage_key FROM zip_download_leases
+         WHERE expires_at <= now() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED
+       )`,
+    );
     // A live claim owns its stage keys until the publication transaction removes them.
     // Queued retries keep their staged keys until the retry's backoff has elapsed.
     const batch = await this.db.query<{ storage_key: string; forget: boolean }>(
@@ -1240,6 +1255,9 @@ export class JobRunner {
            SELECT 1 FROM jobs j WHERE j.id = c.job_id
              AND ((j.status = 'running' AND j.run_after = c.claimed_at)
                   OR (j.status = 'queued' AND j.run_after > now()))
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM zip_download_leases z WHERE z.storage_key = c.storage_key AND z.expires_at > now()
          )
          ORDER BY c.run_after, c.storage_key LIMIT 50 FOR UPDATE OF c SKIP LOCKED
        )
@@ -1253,7 +1271,13 @@ export class JobRunner {
       try {
         // Storage keys identify objects globally. The cleanup row's recording
         // is provenance, and any published reference protects the object.
-        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE storage_key = $1 LIMIT 1", [key]);
+        const [refs] = await this.db.query<{ published: boolean; leased: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM outputs WHERE storage_key = $1) AS published,
+                  EXISTS (SELECT 1 FROM zip_download_leases WHERE storage_key = $1 AND expires_at > now()) AS leased`,
+          [key],
+        );
+        const { published, leased } = refs!;
+        if (!published && leased) continue;
         if (!published) {
           signal.throwIfAborted();
           await Promise.race([this.storage.delete([key], signal), aborted]);
@@ -1336,14 +1360,7 @@ export class JobRunner {
         "DELETE FROM processing_output_cleanup WHERE job_id = $1 AND claimed_at = $2::timestamptz",
         [job.id, job.claimedAt],
       );
-      if (old.length) {
-        await tx.query(
-          `INSERT INTO processing_output_cleanup (storage_key, recording_id)
-           SELECT DISTINCT storage_key, $1::text FROM unnest($2::text[]) AS keys(storage_key)
-           ON CONFLICT (storage_key) DO NOTHING`,
-          [rec.id, old.map((o) => o.storage_key)],
-        );
-      }
+      await retireProcessingOutputs(tx, rec.id, old);
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       const [published] = await tx.query<{ revision: number }>(
         // The old notes went with the old files; new ones follow the new transcript.
@@ -1478,7 +1495,7 @@ export class JobRunner {
       uploaded.push({ id, key, bytes, kind: "transcript" as const, fileName: f.name, contentType: f.type, durationMs: null });
     }
     throwIfCancelled();
-    const replaced = await this.db.transaction(async (tx) => {
+    await this.db.transaction(async (tx) => {
       // The files were redone while this ran: this transcript is of the old audio, so go again.
       const stale = (await processedAt(tx, "FOR UPDATE")) !== audioFrom;
       throwIfCancelled();
@@ -1486,6 +1503,7 @@ export class JobRunner {
         "DELETE FROM outputs WHERE recording_id = $1 AND kind = 'transcript' RETURNING storage_key",
         [rec.id],
       );
+      await retireProcessingOutputs(tx, rec.id, old);
       for (const o of uploaded) await insertOutput(tx, rec.id, o);
       await tx.query("UPDATE recordings SET transcript = 'ready', transcribed_at = now(), progress = NULL WHERE id = $1", [rec.id]);
       await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
@@ -1503,9 +1521,7 @@ export class JobRunner {
         this.kicked = true;
       }
       throwIfCancelled();
-      return old.map((o) => o.storage_key);
     });
-    await this.removeReplaced(replaced);
   }
 
   private async lockClipClaim(tx: Queryable, job: JobRow) {
@@ -1631,7 +1647,7 @@ export class JobRunner {
             throwIfCancelled();
             return "kept";
           });
-          if (publication !== "kept") await this.removeReplaced([key]);
+          if (publication !== "kept") await this.discardOutput(key);
           if (publication === "lost") return;
         } catch (err) {
           if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
@@ -1745,7 +1761,7 @@ export class JobRunner {
       throwIfCancelled();
       const bytes = await this.storage.uploadFrom(key, path, type, currentCancelSignal());
       throwIfCancelled();
-      const replaced = await this.db.transaction(async (tx) => {
+      const published = await this.db.transaction(async (tx) => {
         const [now] = await tx.query<{ transcript: string; transcribed_at: string | null; deleted: boolean }>(
           "SELECT transcript, transcribed_at::text AS transcribed_at, deleted_at IS NOT NULL AS deleted FROM recordings WHERE id = $1 FOR UPDATE",
           [rec.id],
@@ -1754,16 +1770,17 @@ export class JobRunner {
         // Deleted, or its transcript was redone meanwhile: these notes are of something that is gone.
         if (!now || now.deleted || now.transcript !== "ready" || now.transcribed_at !== rec.transcribed_at) {
           await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
-          return [key];
+          return false;
         }
         const old = await tx.query<{ storage_key: string }>("DELETE FROM outputs WHERE recording_id = $1 AND kind = 'notes' RETURNING storage_key", [rec.id]);
+        await retireProcessingOutputs(tx, rec.id, old);
         await insertOutput(tx, rec.id, { id, key, bytes, kind: "notes", fileName: NOTES_FILE, contentType: type, durationMs: null });
         await tx.query("UPDATE recordings SET notes = 'ready', notes_error = NULL WHERE id = $1", [rec.id]);
         await tx.query("UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1", [job.id]);
         throwIfCancelled();
-        return old.map((o) => o.storage_key);
+        return true;
       });
-      await this.removeReplaced(replaced);
+      if (!published) await this.discardOutput(key);
       console.log(`[worker] notes_recording ${job.id} for ${rec.id} done in ${((Date.now() - started) / 1000).toFixed(1)} s (${model.where} model)`);
     } catch (err) {
       if (this.shuttingDown) return;
@@ -1792,10 +1809,8 @@ export class JobRunner {
     this.opts.onChange?.(rec.session_id);
   }
 
-  /** Files of an earlier run, no longer listed anywhere. Best effort: the job itself succeeded. */
-  private async removeReplaced(keys: string[]) {
-    if (keys.length === 0) return;
-    await this.storage.delete(keys).catch((err) => console.error("[worker] could not remove replaced files:", String(err)));
+  private async discardOutput(key: string) {
+    await this.storage.delete([key]).catch((err) => console.error("[worker] could not remove unpublished file:", String(err)));
   }
 
   private async readRenderInputs(
