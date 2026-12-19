@@ -15,6 +15,9 @@ export interface WhisperOptions {
   /** "auto" (default) detects per speaker. */
   language?: string;
   threads?: number;
+  /** Processed audio duration. Missing legacy durations get a finite fallback budget. */
+  durationMs?: number | null;
+  /** Override both per-process deadlines in milliseconds. */
   timeoutMs?: number;
 }
 
@@ -30,14 +33,32 @@ export interface SpeakerTranscript {
   segments: Segment[];
 }
 
+const UNKNOWN_AUDIO_DURATION_MS = 2 * 60 * 60_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function transcriptionDeadlines(opts: WhisperOptions) {
+  const override = opts.timeoutMs;
+  if (override !== undefined && Number.isInteger(override) && override > 0 && override <= MAX_TIMER_MS) {
+    return { conversion: override, inference: override };
+  }
+  const supplied = opts.durationMs;
+  const duration = supplied != null && Number.isFinite(supplied) && supplied > 0 ? supplied : UNKNOWN_AUDIO_DURATION_MS;
+  // Allow for model startup and CPU-only inference on slow hosts.
+  return {
+    conversion: Math.min(MAX_TIMER_MS, Math.ceil(2 * 60_000 + duration)),
+    inference: Math.min(MAX_TIMER_MS, Math.ceil(5 * 60_000 + 8 * duration)),
+  };
+}
+
 /** Transcribe one person's audio (any format ffmpeg reads). */
 export async function transcribeAudio(audioPath: string, opts: WhisperOptions): Promise<{ language: string | null; segments: Segment[] }> {
+  const deadlines = transcriptionDeadlines(opts);
   const work = await makeTemporaryDirectory("whisper");
   try {
     // whisper.cpp wants 16 kHz mono PCM.
     const wav16 = join(work, "in.wav");
     await run(opts.ffmpeg, ["-y", "-hide_banner", "-nostdin", "-i", audioPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16], {
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: deadlines.conversion,
     });
     const outBase = join(work, "out");
     await run(
@@ -52,7 +73,7 @@ export async function transcribeAudio(audioPath: string, opts: WhisperOptions): 
         "--suppress-nst", // drop non-speech tokens like [MUSIC]
         ...(opts.vadModel ? ["--vad", "-vm", opts.vadModel] : []),
       ],
-      { timeoutMs: opts.timeoutMs },
+      { timeoutMs: deadlines.inference },
     );
     const json = JSON.parse(await readFile(`${outBase}.json`, "utf8")) as WhisperJson;
     const segments = (json.transcription ?? [])
