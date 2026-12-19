@@ -67,8 +67,20 @@ async function withDatabase<T>(body: (fixture: {
       });
     } finally {
       const closed = await Promise.allSettled(pools.map((db) => db.close()));
-      await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
-      for (const result of closed) if (result.status === "rejected") throw result.reason;
+      try {
+        for (const result of closed) if (result.status === "rejected") throw result.reason;
+        // The pool can finish closing before PostgreSQL processes its clients' disconnects.
+        await expect.poll(async () => {
+          const { rows: [row] } = await admin.query<{ connected: boolean }>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = $1) AS connected", [name],
+          );
+          return row!.connected;
+        }, { timeout: 4000, interval: 10 }).toBe(false);
+        await admin.query(`DROP DATABASE "${name}"`);
+      } catch (error) {
+        await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+        throw error;
+      }
     }
   } finally {
     await admin.end();
@@ -209,19 +221,21 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
     await seedPublication(db, storage, "rec");
     const pids = await Promise.all(clients.map((client) => client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")));
     expect(new Set(pids.map(([row]) => row!.pid)).size).toBe(8);
-    const gate = holdAfter(db, (sql) => sql.includes("INSERT INTO deferred_guest_video_work"));
-    const first = enqueue(db, storage, "rec");
-    const pending = [first, ...clients.slice(1).map((client) => enqueue(client, storage, "rec"))];
+    // Any backend can insert first. Keep that transaction open while a peer waits on its lock.
+    const gates = clients.map((client) => holdAfter(client, (sql) => sql.includes("INSERT INTO deferred_guest_video_work")));
+    const pending = clients.map((client) => enqueue(client, storage, "rec"));
     const settled = Promise.allSettled(pending);
     try {
-      await waitForBlocked(clients[1]!, await beforeEnd(gate.held, first, "first enqueue"));
+      const holder = await beforeEnd(Promise.race(gates.map((gate) => gate.held)), Promise.race(pending), "enqueue");
+      await waitForBlocked(db, holder);
     } finally {
-      gate.release();
+      for (const gate of gates) gate.release();
       await settled;
     }
     const results = await Promise.all(pending);
     expect(results).toEqual(Array.from({ length: 8 }, () => ({ expected_revision: 1, guest_id: guestId, recipe, state: "queued" })));
-    expect(await work(db, "rec")).toEqual([{ state: "queued", attempts: 0 }]);
+    const queued = await work(db, "rec");
+    expect(queued, `expected one queued deferred video job, found ${queued.length}`).toEqual([{ state: "queued", attempts: 0 }]);
   }), 45000);
 
   it("keeps originals when enqueue holds the lock before the purge recheck", () => withDatabase(async ({ open, storage }) => {
