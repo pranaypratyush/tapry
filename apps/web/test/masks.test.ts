@@ -194,6 +194,29 @@ describe("mask tracks", () => {
       expect((await processJobs()).filter((j) => j.status === "queued")).toEqual([{ status: "queued", waiting: false }]);
     });
 
+    it("requeues a published recording when a late chunk repairs an interrupted mask", async () => {
+      await upload("video", bytes(100), { filters: BLUR });
+      const mask = await upload("mask", bytes(100), { complete: false });
+      const chunk = `/sessions/${t.sessionId}/tracks/${mask}/chunks/1`;
+      const data = bytes(120);
+      const meta = { bytes: data.length, sha256: sha256(data) };
+      const signed = await t.call(`${chunk}/upload-url`, { ...meta, mimeType: VIDEO });
+      expect(signed.status).toBe(200);
+      const recovered = await t.call(`/sessions/${t.sessionId}/tracks/${mask}/complete`, {
+        stoppedAt: t.now(), lastSeq: 1, interrupted: true,
+      });
+      expect(recovered.body).toMatchObject({ status: "interrupted", missingSeqs: [1] });
+      await stop();
+      await t.db.query("UPDATE jobs SET status = 'done', finished_at = now() WHERE recording_id = $1", [t.recordingId]);
+      await t.db.query("UPDATE recordings SET processing = 'ready' WHERE id = $1", [t.recordingId]);
+
+      storage.put(chunkStorageKey(t.sessionId, mask, 1), data);
+      const committed = await t.call(`${chunk}/commit`, { ...meta, startTs: t.now(), endTs: t.now() + 1 });
+      expect(committed.status).toBe(200);
+      expect(await t.db.query("SELECT missing_seqs FROM tracks WHERE id = $1", [mask])).toEqual([{ missing_seqs: [] }]);
+      expect((await summary()).processing).toBe("queued");
+    });
+
     it("asks a running job to go again when the mask lands meanwhile", async () => {
       await upload("video", bytes(100), { filters: BLUR });
       const mask = await upload("mask", bytes(100), { complete: false });
@@ -264,12 +287,12 @@ describe("mask tracks", () => {
     });
 
     const runner = () => new JobRunner(t.db, storage, { ffmpeg, ffprobe });
-    /** Fine detail (mean edge strength) in one half of a stored video, one second in. */
-    async function videoDetail(fileName: string, side: "left" | "right" = "right") {
+    /** Fine detail (mean edge strength) in one half of a stored video. */
+    async function videoDetail(fileName: string, side: "left" | "right" = "right", at = 1) {
       const [row] = await t.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE recording_id = $1 AND file_name = $2", [t.recordingId, fileName]);
       const file = join(dir, `${Math.random().toString(36).slice(2)}.mp4`);
       writeFileSync(file, storage.objects.get(row!.storage_key)!.data);
-      const out = execFileSync(ffmpeg, ["-v", "error", "-ss", "1", "-i", file, "-frames:v", "1",
+      const out = execFileSync(ffmpeg, ["-v", "error", "-ss", String(at), "-i", file, "-frames:v", "1",
         "-vf", `crop=iw/2-80:ih:${side === "left" ? "0" : "iw/2+80"}:0,sobel,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-`, "-f", "null", "-"]).toString();
       return Number.parseFloat(out.match(/YAVG=([\d.]+)/)![1]!);
     }
@@ -322,6 +345,33 @@ describe("mask tracks", () => {
       await runner().drain();
       expect(await summary()).toMatchObject({ processing: "ready", filtersFailed: [] });
       expect(await videoDetail("Guest - video.mp4")).toBeLessThan(3);
+    }, RENDER_TIMEOUT);
+
+    it("uses a contiguous interrupted mask prefix and blurs the uncovered tail", async () => {
+      const prefix = join(dir, "interrupted-mask.webm");
+      execFileSync(ffmpeg, ["-y", "-loglevel", "error", "-i", join(dir, "mask.webm"), "-t", "0.45", "-c", "copy", prefix]);
+      await upload("video", cam, { filters: BLUR });
+      await upload("video", cam, { token: t.host.token });
+      const trackId = await upload("mask", readFileSync(prefix), { complete: false });
+      const recovered = await t.call(`/sessions/${t.sessionId}/tracks/${trackId}/complete`, {
+        stoppedAt: t.now(), lastSeq: null, interrupted: true,
+      });
+      expect(recovered.body).toMatchObject({ status: "interrupted", lastSeq: 0, missingSeqs: [] });
+      t.tick(2000);
+      await stop();
+      await runner().drain();
+
+      expect(await summary()).toMatchObject({ processing: "ready", skippedTracks: [] });
+      const kept = async (side: "left" | "right", at: number) => {
+        const reference = await videoDetail("Host - video.mp4", side, at);
+        expect(reference).toBeGreaterThan(10);
+        return (await videoDetail("Guest - video.mp4", side, at)) / reference;
+      };
+      expect(await kept("left", 1.7)).toBeLessThan(0.25);
+      expect(await kept("right", 1.7)).toBeLessThan(0.25);
+      expect(await kept("left", 0.2)).toBeGreaterThan(0.8);
+      expect(await kept("right", 0.2)).toBeLessThan(0.25);
+      expect((await summary()).filtersFailed).toEqual([]);
     }, RENDER_TIMEOUT);
 
     it.each(["reported", "sequence"])("blurs the whole camera with a missing mask chunk (%s) and reports an unreadable mask", async (evidence) => {

@@ -1673,12 +1673,12 @@ export class JobRunner {
        ORDER BY p.created_at, t.kind`,
       params,
     );
-    // A finalized mask with missing chunks is still evidence that the camera needs blur.
-    const masks = await tx.query<{ id: string; participant_id: string; started_at: number; last_seq: number | null; missing_count: number }>(
-      `SELECT t.id, t.participant_id, t.started_at, t.last_seq, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count
+    // A recovered mask can still cover its readable prefix.
+    const masks = await tx.query<{ id: string; participant_id: string; started_at: number; status: "complete" | "interrupted"; last_seq: number | null; missing_count: number }>(
+      `SELECT t.id, t.participant_id, t.started_at, t.status, t.last_seq, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count
        FROM tracks t
        WHERE t.recording_id = $1 AND t.kind = 'mask'
-         AND (t.status = 'complete' OR (t.status = 'interrupted' AND cardinality(t.missing_seqs) > 0))
+         AND t.status IN ('complete', 'interrupted')
          AND ($2::text IS NULL OR t.participant_id = $2)
          AND (t.last_seq >= 0 OR cardinality(t.missing_seqs) > 0 OR EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id))`,
       params.slice(0, 2),
@@ -1773,7 +1773,7 @@ export class JobRunner {
       } else if (parts.length) {
         try {
           const { rawPath } = await collect(mask.id);
-          result = { rawPath, offsetMs: mask.started_at - rec.started_at };
+          result = { rawPath, offsetMs: mask.started_at - rec.started_at, interrupted: mask.status === "interrupted" };
         } catch (err) {
           throwIfCancelled();
           console.error(`[worker] could not fetch a mask of ${rec.id}:`, String(err).slice(0, 300));
