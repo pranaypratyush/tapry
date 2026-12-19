@@ -683,4 +683,14 @@ CREATE INDEX processing_output_cleanup_due ON processing_output_cleanup (run_aft
 CREATE INDEX processing_output_cleanup_claim ON processing_output_cleanup (job_id, claimed_at);
 CREATE INDEX outputs_storage_key_idx ON outputs (storage_key);
 `,
+  `
+CREATE TABLE zip_download_leases (
+  lease_id text NOT NULL,
+  storage_key text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  PRIMARY KEY (lease_id, storage_key)
+);
+CREATE INDEX zip_download_leases_key ON zip_download_leases (storage_key, expires_at);
+CREATE INDEX zip_download_leases_expiry ON zip_download_leases (expires_at);
+`,
 ];
