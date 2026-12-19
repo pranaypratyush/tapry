@@ -27,6 +27,15 @@ describe("transcription configuration", () => {
     });
   });
 
+  it("allows 150 seconds for a cold HTTP ASR request by default", () => {
+    const worker = loadConfig({
+      ...base,
+      TRANSCRIBE_BACKEND: "http",
+      TRANSCRIBE_URL: "http://127.0.0.1:18580/v1/audio/transcriptions",
+    }).worker;
+    expect(worker.httpAsr?.requestTimeoutMs).toBe(150_000);
+  });
+
   it.each([undefined, "http://192.0.2.2/transcribe"])("rejects HTTP config with URL %s", (url) => {
     expect(() => loadConfig({ ...base, TRANSCRIBE_BACKEND: "http", TRANSCRIBE_URL: url })).toThrow(/TRANSCRIBE_URL/);
   });

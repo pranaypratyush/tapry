@@ -668,4 +668,19 @@ CREATE INDEX deferred_guest_video_cleanup_due ON deferred_guest_video_cleanup (r
   `ALTER TABLE recordings ADD COLUMN queued_export_recipe jsonb;`,
   `ALTER TABLE deferred_guest_video_work DROP CONSTRAINT deferred_guest_video_work_state_check,
     ADD CHECK (state IN ('queued', 'running', 'done', 'failed', 'stale', 'cancelled'));`,
+  `
+-- Durable ownership for ordinary processing uploads and superseded export keys.
+CREATE TABLE processing_output_cleanup (
+  storage_key text PRIMARY KEY,
+  recording_id text NOT NULL,
+  job_id text,
+  claimed_at timestamptz,
+  retired_at timestamptz,
+  run_after timestamptz NOT NULL DEFAULT now(),
+  CHECK ((job_id IS NULL) = (claimed_at IS NULL))
+);
+CREATE INDEX processing_output_cleanup_due ON processing_output_cleanup (run_after, storage_key);
+CREATE INDEX processing_output_cleanup_claim ON processing_output_cleanup (job_id, claimed_at);
+CREATE INDEX outputs_storage_key_idx ON outputs (storage_key);
+`,
 ];

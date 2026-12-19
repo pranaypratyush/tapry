@@ -894,6 +894,10 @@ function errorResponse(err: unknown) {
   if (isZodError(err)) {
     return json(400, { error: "invalid_body", issues: err.issues.map((i) => ({ path: i.path, message: i.message })) });
   }
+  if (typeof err === "object" && err !== null && "code" in err && err.code === "57014") {
+    console.warn("[api] PostgreSQL cancelled a statement");
+    return json(503, { error: "database_query_cancelled", message: "The database cancelled the request. Try again." });
+  }
   // Metadata only — never request bodies or media.
   console.error("[api] unhandled error", err);
   return json(500, { error: "internal", message: "Internal server error" });

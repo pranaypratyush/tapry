@@ -155,7 +155,7 @@ The worker sends multipart `file` (16 kHz mono PCM WAV), `model` (`TRANSCRIBE_MO
 default `qwen3-asr`), and an optional `language` field. Set `TRANSCRIBE_LANGUAGE=hi` or
 `en` to send `Hindi` or `English` to the engine. `auto` (default) omits the hint. For the benchmark sidecar at
 `/transcribe`, the same field takes `auto`, `hi`, or `en` directly. `TRANSCRIBE_TIMEOUT_MS`
-bounds each attempt (default 120,000 ms). Transient connection errors, HTTP 429 and server
+bounds each attempt (default 150,000 ms). Transient connection errors, HTTP 429 and server
 errors get up to two retries. A timed-out request is left to the job retry policy.
 
 The [audio.cpp details endpoint](https://github.com/0xShug0/audio.cpp/blob/v0.9.8/app/server/api.md#post-v1audiotranscriptionsdetails)
@@ -229,6 +229,11 @@ endpoint), `S3_PUBLIC_ENDPOINT` (remove it if it's the same), `S3_REGION`, `S3_B
 keys. Your provider must accept presigned `PUT`s with a signed `x-amz-checksum-sha256` header;
 check with `pnpm --filter @tapry/web test:s3` pointed at it (`S3_E2E_*` variables).
 The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
+
+For backends that support it, enable a bucket lifecycle rule to abort incomplete multipart
+uploads. A worker crash can leave uploaded parts behind before the provider assembles the object.
+Set the age threshold above the longest upload the deployment expects to complete.
+[AWS incomplete multipart lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
 
 ## Operating
 
@@ -333,6 +338,8 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   worker and web and switch back to the older image. Keep the database in place, including all
   `schema_migrations` rows, the new tables and columns, and the widened constraint. Start web
   first, then worker and caddy after web is healthy.
+  If the older worker predates processing output reclamation, cleanup of entries in
+  `processing_output_cleanup` pauses until a newer worker returns. Keep the table and its entries.
   If the older release predates deferred guest video, skip the reset below. It ignores deferred
   work, pauses its storage cleanup until a newer worker returns, and may show a negative count of
   unapplied migrations on the admin Health page. Restarting does not clear that count. Before later

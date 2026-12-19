@@ -5,23 +5,28 @@ import { loopbackAsrUrl, transcribePcm } from "./http-asr.js";
 import { run } from "./ffmpeg.js";
 import { zipStored } from "./zip.js";
 
-export interface WhisperOptions {
+interface TranscriptionInput {
+  ffmpeg: string;
+  /** Processed audio duration. Missing legacy durations get a finite fallback budget. */
+  durationMs?: number | null;
+}
+
+export interface WhisperOptions extends TranscriptionInput {
   /** whisper.cpp's `whisper-cli`. */
   whisper: string;
   /** ggml model file, e.g. ggml-base.bin (multilingual). */
   model: string;
   /** Silero VAD model for whisper.cpp. Strongly recommended: stops Whisper inventing text in silence. */
   vadModel?: string;
-  ffmpeg: string;
   /** "auto" (default) detects per speaker. */
   language?: string;
   threads?: number;
+  /** Override both per-process deadlines in milliseconds. */
   timeoutMs?: number;
 }
 
-export interface HttpAsrOptions {
+export interface HttpAsrOptions extends TranscriptionInput {
   backend: "http";
-  ffmpeg: string;
   url: string;
   /** Registered model ID in the HTTP engine. */
   model?: string;
@@ -41,6 +46,23 @@ export interface SpeakerTranscript {
   segments: Segment[];
 }
 
+const UNKNOWN_AUDIO_DURATION_MS = 2 * 60 * 60_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function transcriptionDeadlines(opts: WhisperOptions | HttpAsrOptions) {
+  const override = "backend" in opts ? undefined : opts.timeoutMs;
+  if (override !== undefined && Number.isInteger(override) && override > 0 && override <= MAX_TIMER_MS) {
+    return { conversion: override, inference: override };
+  }
+  const supplied = opts.durationMs;
+  const duration = supplied != null && Number.isFinite(supplied) && supplied > 0 ? supplied : UNKNOWN_AUDIO_DURATION_MS;
+  // Allow for model startup and CPU-only inference on slow hosts.
+  return {
+    conversion: Math.min(MAX_TIMER_MS, Math.ceil(2 * 60_000 + duration)),
+    inference: Math.min(MAX_TIMER_MS, Math.ceil(5 * 60_000 + 8 * duration)),
+  };
+}
+
 /** Transcribe one person's audio (any format ffmpeg reads). */
 export async function transcribeAudio(audioPath: string, opts: WhisperOptions | HttpAsrOptions): Promise<{
   language: string | null;
@@ -48,6 +70,7 @@ export async function transcribeAudio(audioPath: string, opts: WhisperOptions | 
   timing?: "engine" | "approximate";
 }> {
   const http = "backend" in opts;
+  const deadlines = transcriptionDeadlines(opts);
   const url = http ? loopbackAsrUrl(opts.url) : null;
   const work = await makeTemporaryDirectory(http ? "asr" : "whisper");
   try {
@@ -56,7 +79,7 @@ export async function transcribeAudio(audioPath: string, opts: WhisperOptions | 
     await run(opts.ffmpeg, [
       "-y", "-hide_banner", "-nostdin", "-i", audioPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
       ...(http ? ["-f", "s16le"] : []), audio16,
-    ], { timeoutMs: http ? undefined : opts.timeoutMs });
+    ], { timeoutMs: deadlines.conversion });
     if (http) return await transcribePcm(audio16, url!, opts);
     const outBase = join(work, "out");
     await run(
@@ -71,7 +94,7 @@ export async function transcribeAudio(audioPath: string, opts: WhisperOptions | 
         "--suppress-nst", // drop non-speech tokens like [MUSIC]
         ...(opts.vadModel ? ["--vad", "-vm", opts.vadModel] : []),
       ],
-      { timeoutMs: opts.timeoutMs },
+      { timeoutMs: deadlines.inference },
     );
     const json = JSON.parse(await readFile(`${outBase}.json`, "utf8")) as WhisperJson;
     const segments = (json.transcription ?? [])
