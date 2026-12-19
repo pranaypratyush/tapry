@@ -645,6 +645,13 @@ describe.skipIf(!hasMedia)("direct composition with ffmpeg", () => {
     expect.soft(command![command!.indexOf("-filter_complex") + 1]).toContain(tileGraph);
     const combined = outputs.at(-1)!;
     expect(combined.kind).toBe("combined");
+    const combinedIndex = command!.indexOf(combined.path);
+    const previousOutputIndex = command!.indexOf(outputs.at(-2)!.path);
+    expect(previousOutputIndex).toBeGreaterThan(-1);
+    expect(combinedIndex).toBeGreaterThan(previousOutputIndex);
+    const combinedArgs = command!.slice(previousOutputIndex + 1, combinedIndex);
+    expect(combinedArgs.flatMap((arg, i) => arg === "-c:a" || arg === "-aac_coder" ? combinedArgs.slice(i, i + 2) : []))
+      .toEqual(["-c:a", "aac", "-aac_coder", "fast"]);
     expect(inspect(combined.path)).toMatchObject({ duration: 1.5, size: [1920, 1080], frames: [36, expect.any(Number)] });
     if (count === 3) {
       expect(measurements(["-i", combined.path, "-frames:v", "1", "-vf",

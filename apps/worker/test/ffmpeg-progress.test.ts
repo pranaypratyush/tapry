@@ -31,13 +31,9 @@ if (trailer) {
     writeSync(fd, Buffer.from("mdat"), 0, 4, 1024 ** 2 * writes);
     if (trailer !== "trailer-active" && writes === 15) {
       clearInterval(rewrite);
-      if (trailer === "trailer-freezes") {
-        setInterval(() => {}, 100);
-      } else {
-        writeSync(fd, Buffer.from("moov"), 0, 4, 0);
-        closeSync(fd);
-        writeSync(2, "out_time_us=1000000\\nprogress=end\\n");
-      }
+      writeSync(fd, Buffer.from("moov"), 0, 4, 0);
+      closeSync(fd);
+      writeSync(2, "out_time_us=1000000\\nprogress=end\\n");
     }
   }, 100);
   return;
@@ -93,20 +89,6 @@ const timer = setInterval(() => {
       const header = Buffer.alloc(4);
       await file.read(header, 0, header.length, 0);
       expect(header.toString()).toBe("moov");
-    } finally {
-      await file.close();
-    }
-  });
-
-  it("kills a faststart trailer when the rewrite stops making progress", async () => {
-    const out = join(dir, "frozen.mp4");
-    await expect(runVideo(bin, ["trailer-freezes", "-movflags", "+faststart", out], "libx264", deadlineMs))
-      .rejects.toThrow(/output time did not advance for 600 ms/);
-    const file = await open(out);
-    try {
-      const block = Buffer.alloc(4);
-      await file.read(block, 0, block.length, 15 * 1024 ** 2);
-      expect(block.toString()).toBe("mdat");
     } finally {
       await file.close();
     }

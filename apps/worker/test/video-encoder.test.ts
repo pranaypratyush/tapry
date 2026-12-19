@@ -109,7 +109,10 @@ process.exit(result.status ?? 1);
       ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "4000000", "-bufsize", "8000000"],
       ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"],
     ]);
-    expect(audioEncoderArgs(encoded[0]!)).toEqual(["-c:a", "aac", "-aac_coder", "fast"]);
+    expect(encoded.map(audioEncoderArgs)).toEqual([
+      ["-c:a", "aac", "-aac_coder", "fast"],
+      ["-c:a", "aac", "-aac_coder", "fast"],
+    ]);
     await expectPlayableVideo(outputs[2]!.path);
   });
 
@@ -149,9 +152,10 @@ process.exit(result.status ?? 1);
     expect(outputFiles.map((args) => [args[args.indexOf("-c:v") + 1], args.at(-1)?.split("/").at(-1)])).toEqual([
       ["libx264", "camera.part.mp4"], ["libx264", "camera-rejoin.part.mp4"], ["h264_nvenc", "camera.mp4"], ["h264_nvenc", "combined.mp4"],
     ]);
-    expect(outputFiles.slice(0, 3).map(audioEncoderArgs)).toEqual([
+    expect(outputFiles.map(audioEncoderArgs)).toEqual([
       ["-c:a", "pcm_s16le"],
       ["-c:a", "pcm_s16le"],
+      ["-c:a", "aac", "-aac_coder", "fast"],
       ["-c:a", "aac", "-aac_coder", "fast"],
     ]);
     expect(outputFiles[2]).toEqual(expect.arrayContaining(["-cq", "20", "-rc", "vbr", "-maxrate", "4000000"]));

@@ -132,9 +132,11 @@ worker retries the combined MP4 with software decoding and the same encoder. Hos
 can opt in with `VIDEO_HWACCEL=cuda` when `VIDEO_ENCODER=h264_nvenc`.
 
 After the first positive output timestamp, video renders and clip exports fail the FFmpeg
-command if that timestamp stops advancing for five minutes. Set `FFMPEG_PROGRESS_TIMEOUT_MS`
-in the worker's environment to change this interval. The command's overall deadline also
-covers seeking and filter startup before the first output.
+command if that timestamp stops advancing for five minutes. During MP4 faststart finalization,
+recent writes to any faststart output on local scratch storage renew that interval. Set
+`FFMPEG_PROGRESS_TIMEOUT_MS` in the worker's environment to change the interval. The command's
+overall deadline covers both faststart finalization and seeking or filter startup before the
+first output.
 
 ## Transcripts
 

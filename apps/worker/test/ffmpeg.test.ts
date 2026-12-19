@@ -1,11 +1,13 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { NO_FILTERS } from "@tapry/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import {
   CancelledError,
   FfmpegError,
@@ -19,6 +21,8 @@ import {
 import { renderRecording } from "../src/pipeline.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+// Expose the real filesystem functions on a configurable object so tests can observe stat.
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
 function fakeChild() {
   return Object.assign(new EventEmitter(), {
@@ -73,6 +77,111 @@ describe.skipIf(process.platform === "win32")("binary process group", () => {
     await expect(result).rejects.toBeInstanceOf(reason === "timeout" ? FfmpegError : CancelledError);
     expect(kill).toHaveBeenCalledWith(-12345, "SIGKILL");
     expect(spawn).toHaveBeenCalledWith("ffmpeg", [], expect.objectContaining({ detached: true }));
+  });
+});
+
+describe("faststart watchdog", () => {
+  const stallMs = 600;
+  const deadlineMs = 6 * stallMs;
+  let dir: string;
+  let camera: string;
+  let voice: string;
+  let combined: string;
+  let stat: MockInstance<typeof fs.stat>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    vi.stubEnv("FFMPEG_PROGRESS_TIMEOUT_MS", String(stallMs));
+    dir = await mkdtemp(join(tmpdir(), "tapry-faststart-watchdog-"));
+    camera = join(dir, "camera.mp4");
+    voice = join(dir, "voice.wav");
+    combined = join(dir, "combined.mp4");
+    for (const file of [camera, voice, combined]) {
+      await writeFile(file, "");
+      const beforeEncode = new Date(Date.now() - stallMs);
+      await utimes(file, beforeEncode, beforeEncode);
+    }
+    stat = vi.spyOn(fs, "stat");
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function start(args: string[], timeoutMs?: number, outputPaths?: string[]) {
+    const child = stubChild();
+    const result = run("ffmpeg", args, { watchProgress: true, timeoutMs, outputPaths });
+    child.stderr.emit("data", Buffer.from("out_time_us=1000000\nprogress=continue\n"));
+    return { child, result };
+  }
+
+  async function markWrite(file: string, offset = stallMs / 2) {
+    const mtime = new Date(Date.now() + offset);
+    await utimes(file, mtime, mtime);
+  }
+
+  async function advanceWindow() {
+    stat.mockClear();
+    await vi.advanceTimersByTimeAsync(stallMs);
+    // Native stat completes independently of the fake clock. Let its continuations run.
+    await Promise.allSettled(stat.mock.results.map(({ value }) => value));
+    await setImmediate();
+  }
+
+  async function expectStall(child: ReturnType<typeof stubChild>, result: Promise<string>) {
+    expect(child.kill).toHaveBeenCalledTimes(1);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    child.emit("close", null, "SIGKILL");
+    await expect(result).rejects.toThrow(/output time did not advance for 600 ms/);
+  }
+
+  it("lets successive faststart outputs finish after progress falls silent", async () => {
+    const { child, result } = start([
+      "-movflags", "+faststart", camera, voice, "-movflags", "+faststart", combined, "-f", "null", "-",
+    ], deadlineMs, [camera, voice, combined]);
+    for (const file of [camera, combined, combined]) {
+      await markWrite(file);
+      await advanceWindow();
+      expect(child.kill, `rewrite of ${file}`).not.toHaveBeenCalled();
+    }
+    child.emit("close", 0, null);
+    await expect(result).resolves.toBe("");
+  });
+
+  it("kills a faststart trailer in the first window without a fresh write", async () => {
+    const { child, result } = start(["-movflags", "+faststart", combined], deadlineMs);
+    for (let window = 0; window < 3; window++) {
+      await markWrite(combined);
+      await advanceWindow();
+      expect(child.kill).not.toHaveBeenCalled();
+    }
+    await advanceWindow();
+    await expectStall(child, result);
+  });
+
+  it("requires an overall deadline before file activity can renew the watchdog", async () => {
+    const { child, result } = start(["-movflags", "+faststart", combined]);
+    await markWrite(combined);
+    await advanceWindow();
+    await expectStall(child, result);
+  });
+
+  it("ignores writes to an unrelated output between faststart files", async () => {
+    const { child, result } = start([
+      "-movflags", "+faststart", camera, voice, "-movflags", "+faststart", combined,
+    ], deadlineMs, [camera, voice, combined]);
+    await markWrite(voice);
+    await advanceWindow();
+    await expectStall(child, result);
+  });
+
+  it("rejects a future mtime as evidence of faststart activity", async () => {
+    const { child, result } = start(["-movflags", "+faststart", combined], deadlineMs);
+    await markWrite(combined, 2 * stallMs);
+    await advanceWindow();
+    await expectStall(child, result);
   });
 });
 

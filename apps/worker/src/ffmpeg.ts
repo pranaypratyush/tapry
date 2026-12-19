@@ -149,26 +149,33 @@ export function run(
       }
     });
     const stallMs = opts.watchProgress ? progressTimeoutMs() : undefined;
-    // Faststart rewrites its MP4 in place after muxing stops reporting timestamps.
-    // Find that output even when a direct render writes other files or a null sink.
-    const faststartFlag = args.findIndex((arg, i) => arg === "-movflags" && args[i + 1] === "+faststart");
-    const faststartIndex = stallMs !== undefined && opts.timeoutMs && faststartFlag >= 0
-      ? (indices ?? [firstOutput]).find((index) => index > faststartFlag + 1)
-      : undefined;
-    const faststartPath = faststartIndex === undefined ? undefined : args[faststartIndex];
+    // Direct composition can rewrite several MP4s after media progress stops.
+    // Match each faststart flag to its output group and require an overall deadline.
+    const faststartPaths = stallMs !== undefined && opts.timeoutMs
+      ? (indices ?? [firstOutput]).flatMap((end, i, boundaries) => {
+        const start = (boundaries[i - 1] ?? -1) + 1;
+        const flags = args.slice(start, end);
+        return flags.some((arg, j) => arg === "-movflags" && flags[j + 1] === "+faststart") ? [args[end]!] : [];
+      })
+      : [];
     let watchdog: NodeJS.Timeout | undefined;
     let windowStartedAt = 0;
     let pendingLine = "";
     let latestOutputTime = 0;
     const checkStall = async () => {
-      if (faststartPath) {
+      if (faststartPaths.length) {
         const outputTime = latestOutputTime;
         const checkedAt = Date.now();
-        const file = await stat(faststartPath).catch(() => undefined);
-        // Progress, exit or cancellation can arrive during the stat.
+        const files = await Promise.all(faststartPaths.map((path) => stat(path).catch(() => undefined)));
+        // Progress, exit or cancellation can arrive during the checks.
         if (settled || failure || cancel?.aborted || latestOutputTime !== outputTime) return;
-        if (file?.isFile() && file.mtimeMs > windowStartedAt && Math.floor(file.mtimeMs) <= Date.now()) {
-          windowStartedAt = Math.max(checkedAt, file.mtimeMs);
+        const now = Date.now();
+        const latestWrite = files.reduce(
+          (latest, file) => file?.isFile() && file.mtimeMs > latest && Math.floor(file.mtimeMs) <= now ? file.mtimeMs : latest,
+          windowStartedAt,
+        );
+        if (latestWrite > windowStartedAt) {
+          windowStartedAt = Math.max(checkedAt, latestWrite);
           watchdog?.refresh();
           return;
         }
@@ -194,7 +201,7 @@ export function run(
           latestOutputTime = outputTime;
           // Seeking and filter startup may precede output by minutes. Keep the overall
           // deadline in charge until the encoder has actually moved past time zero.
-          if (faststartPath) windowStartedAt = Date.now();
+          if (faststartPaths.length) windowStartedAt = Date.now();
           if (watchdog) watchdog.refresh();
           else watchdog = setTimeout(checkStall, stallMs);
           try {
