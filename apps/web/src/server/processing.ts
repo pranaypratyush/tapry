@@ -8,7 +8,7 @@ import { newId } from "./ids";
 import type { Participant } from "./live";
 import type { Storage } from "./storage";
 import { TimelineExports } from "./timeline-export";
-import { ZIP_DOWNLOAD_LEASE_MS } from "./zip-stream";
+import { ZIP_IDLE_MS, ZIP_MAX_MS } from "./zip-stream";
 
 /** See `maybeEnqueue`: the most a mask still uploading holds processing back. */
 /** What a recording says after its host stopped its files being made. */
@@ -644,25 +644,42 @@ export class ProcessingService {
     return this.db.transaction((tx) => this.readZipContents(tx, owner, studioId, recordingId));
   }
 
-  async leaseZip(owner: User, studioId: string, recordingId: string) {
+  async leaseZip(owner: User, studioId: string, recordingId: string, headOnly = false) {
     const leaseId = randomUUID();
-    const archive = await this.db.transaction(async (tx) => {
+    const { lease, ...archive } = await this.db.transaction(async (tx) => {
       // The recording lock orders this snapshot and its pins with publication.
       const contents = await this.readZipContents(tx, owner, studioId, recordingId);
       const timelines = await new TimelineExports(tx).all(owner, studioId, recordingId);
+      if (headOnly || !contents.files.length) return { ...contents, timelines, lease: null };
+      const keys = [...new Set(contents.files.map((file) => file.key))];
+      const [deadline] = await tx.query<{ at: string }>(
+        "SELECT (clock_timestamp() + make_interval(secs => $1))::text AS at", [ZIP_MAX_MS / 1000],
+      );
       await tx.query(
         `INSERT INTO zip_download_leases (lease_id, storage_key, expires_at)
-         SELECT $1::text, key, clock_timestamp() + make_interval(secs => $3)
-         FROM (SELECT DISTINCT unnest($2::text[]) AS key) AS keys`,
-        [leaseId, contents.files.map((file) => file.key), ZIP_DOWNLOAD_LEASE_MS / 1000],
+         SELECT $1::text, key, statement_timestamp() + make_interval(secs => $3)
+         FROM unnest($2::text[]) AS key`,
+        [leaseId, keys, ZIP_IDLE_MS / 1000],
       );
-      return { ...contents, timelines };
+      return { ...contents, timelines, lease: { keys: keys.length, deadline: deadline!.at } };
     });
     return {
       ...archive,
+      renew: async (idleRemainingMs: number) => {
+        if (!lease) return true;
+        if (idleRemainingMs <= 0) return false;
+        const updated = await this.db.query(
+          `UPDATE zip_download_leases
+           SET expires_at = LEAST($2::timestamptz, statement_timestamp() + make_interval(secs => $3))
+           WHERE lease_id = $1 AND expires_at > clock_timestamp()
+           RETURNING storage_key`,
+          [leaseId, lease.deadline, idleRemainingMs / 1000],
+        );
+        return updated.length === lease.keys;
+      },
       release: async () => {
         // An interrupted process or failed release is covered by the expiry.
-        await this.db.query("DELETE FROM zip_download_leases WHERE lease_id = $1", [leaseId])
+        if (lease) await this.db.query("DELETE FROM zip_download_leases WHERE lease_id = $1", [leaseId])
           .catch((err) => console.error("[zip] could not release download lease:", String(err)));
       },
     };
@@ -829,6 +846,16 @@ export const RECORDING_BYTES = `(
   (SELECT coalesce(sum(c.bytes), 0) FROM chunks c JOIN tracks t ON t.id = c.track_id WHERE t.recording_id = r.id) +
   (SELECT coalesce(sum(o.bytes), 0) FROM outputs o WHERE o.recording_id = r.id)
 )::bigint`;
+
+export async function retireProcessingOutputs(tx: Queryable, recordingId: string, files: ReadonlyArray<{ storage_key: string }>) {
+  if (!files.length) return;
+  await tx.query(
+    `INSERT INTO processing_output_cleanup (storage_key, recording_id)
+     SELECT DISTINCT storage_key, $1::text FROM unnest($2::text[]) AS keys(storage_key)
+     ON CONFLICT (storage_key) DO NOTHING`,
+    [recordingId, files.map((file) => file.storage_key)],
+  );
+}
 
 /**
  * Marks a recording deleted inside `tx` and queues the purge of its files; returns its session.

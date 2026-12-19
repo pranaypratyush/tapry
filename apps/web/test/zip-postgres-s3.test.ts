@@ -7,6 +7,7 @@ import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { JobRunner } from "../src/server/jobs";
 import { S3Storage } from "../src/server/storage";
+import { TimelineExports } from "../src/server/timeline-export";
 import { expectOk, setup, sha256 } from "./harness";
 
 const serverUrl = process.env.TAPRY_DISPOSABLE_PG_URL;
@@ -133,4 +134,100 @@ print(json.dumps({
       }
     }
   }, 40_000);
+});
+
+it.skipIf(!serverUrl)("orders the ZIP snapshot and lease with publication in both directions", async () => {
+  const database = `zip_locks_${randomUUID().replaceAll("-", "")}`;
+  const admin = new pg.Client({ connectionString: serverUrl });
+  const url = new URL(serverUrl!);
+  url.pathname = `/${database}`;
+  const writer = new pg.Client({ connectionString: url.href });
+
+  await admin.connect();
+  try {
+    await admin.query(`CREATE DATABASE "${database}"`);
+    await writer.connect();
+    const t = await setup(undefined, { dbUrl: url.href });
+    try {
+      await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
+      await t.db.query("UPDATE recordings SET processing = 'ready', revision = 1 WHERE id = $1", [t.recordingId]);
+      await t.db.query(
+        `INSERT INTO outputs (id, recording_id, kind, file_name, content_type, storage_key, bytes)
+         VALUES ('out_1', $1, 'combined', 'Original.mp4', 'video/mp4', 'revision-1', 1)`,
+        [t.recordingId],
+      );
+      const cookie = [...t.hostBrowser.jar].map(([key, value]) => `${key}=${value}`).join("; ");
+      const download = () => t.api.downloadZip(new Request("https://app.test", { headers: { host: "app.test", cookie } }), {
+        studioId: t.studio.id, recordingId: t.recordingId,
+      });
+      const reached = barrier();
+      const proceed = barrier();
+      const all = TimelineExports.prototype.all;
+      const pause = vi.spyOn(TimelineExports.prototype, "all").mockImplementationOnce(async function (this: TimelineExports, ...args) {
+        reached.release();
+        await proceed.reached;
+        return all.apply(this, args);
+      });
+      const pending = download();
+      try {
+        await Promise.race([reached.reached, pending.then(() => { throw new Error("ZIP finished before the snapshot barrier"); })]);
+        await expect(writer.query("SELECT id FROM recordings WHERE id = $1 FOR UPDATE NOWAIT", [t.recordingId])).rejects.toMatchObject({ code: "55P03" });
+        expect(await t.db.query("SELECT storage_key FROM zip_download_leases")).toEqual([]);
+      } finally {
+        proceed.release();
+        const response = await pending;
+        await response.body?.cancel();
+        pause.mockRestore();
+      }
+
+      await writer.query("BEGIN");
+      await writer.query("UPDATE recordings SET revision = 2 WHERE id = $1", [t.recordingId]);
+      await writer.query("UPDATE outputs SET storage_key = 'revision-2' WHERE recording_id = $1", [t.recordingId]);
+      const { rows: writerPid } = await writer.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      const next = download();
+      try {
+        await vi.waitFor(async () => {
+          const waiters = await t.db.query(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+            [writerPid[0]!.pid],
+          );
+          expect(waiters).toHaveLength(1);
+        }, { timeout: 2500 });
+        await writer.query("COMMIT");
+        const response = await next;
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-disposition")).toContain("UTC - r2.zip");
+        expect(await t.db.query(
+          "SELECT storage_key, expires_at BETWEEN now() + interval '14 minutes 59 seconds' AND now() + interval '15 minutes 1 second' AS idle_limit FROM zip_download_leases",
+        )).toEqual([{ storage_key: "revision-2", idle_limit: true }]);
+      } finally {
+        await writer.query("ROLLBACK");
+        const response = await next;
+        await response.body?.cancel();
+      }
+      const owner = (await expectOk(t.hostBrowser.get("/auth/me"))).body.user;
+      const lease = await t.services.processing.leaseZip(owner, t.studio.id, t.recordingId);
+      try {
+        await t.db.query("UPDATE zip_download_leases SET expires_at = now() + interval '1 minute'");
+        expect(await lease.renew(14 * 60_000)).toBe(true);
+        expect(await t.db.query(
+          "SELECT expires_at BETWEEN now() + interval '13 minutes 59 seconds' AND now() + interval '14 minutes 1 second' AS renewed FROM zip_download_leases",
+        )).toEqual([{ renewed: true }]);
+        expect(await lease.renew(25 * 60 * 60_000)).toBe(true);
+        expect(await t.db.query(
+          "SELECT expires_at BETWEEN now() + interval '23 hours 59 minutes' AND now() + interval '24 hours' AS capped FROM zip_download_leases",
+        )).toEqual([{ capped: true }]);
+        await t.db.query("UPDATE zip_download_leases SET expires_at = now() - interval '1 second'");
+        expect(await lease.renew(14 * 60_000)).toBe(false);
+      } finally {
+        await lease.release();
+      }
+    } finally {
+      await t.db.close();
+    }
+  } finally {
+    await writer.end();
+    try { await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`); }
+    finally { await admin.end(); }
+  }
 });

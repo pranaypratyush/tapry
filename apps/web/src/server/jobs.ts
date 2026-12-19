@@ -46,7 +46,7 @@ import { parseVtt, type Cue } from "./library";
 import { newId } from "./ids";
 import { deliverWebhooks, emitWebhook } from "./integrations";
 import { NOTES_ERROR_TEXT, NOTES_FILE, NOTES_MAX_CHARS, NotesError, notesModelFor, notesModels, queueNotes, type NotesConfig, type NotesModel } from "./notes";
-import { deleteRecordingIn, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type PublishedGuestVideoRecipe, type QueuedExportRecipe, type RecordingProgress } from "./processing";
+import { deleteRecordingIn, retireProcessingOutputs, PROCESSING_STOPPED_TEXT, type DeferredGuestVideoWork, type PublishedGuestVideoRecipe, type QueuedExportRecipe, type RecordingProgress } from "./processing";
 import { sendDueRecaps, sweepRecaps, type RecapMail } from "./recap";
 import { probeStorage } from "./storage-probe";
 import { APP_VERSION, freeBytes, gatherWorkerInfo, type WorkerInfo } from "./worker-info";
@@ -182,16 +182,6 @@ type DeferredGuestVideoClaim = DeferredGuestVideoJob & { claimed_at: string };
 const DEFERRED_WORK_KEY = "recording_id = $1 AND expected_revision = $2 AND guest_id = $3";
 const DEFERRED_WORK_OWNER = `${DEFERRED_WORK_KEY} AND state = 'running' AND attempts = $4 AND claimed_at = $5::timestamptz`;
 const DEFERRED_WORK_CLAIM = `${DEFERRED_WORK_OWNER} AND locked_until > clock_timestamp()`;
-
-async function retireProcessingOutputs(tx: Queryable, recordingId: string, files: ReadonlyArray<{ storage_key: string }>) {
-  if (!files.length) return;
-  await tx.query(
-    `INSERT INTO processing_output_cleanup (storage_key, recording_id)
-     SELECT DISTINCT storage_key, $1::text FROM unnest($2::text[]) AS keys(storage_key)
-     ON CONFLICT (storage_key) DO NOTHING`,
-    [recordingId, files.map((file) => file.storage_key)],
-  );
-}
 
 interface RenderChunk {
   track_id: string;
@@ -999,7 +989,10 @@ export class JobRunner {
       return tx.query<{ storage_key: string; recording_id: string; expired: boolean }>(
         `UPDATE deferred_guest_video_cleanup SET run_after = now() + interval '1 hour'
          WHERE storage_key IN (
-           SELECT storage_key FROM deferred_guest_video_cleanup WHERE run_after <= now()
+           SELECT c.storage_key FROM deferred_guest_video_cleanup c WHERE c.run_after <= now()
+           AND NOT EXISTS (
+             SELECT 1 FROM zip_download_leases z WHERE z.storage_key = c.storage_key AND z.expires_at > now()
+           )
            ORDER BY run_after LIMIT 50 FOR UPDATE SKIP LOCKED
          ) RETURNING storage_key, recording_id, retired_at + interval '24 hours' <= now() AS expired`,
       );
@@ -1012,7 +1005,13 @@ export class JobRunner {
     for (const { storage_key: key, recording_id: recordingId, expired } of stages) {
       if (signal.aborted) break;
       try {
-        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [recordingId, key]);
+        const [refs] = await this.db.query<{ published: boolean; leased: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2) AS published,
+                  EXISTS (SELECT 1 FROM zip_download_leases WHERE storage_key = $2 AND expires_at > now()) AS leased`,
+          [recordingId, key],
+        );
+        const { published, leased } = refs!;
+        if (!published && leased) continue;
         if (!published) {
           signal.throwIfAborted();
           const object = await Promise.race([this.storage.head(key, signal), aborted]);

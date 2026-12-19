@@ -6,6 +6,7 @@ import type { User } from "./auth";
 import type { Db, Queryable } from "./db";
 import { ApiError } from "./errors";
 import { newId } from "./ids";
+import { retireProcessingOutputs } from "./processing";
 
 export const CLIP_MIN_MS = 1000;
 export const CLIP_MAX_MS = 10 * 60 * 1000;
@@ -98,13 +99,22 @@ export class ClipsService {
   async remove(user: User, studioId: string, recordingId: string, clipId: string) {
     await this.recording(user, studioId, recordingId);
     const key = await this.db.transaction(async (tx) => {
+      // Serialize retirement with publication and with ZIP snapshots.
+      await tx.query("SELECT id FROM recordings WHERE id = $1 FOR NO KEY UPDATE", [recordingId]);
       const [clip] = await tx.query<{ output_id: string | null }>("DELETE FROM clips WHERE id = $1 AND recording_id = $2 RETURNING output_id", [clipId, recordingId]);
       if (!clip) throw new ApiError(404, "clip_not_found", "Clip not found");
-      if (!clip.output_id) return null;
-      const [out] = await tx.query<{ storage_key: string }>("DELETE FROM outputs WHERE id = $1 RETURNING storage_key", [clip.output_id]);
-      return out?.storage_key ?? null;
+      if (!clip.output_id) return undefined;
+      const old = await tx.query<{ storage_key: string }>("DELETE FROM outputs WHERE id = $1 RETURNING storage_key", [clip.output_id]);
+      const [out] = old;
+      if (!out) return undefined;
+      // Any lease row goes through the worker, which handles expiry and concurrent renewal.
+      const [lease] = await tx.query("SELECT 1 FROM zip_download_leases WHERE storage_key = $1 LIMIT 1", [out.storage_key]);
+      if (!lease) return out.storage_key;
+      await retireProcessingOutputs(tx, recordingId, old);
+      return null;
     });
     if (key) await this.storage.delete([key]).catch(() => {});
+    else if (key === null) this.onQueued();
   }
 }
 

@@ -143,6 +143,70 @@ describe("zip download", () => {
     expect((await download()).status).toBe(404);
   });
 
+  it("returns ZIP metadata for HEAD without opening objects or leasing them", async () => {
+    await processed();
+    const cookie = [...t.hostBrowser.jar].map(([key, value]) => `${key}=${value}`).join("; ");
+    const response = await t.api.downloadZip(new Request(url(), { method: "HEAD", headers: { host: "app.test", cookie } }), {
+      studioId: t.studio.id, recordingId: t.recordingId,
+    });
+    try {
+      expect(response.status).toBe(200);
+      expect(await t.db.query("SELECT lease_id FROM zip_download_leases")).toEqual([]);
+      expect(response.body).toBeNull();
+      expect(storage.reads).toEqual([]);
+      const get = await download();
+      try {
+        for (const header of ["content-length", "content-disposition", "content-type", "cache-control"]) {
+          expect(response.headers.get(header)).toBe(get.headers.get(header));
+        }
+      } finally {
+        await get.body!.cancel();
+      }
+    } finally {
+      await response.body?.cancel();
+    }
+  });
+
+  it.skipIf(!hasPython)("keeps removed clips and guest videos readable until the ZIP completes", async () => {
+    await t.db.close();
+    t = await setup(storage, { deferredGuestVideo: true });
+    await expectOk(t.client({ token: t.host.token }).post(`/sessions/${t.sessionId}/recordings/${t.recordingId}/stop`));
+    await processed();
+    const guestId = t.guest.participantId;
+    const recipe = { selection: { mode: "combined-first" }, deferredGuestIds: [guestId] };
+    await addOutput("out_clip", "clip", "Clip.mp4", "clip bytes");
+    await addOutput("out_guest", "video", "Guest.mp4", "guest bytes");
+    await t.db.query("UPDATE outputs SET participant_id = $1 WHERE id = 'out_guest'", [guestId]);
+    await t.db.query("UPDATE recordings SET revision = 1, published_guest_video_recipe = $2 WHERE id = $1", [t.recordingId, recipe]);
+    await t.db.query(
+      "INSERT INTO clips (id, recording_id, start_ms, end_ms, status, output_id) VALUES ('clip', $1, 0, 1000, 'ready', 'out_clip')",
+      [t.recordingId],
+    );
+    await t.db.query(
+      "INSERT INTO deferred_guest_video_work (recording_id, expected_revision, guest_id, recipe, state) VALUES ($1, 1, $2, $3, 'done')",
+      [t.recordingId, guestId, recipe],
+    );
+    const prefix = `/studios/${t.studio.id}/recordings/${t.recordingId}`;
+    const keys = ["out_clip", "out_guest"].map((id) => `outputs/${t.sessionId}/${t.recordingId}/${id}`);
+    const response = await download();
+    try {
+      expect(response.status).toBe(200);
+      await expectOk(t.hostBrowser.del(`${prefix}/clips/clip`));
+      await expectOk(t.hostBrowser.patch(`${prefix}/guests/${guestId}/video`, { revision: 1, action: "delete", outputId: "out_guest" }));
+      expect(await t.db.query("SELECT id FROM outputs WHERE id IN ('out_clip', 'out_guest')")).toEqual([]);
+      const worker = new JobRunner(t.db, storage, { ffmpeg: "ffmpeg", ffprobe: "ffprobe" });
+      await worker.drain();
+      expect(keys.map((key) => storage.objects.has(key))).toEqual([true, true]);
+      const contents = readZip(Buffer.from(await response.arrayBuffer()));
+      expect(contents.find((entry) => entry.name === "Clip.mp4")?.text).toBe("clip bytes");
+      expect(contents.find((entry) => entry.name === "Guest.mp4")?.text).toBe("guest bytes");
+      await worker.drain();
+      expect(keys.map((key) => storage.objects.has(key))).toEqual([false, false]);
+    } finally {
+      if (!response.bodyUsed) await response.body?.cancel();
+    }
+  });
+
   it("releases separate download leases on request abort, body cancellation and expiry", async () => {
     const abort = new AbortController();
     const leases = () => t.db.query<{ lease_id: string; storage_key: string }>(

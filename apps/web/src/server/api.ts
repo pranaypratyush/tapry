@@ -46,8 +46,8 @@ import {
   verifyEmailBody,
   type SessionState,
 } from "@tapry/shared";
-import { downloadZip } from "client-zip";
-import { ZIP_DOWNLOAD_LEASE_MS, zipDownloadBody } from "./zip-stream";
+import { downloadZip, predictLength } from "client-zip";
+import { zipDownloadBody } from "./zip-stream";
 import { z } from "zod";
 import type { User } from "./auth";
 import { readWebhook } from "./billing-webhooks";
@@ -516,12 +516,12 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
     }),
     downloadZip: asUser(async (svc, user, req, params) => {
       const stopReads = new AbortController();
-      // Start the response deadline before acquiring the database lease.
-      const signal = AbortSignal.any([req.signal, stopReads.signal, AbortSignal.timeout(ZIP_DOWNLOAD_LEASE_MS)]);
-      const { fileName, files, about, consent, timelines, release } = await svc.processing.leaseZip(user, params.studioId!, params.recordingId!);
+      const started = performance.now();
+      const headOnly = req.method === "HEAD";
+      const signal = AbortSignal.any([req.signal, stopReads.signal]);
+      const { fileName, files, about, consent, timelines, renew, release } = await svc.processing.leaseZip(user, params.studioId!, params.recordingId!, headOnly);
       try {
         signal.throwIfAborted();
-        svc.events.capture(user.accountId, "files_downloaded", { what: "zip", files: files.length, missing: about.missing });
         const storage = svc.storage;
         const encoder = new TextEncoder();
         const aboutBytes = encoder.encode(about.body);
@@ -539,14 +539,16 @@ export function createApiHandlers(getServices: () => Promise<Services>) {
           for (const file of made) yield { name: file.name, size: file.bytes.byteLength, lastModified: new Date(), input: file.bytes };
         }
         const metadata = [{ name: about.fileName, size: aboutBytes.byteLength }, ...files.map((f) => ({ name: f.name, size: f.size })), ...made.map((m) => ({ name: m.name, size: m.bytes.byteLength }))];
-        const zip = downloadZip(entries(), { metadata });
         const headers = {
           "content-type": "application/zip",
-          "content-length": zip.headers.get("content-length")!,
+          "content-length": String(predictLength(metadata)),
           "content-disposition": contentDisposition(fileName),
           "cache-control": "no-store",
         };
-        return new Response(zipDownloadBody(zip.body!, signal, stopReads, release), { headers });
+        if (headOnly) return new Response(null, { headers });
+        svc.events.capture(user.accountId, "files_downloaded", { what: "zip", files: files.length, missing: about.missing });
+        const zip = downloadZip(entries());
+        return new Response(zipDownloadBody(zip.body!, signal, stopReads, release, renew, started), { headers });
       } catch (err) {
         stopReads.abort(err);
         await release();
