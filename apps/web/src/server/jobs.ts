@@ -533,11 +533,18 @@ export class JobRunner {
     while (!this.stopped) {
       const claimed = await this.db.transaction(async (tx) => {
         // Lock both rows without waiting so recovery and changes from the host can commit
-        // their recording and job state together.
+        // their recording and job state together. Clips wait for pending exports
+        // and, when captions are requested, for pending transcription.
         const [row] = await tx.query<JobRow & { status: string; session_id: string; cancel_requested: boolean }>(
           `SELECT j.id, j.type, j.recording_id, j.attempts, j.status, j.cancel_requested, r.session_id
            FROM jobs j JOIN recordings r ON r.id = j.recording_id
-           WHERE (j.status = 'queued' AND j.run_after <= now()) OR (j.status = 'running' AND j.locked_until < now())
+           WHERE ((j.status = 'queued' AND j.run_after <= now()) OR (j.status = 'running' AND j.locked_until < now()))
+             AND (j.type <> 'clip_recording' OR NOT EXISTS (
+               SELECT 1 FROM jobs pending WHERE pending.recording_id = r.id AND pending.status IN ('queued', 'running')
+                 AND (pending.type = 'process_recording' OR (pending.type = 'transcribe_recording' AND EXISTS (
+                   SELECT 1 FROM clips c WHERE c.recording_id = r.id AND c.status = 'queued' AND c.captions
+                 )))
+             ))
            ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED FOR NO KEY UPDATE OF r SKIP LOCKED`,
         );
         if (!row) return null;
@@ -1302,7 +1309,24 @@ export class JobRunner {
       const rerun = row.rerun_requested;
       // Clips remain valid across explicit reprocessing of the same media.
       const mediaChanged = row.published_media_version !== render.media_version;
-      if (mediaChanged) await tx.query("DELETE FROM clips WHERE recording_id = $1", [rec.id]);
+      if (mediaChanged) {
+        // Retire the old batch before making its clip IDs queued again. A worker
+        // that already read the old source must lose its claim to these rows.
+        await tx.query(
+          `UPDATE jobs SET status = 'done', finished_at = now(), locked_until = NULL
+           WHERE recording_id = $1 AND type = 'clip_recording' AND status IN ('queued', 'running')`,
+          [rec.id],
+        );
+        const durationMs = outputs.find((o) => o.kind === "combined")?.durationMs ??
+          (rec.stopped_at === null ? null : Math.max(1000, rec.stopped_at - rec.started_at));
+        // Keep the requested bounds, including those outside the new export.
+        const clips = await tx.query<{ status: string }>(
+          `UPDATE clips SET output_id = NULL, status = CASE WHEN end_ms > $2 THEN 'failed' ELSE 'queued' END
+           WHERE recording_id = $1 RETURNING status`,
+          [rec.id, durationMs],
+        );
+        if (clips.some((clip) => clip.status === "queued")) await queueClips(tx, rec.id);
+      }
       const old = await tx.query<{ storage_key: string }>(
         "DELETE FROM outputs WHERE recording_id = $1 AND ($2 OR kind <> 'clip') RETURNING storage_key",
         [rec.id, mediaChanged],
