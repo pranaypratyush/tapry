@@ -1134,10 +1134,10 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       const SAM_VIDEO = [{ participantId: "par_s", name: "Sam", kind: "video" }];
       let asRecorded: Awaited<ReturnType<typeof render>>;
 
-      // A camera with fine detail everywhere (a grainy test pattern), and a mask that says the person is on the left.
+      // A static checkerboard provides detail on both sides; its central band has a horizontal step for testing the mask edge.
       beforeAll(async () => {
         cam = join(dir, "blur-cam.webm");
-        await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3,noise=alls=40:allf=t",
+        await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "nullsrc=size=640x360:rate=24:duration=3,geq=lum='if(between(Y,100,260),if(lt(Y,180),32,224),if(eq(mod(floor(X/8)+floor(Y/8),2),0),32,224))':cb=128:cr=128",
           "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "3M", "-an", cam]);
         leftMask = await makeMask("mask-left.webm", 3);
         // Blur candidates use the conventional encoder. Match its thread count and bitrate
@@ -1150,7 +1150,68 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         }
       });
 
-      it("blurs the picture where the mask is black and leaves the person as recorded, with a soft edge", async () => {
+      it("measures deterministic detail and a feathered mask boundary", async () => {
+        const reference = asRecorded;
+        const result = await render("pattern-blur", camera({ mask: { rawPath: leftMask, offsetMs: 0 } }));
+        expect(result.failed).toEqual([]);
+        expect(result.skipped).toEqual([]);
+        const refLeft = detail(reference.video.path, "left");
+        const refRight = detail(reference.video.path, "right");
+        const leftRatio = detail(result.video.path, "left") / refLeft;
+        const rightRatio = detail(result.video.path, "right") / refRight;
+        // Sample grayscale rows near the horizontal step in the source.
+        const frame = execFileSync(ffmpeg, ["-v", "error", "-ss", "1.5", "-i", result.video.path, "-frames:v", "1", "-vf", "format=gray", "-f", "rawvideo", "pipe:1"], { maxBuffer: 2_000_000 });
+        const referenceFrame = execFileSync(ffmpeg, ["-v", "error", "-ss", "1.5", "-i", reference.video.path, "-frames:v", "1", "-vf", "format=gray", "-f", "rawvideo", "pipe:1"], { maxBuffer: 2_000_000 });
+        const stepWidth = (pixels: Buffer, x: number) => {
+          const lo = pixels[330 * 1280 + x]!, hi = pixels[390 * 1280 + x]!;
+          const crossing = (fraction: number) => {
+            for (let y = 340; y < 380; y++) {
+              const v = (pixels[y * 1280 + x]! - lo) / (hi - lo);
+              if (v >= fraction) {
+                const previous = (pixels[(y - 1) * 1280 + x]! - lo) / (hi - lo);
+                return y - 1 + (fraction - previous) / (v - previous);
+              }
+            }
+            return NaN;
+          };
+          return crossing(0.9) - crossing(0.1);
+        };
+        const personWidths = [280, 300, 320].map((x) => [stepWidth(referenceFrame, x), stepWidth(frame, x)]);
+        const widths = [354, 355, 356, 357, 362, 363, 364, 365].map((y) => {
+          const row = frame.subarray(y * 1280, (y + 1) * 1280);
+          const avg = (start: number, end: number) => row.subarray(start, end).reduce((a, b) => a + b, 0) / (end - start);
+          const a = avg(570, 600), b = avg(680, 710);
+          const norm = (x: number) => (row[x]! - a) / (b - a);
+          const crossing = (target: number) => {
+            for (let x = 600; x < 680; x++) {
+              const current = norm(x);
+              if (current >= target) {
+                const previous = norm(x - 1);
+                return x - 1 + (target - previous) / (current - previous);
+              }
+            }
+            return NaN;
+          };
+          return { contrast: Math.abs(b - a), start: crossing(0.1), end: crossing(0.9), width: crossing(0.9) - crossing(0.1) };
+        });
+        // The 40 floor leaves margin for the fixture to survive the same lossy output encode.
+        expect(refLeft).toBeGreaterThan(40);
+        expect(refRight).toBeGreaterThan(40);
+        expect(leftRatio).toBeGreaterThan(0.9);
+        expect(leftRatio).toBeLessThan(1.15);
+        expect(rightRatio).toBeLessThan(0.25);
+        expect(widths.every((v) => v.contrast > 10)).toBe(true);
+        const sorted = widths.map((v) => v.width).sort((a, b) => a - b);
+        // At 720p the mask feather uses sigma 720/270 = 2.67 pixels. Without
+        // that feather, mask scaling alone measures 4 pixels in the control.
+        expect((sorted[3]! + sorted[4]!) / 2).toBeGreaterThan(5.8);
+        // Interpolate the step's 10–90% crossings: integer widths miss mild blur.
+        // A down/up-scale control widens this edge by 0.38 px on FFmpeg n9.1.
+        expect(personWidths.every(([reference, actual]) => actual! <= reference! + 0.2), JSON.stringify(personWidths)).toBe(true);
+        expect(widths.every((v) => v.start >= 630 && v.end <= 650)).toBe(true);
+      });
+
+      it("blurs the picture where the mask is black and leaves the person as recorded", async () => {
         const blurred = await render("blur-on", camera({ mask: { rawPath: leftMask, offsetMs: 0 } }));
         expect(blurred.failed).toEqual([]);
         expect(blurred.skipped).toEqual([]);
@@ -1161,12 +1222,6 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         expect(detail(blurred.video.path, "right")).toBeLessThan(detail(asRecorded.video.path, "right") * 0.25);
         // From the very first frame: the picture never waits for the mask.
         expect(detail(blurred.video.path, "right", 0)).toBeLessThan(detail(asRecorded.video.path, "right", 0) * 0.25);
-        // At the seam it is neither: the edge fades. Measured against the person's side of the same
-        // file: with half the picture blurred the encoder has bits to spare, so the sharp side comes
-        // out a little crisper than in the file as recorded.
-        const kept = (part: "left" | "right" | "seam") => detail(blurred.video.path, part) / detail(asRecorded.video.path, part);
-        expect(kept("seam")).toBeLessThan(kept("left") * 0.9);
-        expect(kept("seam")).toBeGreaterThan(kept("right") * 1.5);
         // Same frame, frame rate, frame count and length as without it.
         expect(shape(blurred.video.path)).toBe(shape(asRecorded.video.path));
         expect(blurred.video.durationMs).toBe(asRecorded.video.durationMs);
@@ -1223,7 +1278,7 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
         expect(failed).toEqual([]);
         for (const t of [1.5, 5.5]) {
           expect(detail(video!.path, "left", t), `left at ${t}`).toBeGreaterThan(20);
-          expect(detail(video!.path, "right", t), `right at ${t}`).toBeLessThan(8);
+          expect(detail(video!.path, "right", t), `right at ${t}`).toBeLessThan(detail(asRecorded.video.path, "right", 1.5) * 0.25);
         }
         expect(stat(video!.path, "YAVG", 3.5)).toBeLessThan(20);
         expect(Math.abs(video!.durationMs! - 7000)).toBeLessThan(80);
@@ -1337,8 +1392,8 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           const out = await render("blur-nearly", camera({ mask: { rawPath: nearly, offsetMs: 0 } }));
           expect(out.failed).toEqual([]);
           expect(detail(out.video.path, "left", 1.5)).toBeGreaterThan(20);
-          expect(detail(out.video.path, "left", 2.8)).toBeLessThan(8);
-          expect(detail(out.video.path, "right", 2.8)).toBeLessThan(8);
+          expect(detail(out.video.path, "left", 2.8)).toBeLessThan(detail(asRecorded.video.path, "left", 2.8) * 0.25);
+          expect(detail(out.video.path, "right", 2.8)).toBeLessThan(detail(asRecorded.video.path, "right", 2.8) * 0.25);
           // What the video's own length is comes from its chunks when the recording went on without it.
           const ended = await render("blur-ended", camera({ endOffsetMs: 3000, mask: { rawPath: leftMask, offsetMs: 0 } }), 6000);
           expect(ended.failed).toEqual([]);
