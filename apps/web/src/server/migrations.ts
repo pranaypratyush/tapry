@@ -676,7 +676,8 @@ CREATE TABLE processing_output_cleanup (
   job_id text,
   claimed_at timestamptz,
   retired_at timestamptz,
-  run_after timestamptz NOT NULL DEFAULT now()
+  run_after timestamptz NOT NULL DEFAULT now(),
+  CHECK ((job_id IS NULL) = (claimed_at IS NULL))
 );
 CREATE INDEX processing_output_cleanup_due ON processing_output_cleanup (run_after, storage_key);
 CREATE INDEX processing_output_cleanup_claim ON processing_output_cleanup (job_id, claimed_at);
