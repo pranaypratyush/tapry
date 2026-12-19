@@ -37,9 +37,9 @@ export default defineConfig<{ forceMp4: boolean }>({
         channel: "chromium",
         launchOptions: {
           // Chromium's built-in fake camera (test pattern) and mic (a beep every second),
-          // with the permission prompt auto-accepted.
+          // at the studio target, with the permission prompt auto-accepted.
           args: [
-            "--use-fake-device-for-media-stream",
+            "--use-fake-device-for-media-stream=fps=30",
             "--use-fake-ui-for-media-stream",
             // Headless still plays sound: keep the fake mics' beeps off the speakers.
             "--mute-audio",

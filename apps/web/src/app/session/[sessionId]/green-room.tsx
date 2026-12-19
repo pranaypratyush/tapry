@@ -2,7 +2,7 @@
 
 import { useT } from "@/lib/i18n/client";
 import { checkStorage, requestPersistentStorage, withDeadline } from "@tapry/recorder";
-import { NO_FILTERS, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
+import { NO_FILTERS, videoTier, type SessionTicket, type StudioSettings, type TrackFilters } from "@tapry/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, cn, Field, Notice, RecDot, Select } from "@/components/ui";
 import { apiFetch } from "@/lib/client/api";
@@ -10,6 +10,9 @@ import { estimateClock, type ClockEstimate } from "@/lib/client/clock";
 import { useFilterPrefs } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { useDevices, useLocalMedia, useMicLevel, useStoredState, type Devices } from "@/lib/media/hooks";
+import { sampleCameraCadence, type CameraCadence } from "@/lib/media/capture-cadence";
+import { callOnlyAvailability, sampleRecordingPaths } from "@/lib/media/recording-preflight";
+import { isAppleWebKit } from "@/lib/client/diag";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { SelfVideo } from "./self-video";
@@ -21,6 +24,8 @@ import {
   looksLikeHeadphones,
   meterFraction,
   networkCheck,
+  requestedCameraRate,
+  smallerCameraModes,
   storageCheck,
   type Check,
   type DeviceChoice,
@@ -32,6 +37,8 @@ export interface ReadyToJoin {
   clock: ClockEstimate | null;
   /** A host who joins without being recorded: in the call and at the controls only. */
   producer?: boolean;
+  recordingMimes?: { audio: string; video?: string };
+  callOnly?: boolean;
 }
 
 /**
@@ -43,7 +50,14 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const settings = ticket.studio.settings;
   // Key named before the rename to Tapry, so saved device choices carry over.
   const [choice, setChoice] = useStoredState<DeviceChoice>("devices", { headphones: false });
-  const constraints = useMemo(() => buildConstraints(settings, choice), [settings, choice]);
+  const [cameraQuality, setCameraQuality] = useState<DeviceChoice["cameraQuality"]>();
+  const [trial, setTrial] = useState<{
+    from: MediaStream | null;
+    fps: number;
+    remaining: NonNullable<DeviceChoice["cameraQuality"]>[];
+  } | null>(null);
+  const [lowerRejected, setLowerRejected] = useState(false);
+  const constraints = useMemo(() => buildConstraints(settings, { ...choice, cameraQuality }), [settings, choice, cameraQuality]);
   const { stream, status, problem, retry, handOff } = useLocalMedia(constraints);
   const devices = useDevices(status); // re-list once permission makes labels visible
   const level = useMicLevel(stream);
@@ -56,9 +70,70 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const [prefs, setPrefs] = useFilterPrefs();
   const filtersPanel = useFiltersPanel(false);
   const hasPicture = !settings.audioOnly && !choice.cameraOff && !!stream && stream.getVideoTracks().length > 0;
-  // Background blur: works out where the person is from its own copy of the camera, here already,
-  // so it is ready (and they have seen it) before they go in.
-  const blur = useBackgroundBlur(hasPicture ? stream : null, prefs);
+  const [cameraSample, setCameraSample] = useState<{ stream: MediaStream; cadence: CameraCadence | null } | null>(null);
+  useEffect(() => {
+    const track = stream?.getVideoTracks().find(t => t.readyState === "live");
+    if (!stream || !track || !hasPicture || status !== "live") return;
+    const stop = new AbortController();
+    void sampleCameraCadence(track, { signal: stop.signal }).then(result => {
+      if (!stop.signal.aborted) setCameraSample({ stream, cadence: result });
+    });
+    return () => stop.abort();
+  }, [stream, hasPicture, status]);
+  const cameraChecked = !hasPicture || cameraSample?.stream === stream;
+  // Give the cadence sampler the camera before starting the blur preview or encoding a test.
+  const blur = useBackgroundBlur(hasPicture && cameraChecked ? stream : null, prefs);
+  const cadence = cameraSample?.stream === stream ? cameraSample?.cadence : undefined;
+  const requested = requestedCameraRate(settings);
+  const requestedSize = videoTier(cameraQuality ?? settings.videoQuality);
+  // Allow small timing jitter around the camera rate while displaying the actual measurement.
+  const qualifyingRate = Math.round(requested) * 0.98;
+  const belowRate = !!cadence && cadence.fps < qualifyingRate;
+  const belowSize = cadence?.width != null && cadence.height != null &&
+    (cadence.width < requestedSize.width || cadence.height < requestedSize.height);
+  const smallerModes = belowRate && cadence?.width != null && cadence.height != null
+    ? smallerCameraModes(settings.videoQuality, cadence.width, cadence.height) : [];
+
+  useEffect(() => {
+    if (!trial || (status !== "error" && (stream === trial.from || !cameraChecked))) return;
+    if (status === "live" && cadence?.width != null && cadence.height != null &&
+      cadence.width >= requestedSize.width && cadence.height >= requestedSize.height &&
+      cadence.fps >= qualifyingRate && cadence.fps > trial.fps) {
+      setTrial(null);
+      return;
+    }
+    if (status !== "live" && status !== "error") return;
+    const [next, ...remaining] = status === "error" ? [] : trial.remaining;
+    setCameraSample(null);
+    setCameraQuality(next);
+    setTrial(next ? { ...trial, from: stream, remaining } : null);
+    setLowerRejected(!next);
+  }, [trial, stream, status, cameraChecked, cadence, requestedSize, qualifyingRate]);
+
+  const [recordingSample, setRecordingSample] = useState<"idle" | "testing" | "ready" | "failed" | "untested">("idle");
+  const [sampleAttempt, setSampleAttempt] = useState(0);
+  const [recordingMimes, setRecordingMimes] = useState<{ audio: string; video?: string; slowStop?: true } | null>(null);
+  const sampledStream = useRef<MediaStream | null>(null);
+  useEffect(() => {
+    sampledStream.current = null;
+    setRecordingMimes(null);
+    if (!stream || status !== "live" || !cameraChecked || trial) { setRecordingSample("idle"); return; }
+    const stop = new AbortController();
+    setRecordingSample("testing");
+    const apple = isAppleWebKit(navigator.userAgent, navigator.maxTouchPoints);
+    void sampleRecordingPaths(stream, { signal: stop.signal, preferMp4: apple }).then(result => {
+      if (!stop.signal.aborted) {
+        if (result && "untested" in result) {
+          setRecordingSample("untested");
+        } else {
+          sampledStream.current = result ? stream : null;
+          setRecordingMimes(result);
+          setRecordingSample(result ? "ready" : "failed");
+        }
+      }
+    });
+    return () => stop.abort();
+  }, [stream, status, cameraChecked, trial, sampleAttempt]);
 
   // Headphones: pre-tick when the default output looks like a headset. Guests can untick.
   const detected = useRef(false);
@@ -94,10 +169,17 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
   const [producerProblem, setProducerProblem] = useState(false);
   const blocking = checks.some((c) => c.tone === "danger");
   // Waits for the clock estimate: without it this person's recording is placed by their own clock.
-  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining;
+  const retrySample = recordingSample === "failed" || recordingSample === "untested";
+  const sampleReady = recordingSample === "ready" && sampledStream.current === stream && !!recordingMimes;
+  const canJoin = status === "live" && !!stream && !!clock && !blocking && !joining &&
+    ((sampleReady && cameraChecked && !trial) || (ticket.role === "host" && producer));
 
-  async function join() {
-    if (!stream) return;
+  const { offered: callOnlyOffered, allowed: callOnlyAllowed } = callOnlyAvailability({
+    role: ticket.role, solo: !!ticket.solo, sample: recordingSample, status, hasStream: !!stream, hasClock: !!clock, joining, checks,
+  });
+
+  async function join(callOnly = false) {
+    if (!stream || (callOnly ? !callOnlyAllowed : !canJoin)) return;
     setJoining(true);
     // Ask the browser not to evict the local backup under disk pressure. Never wait for the
     // answer: Firefox shows a prompt and the promise stays pending until the guest responds,
@@ -116,7 +198,8 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
         return;
       }
     }
-    onJoin({ stream: handOff() ?? stream, choice, clock, producer: ticket.role === "host" && producer });
+    onJoin({ stream: handOff() ?? stream, choice: { ...choice, cameraQuality }, clock, producer: ticket.role === "host" && producer,
+      ...(callOnly ? { callOnly: true } : sampleReady && recordingMimes ? { recordingMimes } : {}) });
   }
 
   return (
@@ -128,7 +211,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
           audioOnly={settings.audioOnly}
           failed={status === "error"}
           level={{ db: level.rmsDb, state: level.state, live: status === "live", suspended: level.suspended }}
-          onToggleCamera={() => setChoice({ ...choice, cameraOff: !choice.cameraOff })}
+          onToggleCamera={() => {
+            setTrial(null);
+            setCameraQuality(undefined);
+            setLowerRejected(false);
+            setChoice({ ...choice, cameraOff: !choice.cameraOff });
+          }}
           filters={prefs.filters}
           mirror={prefs.mirror}
           controls={
@@ -165,6 +253,43 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
             className="animate-fade-up"
           />
         )}
+        {trial && <Notice tone="info">{t("gr.cameraLowerTesting")}</Notice>}
+        {status === "live" && hasPicture && cameraChecked && !trial && (
+          <Notice tone={belowRate || belowSize ? "warn" : "info"}>
+            {cadence?.width != null && cadence.height != null
+              ? t("gr.cameraMeasured", { width: cadence.width, height: cadence.height, fps: cadence.fps, requested })
+              : t(cadence ? "gr.cameraStalled" : "gr.cameraUnknown")}
+            {belowRate && <span> {t("gr.cameraBelow")}</span>}
+            {belowSize && <span> {t("gr.cameraBelowSize")}</span>}
+            {cadence?.width != null && cadence.height != null && cadence.width >= 1920 && cadence.height >= 1080 && cadence.fps >= 30 && <span> {t("gr.cameraTarget")}</span>}
+            {lowerRejected && <span> {t("gr.cameraLowerRejected")}</span>}
+            {smallerModes.length > 0 && !cameraQuality && !lowerRejected && (
+              <Button variant="secondary" className="mt-3" disabled={joining} onClick={() => {
+                const [quality, ...remaining] = smallerModes;
+                if (!stream || !cadence || !quality) return;
+                setTrial({ from: stream, fps: cadence.fps, remaining });
+                setCameraSample(null);
+                setRecordingMimes(null);
+                setCameraQuality(quality);
+              }}>{t("gr.cameraLowerMode")}</Button>
+            )}
+            {cameraQuality && (
+              <Button variant="secondary" className="mt-3" disabled={joining} onClick={() => {
+                setCameraSample(null);
+                setRecordingMimes(null);
+                setCameraQuality(undefined);
+              }}>{t("gr.cameraStudioMode")}</Button>
+            )}
+          </Notice>
+        )}
+        {recordingSample !== "idle" && (
+          <Notice tone={retrySample || recordingMimes?.slowStop ? "warn" : "info"}>
+            {t(recordingSample === "testing" ? "gr.sampleTesting" : recordingSample === "ready"
+              ? recordingMimes?.slowStop ? "gr.sampleSlowStop" : "gr.sampleReady"
+              : recordingSample === "untested" ? "gr.sampleUntested" : "gr.sampleFailed")}
+            {retrySample && <Button variant="secondary" className="mt-3" onClick={() => setSampleAttempt(n => n + 1)}>{t("common.tryAgain")}</Button>}
+          </Notice>
+        )}
         <LevelAdvice state={level.state} live={status === "live"} suspended={level.suspended} />
         {problem && (
           <Notice tone="danger">
@@ -178,7 +303,12 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
       </div>
 
       <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface p-[18px]">
-        <DevicePickers settings={settings} devices={devices} choice={choice} setChoice={setChoice} />
+        <DevicePickers settings={settings} devices={devices} choice={choice} setChoice={next => {
+          setTrial(null);
+          setCameraQuality(undefined);
+          setLowerRejected(false);
+          setChoice(next);
+        }} />
 
         <HeadphonesBox checked={choice.headphones} onChange={(headphones) => setChoice({ ...choice, headphones })}>
           {t("gr.wearing")}
@@ -194,10 +324,13 @@ export function GreenRoom({ ticket, onJoin }: { ticket: SessionTicket; onJoin: (
 
         <CheckList checks={checks} pending={measuring ? [t("gr.checking")] : []} />
 
-        <Button variant="record" className="w-full" disabled={!canJoin} onClick={join}>
+        <Button variant="record" className="w-full" disabled={!canJoin} onClick={() => void join()}>
           <RecDot />
           {ticket.role === "host" ? t("gr.enter") : t("gr.join")}
         </Button>
+        {callOnlyOffered && (
+          <Button variant="secondary" className="w-full" disabled={!callOnlyAllowed} onClick={() => void join(true)}>{t("gr.joinCallOnly")}</Button>
+        )}
         {!clock ? (
           measuring ? (
             <p className="-mt-1.5 text-center text-xs text-muted">{t("gr.checkingConnection")}</p>

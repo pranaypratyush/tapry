@@ -9,6 +9,7 @@ const fake = vi.hoisted(() => ({
   publish: vi.fn(),
   disconnected: [] as Array<() => void>,
   pictures: [] as Array<ReturnType<typeof vi.fn>>,
+  sender: { getParameters: vi.fn(() => ({ encodings: [{}] })), setParameters: vi.fn(async () => {}) },
 }));
 
 vi.mock("react", () => ({
@@ -29,7 +30,7 @@ vi.mock("livekit-client", () => ({
   RoomEvent: { Disconnected: "disconnected" },
   Track: { Source: { Camera: "camera", Microphone: "mic" } },
   LocalAudioTrack: class {},
-  LocalVideoTrack: class {},
+  LocalVideoTrack: class { sender = fake.sender; },
   Room: class {
     state = "disconnected";
     remoteParticipants = new Map();
@@ -95,6 +96,7 @@ afterEach(() => {
   fake.publish.mockReset();
   fake.disconnected.length = 0;
   fake.pictures.length = 0;
+  fake.sender.getParameters.mockClear(); fake.sender.setParameters.mockClear();
 });
 
 it("keeps the second room and its picture when a stale publish rejects", async () => {
@@ -199,4 +201,24 @@ it("aborts a stalled call-token request and retries into a connected room", asyn
   } finally {
     stop();
   }
+});
+
+
+it("applies capture load limits to the call sender without changing the source camera", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => tokenResponse()));
+  const camera = Object.assign(new EventTarget(), {
+    readyState: "live", enabled: true, stop: vi.fn(), applyConstraints: vi.fn(),
+    getSettings: () => ({ width: 640, height: 360 }),
+  });
+  const stream = { getAudioTracks: () => [], getVideoTracks: () => [camera] } as unknown as MediaStream;
+  const call = useCall({ sessionId: "session", token: "ticket" } as SessionTicket, stream, true);
+  const cleanup = fake.effects.map(effect => effect());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.statuses.at(-1)).toBe("connected");
+    expect(await call.setCaptureLoad(1)).toBe(true);
+    expect(fake.sender.setParameters).toHaveBeenCalledWith({ encodings: [{ maxFramerate: 12, maxBitrate: 300_000 }] });
+    expect(camera.stop).not.toHaveBeenCalled();
+    expect(camera.applyConstraints).not.toHaveBeenCalled();
+  } finally { for (const dispose of cleanup.reverse()) dispose?.(); }
 });

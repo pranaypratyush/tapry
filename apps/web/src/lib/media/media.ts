@@ -10,13 +10,15 @@ export interface DeviceChoice {
   audioDeviceId?: string;
   videoDeviceId?: string;
   cameraOff?: boolean;
+  /** This join only. The studio request is tried first on the next visit. */
+  cameraQuality?: "720p" | "1080p";
   /** Guest says they're on headphones: no echo to cancel, so skip processing for cleaner audio. */
   headphones: boolean;
 }
 
 export function buildConstraints(settings: StudioSettings, choice: DeviceChoice): MediaStreamConstraints {
   // "ideal": the camera gives its closest. In a 4K studio a Full HD webcam simply delivers Full HD.
-  const { width, height } = videoTier(settings.videoQuality);
+  const { width, height } = videoTier(choice.cameraQuality ?? settings.videoQuality);
   // Browser voice processing helps on speakers but colors the sound; podcasters fix the rest in post.
   const processing = settings.echoCancellation && !choice.headphones;
   return {
@@ -35,9 +37,21 @@ export function buildConstraints(settings: StudioSettings, choice: DeviceChoice)
           width: { ideal: width },
           height: { ideal: height },
           // The nearest whole rate to the studio's; the finished files are made at exactly that rate.
-          frameRate: { ideal: Math.round(Number(settings.frameRate)), max: 30 },
+          frameRate: { ideal: Math.round(requestedCameraRate(settings)), max: 30 },
         },
   };
+}
+
+export function requestedCameraRate(settings: StudioSettings): number {
+  return Number(settings.frameRate);
+}
+
+export function smallerCameraModes(quality: StudioSettings["videoQuality"], width: number, height: number) {
+  const tiers = quality === "2160p" ? ["1080p", "720p"] as const : quality === "1080p" ? ["720p"] as const : [];
+  return tiers.filter(tier => {
+    const size = videoTier(tier);
+    return size.width <= width && size.height <= height;
+  });
 }
 
 const WIDE = 16 / 9;

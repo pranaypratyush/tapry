@@ -203,6 +203,10 @@ export interface RecordingOptions {
   stream: MediaStream;
   /** Add to localNow() to get server time (from the green room's clock estimate). */
   clockOffsetMs: number;
+  /** MIME types actually exercised by the local preflight. */
+  recordingMimes?: { audio: string; video?: string };
+  /** A guest can participate in the call without starting local recording. */
+  callOnly?: boolean;
   onError: (err: unknown) => void;
   /** The problem reported through onError is over: chunks flow again, or a new track took over. */
   onRecovered?: () => void;
@@ -238,9 +242,14 @@ const MAX_RESTARTS = 5;
 const RESTART_DELAY_MS = 1000;
 
 interface PlannedTrack {
-  kind: TrackKind;
+  kind: "audio" | "video";
   stream: MediaStream;
   videoBitsPerSecond?: number;
+}
+
+/** The camera was added after an audio-only check; do not claim its codec was tested. */
+export class RecordingFormatUncheckedError extends Error {
+  constructor() { super("The camera recording has not been checked. Rejoin to check it."); }
 }
 
 /** Starts and stops this participant's local recorders as the host presses Record and Stop. */
@@ -260,6 +269,7 @@ export class RecordingController {
 
   /** Follow the session's recording state. Calls are serialized; repeats are no-ops. */
   sync(recordingId: string | null) {
+    if (this.opts.callOnly) recordingId = null;
     this.chain = this.chain
       .then(async () => {
         if (this.active?.recordingId === recordingId) {
@@ -423,7 +433,7 @@ export class RecordingController {
     const audio = stream.getAudioTracks().find((track) => track.readyState === "live");
     const video = stream.getVideoTracks().find((track) => track.readyState === "live");
     const plan: PlannedTrack[] = [];
-    const add = (kind: TrackKind, tracks: MediaStreamTrack[], videoBitsPerSecond?: number) => {
+    const add = (kind: "audio" | "video", tracks: MediaStreamTrack[], videoBitsPerSecond?: number) => {
       const old = previous.find((entry) => entry.kind === kind);
       const original = old?.stream.getTracks();
       if (old && original?.length === tracks.length && original.every((track) => tracks.includes(track))) {
@@ -498,6 +508,7 @@ export class RecordingController {
   private note: Note | null = null;
 
   private async startTrack(active: NonNullable<RecordingController["active"]>, p: PlannedTrack) {
+    if (this.opts.recordingMimes && !this.opts.recordingMimes[p.kind]) throw new RecordingFormatUncheckedError();
     const { ticket, clockOffsetMs } = this.opts;
     const { store, queue } = await getPipeline();
     const trackId = newTrackId();
@@ -508,7 +519,7 @@ export class RecordingController {
       stream: p.stream,
       store,
       queue,
-      mimeType: pickMimeType(p.kind, undefined, { preferMp4: applePictures() }),
+      mimeType: this.opts.recordingMimes?.[p.kind] ?? pickMimeType(p.kind, undefined, { preferMp4: applePictures() }),
       videoBitsPerSecond: p.videoBitsPerSecond,
       audioBitsPerSecond: AUDIO_BITRATE,
       // The same clock the offset was measured on (Date.now() can jump if the system clock is

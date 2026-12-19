@@ -13,7 +13,8 @@ import {
   talkNudge,
   talkShares,
   uploadBehindS, uploadRefused, UPLOAD_REFUSED_AFTER_MS } from "../src/lib/client/quality";
-import { expectOk, setup } from "./harness";
+import { chunkStorageKey } from "@tapry/shared";
+import { expectOk, FakeStorage, setup, sha256 } from "./harness";
 
 describe("mic alerts (on the device)", () => {
   it("flags clipping after more than 3 clips within 10 s, and lets it go once they stop", () => {
@@ -222,6 +223,22 @@ describe("upload lag", () => {
 });
 
 describe("quality reports (server)", () => {
+  it("shows the host a guest's recording-unavailable status without dropping an existing track", async () => {
+    const storage = new FakeStorage();
+    const t = await setup(storage);
+    const created = await t.call(`/sessions/${t.sessionId}/tracks`, { recordingId: t.recordingId, kind: "audio", mimeType: "audio/webm;codecs=opus", startedAt: t.now() });
+    expect(created.status).toBe(201);
+    expect((await t.call(`/sessions/${t.sessionId}/telemetry`, { alerts: ["recording_unavailable"], uploadBehindS: null })).status).toBe(204);
+    const data = Buffer.from("previous chunk");
+    storage.put(chunkStorageKey(t.sessionId, created.body.trackId, 0), data);
+    const chunk = `/sessions/${t.sessionId}/tracks/${created.body.trackId}/chunks/0/commit`;
+    expect((await t.call(chunk, { bytes: data.length, sha256: sha256(data), startTs: t.now(), endTs: t.now() + 1 })).status).toBe(200);
+    expect((await t.call(`/sessions/${t.sessionId}/tracks/${created.body.trackId}/complete`, { stoppedAt: t.now() + 1, lastSeq: 0 })).status).toBe(200);
+    const state = (await expectOk(t.client({ token: t.host.token }).get(`/sessions/${t.sessionId}/state`))).body;
+    expect(state.health).toEqual([expect.objectContaining({ participantId: t.guest.participantId, alerts: ["recording_unavailable"] })]);
+    expect(await t.db.query("SELECT id FROM tracks WHERE id = $1", [created.body.trackId])).toHaveLength(1);
+  });
+
   it("shows each device's latest alerts in the session state", async () => {
     const t = await setup();
     await expectOk(t.call(`/sessions/${t.sessionId}/telemetry`, { alerts: ["tab_hidden", "clipping"], uploadBehindS: null }));

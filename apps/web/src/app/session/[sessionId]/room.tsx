@@ -15,17 +15,19 @@ import { apiFetch, ApiRequestError } from "@/lib/client/api";
 import { useBlackCamera } from "@/lib/client/black-camera";
 import { mb } from "@/lib/format";
 import { useCall, type CallStatus } from "@/lib/client/call";
+import { CaptureHealth } from "@/lib/client/capture-health";
+import { sampleCameraCadence } from "@/lib/media/capture-cadence";
 import { localNow } from "@/lib/client/clock";
 import { createFilterSync, fileFilters, onTrackRegistered, useFilterPrefs, type FilterSync } from "@/lib/client/filters";
 import { useBackgroundBlur } from "@/lib/client/person-mask";
 import { alertAdvice, alertLabel, talkNudge, talkShares, useQualityAlerts } from "@/lib/client/quality";
-import { getPipeline, RecordingController } from "@/lib/client/recording";
+import { getPipeline, RecordingController, RecordingFormatUncheckedError } from "@/lib/client/recording";
 import { CallGrid, type Layout } from "./call-grid";
 import { FiltersPanel, filtersOn, useFiltersPanel } from "./filters-panel";
 import { ChatDot, ChatPanel, useChat, useChatPanel } from "./chat-panel";
 import { eqAnimation, Icon, ICON } from "./icons";
 import { RecapEmail } from "./recap-email";
-import { buildConstraints } from "@/lib/media/media";
+import { buildConstraints, requestedCameraRate } from "@/lib/media/media";
 import { watchInputRecovery } from "@/lib/media/recover-inputs";
 import { followSession, latestSessionState, type ConnectionStatus } from "@/lib/client/session-events";
 import { FilterDot, type ReadyToJoin } from "./green-room";
@@ -58,6 +60,30 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const call = useCall(ticket, ready.stream, !ended && !ticket.solo, prefs.filters, capture);
   const cameraTrack = capture.getVideoTracks()[0];
   const hasCamera = !!cameraTrack;
+  const [captureLow, setCaptureLow] = useState(false);
+  const setCaptureLoad = call.setCaptureLoad;
+  const captureRate = requestedCameraRate(ticket.studio.settings);
+  useEffect(() => {
+    if (!localActive || !cameraTrack) { setCaptureLow(false); void setCaptureLoad(0); return; }
+    const health = new CaptureHealth();
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sample = async () => {
+      if (document.hidden || cameraOff || cameraTrack.readyState !== "live") {
+        health.observe(null, captureRate);
+      } else {
+        const measured = await sampleCameraCadence(cameraTrack, { signal: stop.signal });
+        if (stop.signal.aborted) return;
+        const before = health.level;
+        const result = health.observe(document.hidden ? null : measured?.fps ?? null, captureRate);
+        if (result.low !== null) setCaptureLow(result.low || result.level > 0);
+        if (before !== result.level) void setCaptureLoad(result.level);
+      }
+      if (!stop.signal.aborted) timer = setTimeout(() => void sample(), 15_000);
+    };
+    void sample();
+    return () => { stop.abort(); clearTimeout(timer); void setCaptureLoad(0); };
+  }, [localActive, cameraTrack, setCaptureLoad, captureRate, cameraOff]);
   const filtersPanel = useFiltersPanel(true);
   const chatPanel = useChatPanel();
   // Background blur: where the person is, from its own copy of the camera. The mask is drawn
@@ -117,9 +143,11 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
       ticket,
       stream: ready.stream,
       clockOffsetMs: ready.clock?.offsetMs ?? 0,
+      recordingMimes: ready.recordingMimes,
+      callOnly: ready.callOnly,
       onError: (err) => {
         console.error("[recording]", err);
-        setRecorderError(err instanceof Error ? err.message : String(err));
+        setRecorderError(err instanceof RecordingFormatUncheckedError ? t("room.recordingNeedsCheck") : err instanceof Error ? err.message : String(err));
       },
       onRecovered: () => setRecorderError(null),
       onLocalActive: setLocalActive,
@@ -143,7 +171,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
 
   const recording = state?.recording?.status === "recording" ? state.recording : null;
   // A producer's device records nothing: it never follows the recording.
-  const producer = !!ready.producer;
+  const producer = !!ready.producer || !!ready.callOnly;
   useEffect(() => {
     if (ended || producer || !navigator.mediaDevices) return;
     return watchInputRecovery(
@@ -170,7 +198,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   const blurLate = !!recording && !blurAtStart.current?.covered;
 
   // Closing the tab now would lose what hasn't reached the server yet.
-  const unsent = !!recording || localActive || (upload !== null && !upload.idle);
+  const unsent = (!ready.callOnly && !!recording) || localActive || (upload !== null && !upload.idle);
   useEffect(() => {
     if (!unsent) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -221,6 +249,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
     micMuted,
     headphones: ready.choice.headphones,
     recorderError,
+    recordingUnavailable: !!ready.callOnly,
     cameraBlack,
     clockOffsetMs: ready.clock?.offsetMs ?? 0,
     callAudio: call.peers.flatMap((p) => (p.audio ? [p.audio.mediaStreamTrack] : [])),
@@ -410,6 +439,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
   for (const h of health) if (!staleIds.has(h.participantId) && h.alerts.includes("upload_behind")) behind.set(h.participantId, h.uploadBehindS);
   const badges = new Map([...behind].map(([id, s]) => [id, behindText(s)]));
   for (const h of health) if (!staleIds.has(h.participantId) && h.alerts.includes("upload_refused")) badges.set(h.participantId, "Uploads refused");
+  for (const h of health) if (!staleIds.has(h.participantId) && h.alerts.includes("recording_unavailable")) badges.set(h.participantId, t("room.recordingUnavailable"));
   for (const id of staleIds) if (id !== ticket.participantId) badges.set(id, "Not reporting");
   // Who needs the host's attention, in words: shown in the full-screen view, where the panel is hidden.
   const pastLateStart = usePast(recording ? recording.startedAt + LATE_START_MS - offsetMs : null);
@@ -420,8 +450,8 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
         const report = health.find((h) => h.participantId === p.id);
         if (present && !present.has(p.id)) reasons.push("Not connected");
         if (staleIds.has(p.id)) reasons.push("Not reporting");
-        else if (report) reasons.push(...report.alerts.filter((a) => a !== "no_headphones").map((a) => alertLabel(a, report.uploadBehindS)));
-        if (recording && pastLateStart && !p.producer && !state?.uploads.some((u) => u.participantId === p.id)) reasons.push("Not recording yet");
+        else if (report) reasons.push(...report.alerts.filter((a) => a !== "no_headphones").map((a) => a === "recording_unavailable" ? t("room.recordingUnavailable") : alertLabel(a, report.uploadBehindS)));
+        if (recording && pastLateStart && !p.producer && !report?.alerts.includes("recording_unavailable") && !state?.uploads.some((u) => u.participantId === p.id)) reasons.push("Not recording yet");
         return reasons.length > 0 ? [{ id: p.id, name: p.displayName, reasons }] : [];
       });
 
@@ -436,6 +466,8 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
           open until the upload finishes.
         </Notice>
       )}
+      {ready.callOnly && <Notice tone="warn">{t("room.callOnlyNotice")}</Notice>}
+      {captureLow && !cameraOff && <Notice tone="warn">{t("recording.captureSlow")}</Notice>}
       {recorderError && <Notice tone="danger">Recording problem: {recorderError}</Notice>}
       {screenNote && (
         <Notice tone="warn" data-testid="screen-note">
@@ -460,7 +492,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
           )}
         </div>
       )}
-      {micMuted && recording && <AlertLine>{t("room.muted")}</AlertLine>}
+      {micMuted && recording && !ready.callOnly && <AlertLine>{t("room.muted")}</AlertLine>}
       {callLive && call.cameraUnavailable && <AlertLine>{t("room.call.cameraUnavailable")}</AlertLine>}
       {screenMayLock && awake && <AlertLine>{t("room.screenOn")}</AlertLine>}
     </>
@@ -614,6 +646,7 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
           uploads={lastRecording ? state!.uploads : []}
           upload={upload}
           finishing={localActive}
+          callOnly={!!ready.callOnly}
         />
       ) : (
         <div className="flex flex-1 flex-col lg:flex-row">
@@ -884,11 +917,12 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
                         hasRecording={!!state.recording}
                         behindS={behind.has(p.id) ? (behind.get(p.id) ?? null) : undefined}
                         stale={staleIds.has(p.id)}
+                        unavailable={!staleIds.has(p.id) && !!health.find(h => h.participantId === p.id)?.alerts.includes("recording_unavailable")}
                       />
                     );
                   })}
 
-                <LocalUploadStatus recording={!!recording} finishing={!recording && localActive} upload={upload} offsetMs={offsetMs} />
+                <LocalUploadStatus recording={!!recording && !ready.callOnly} finishing={!recording && localActive} upload={upload} offsetMs={offsetMs} />
 
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-divider bg-canvas px-5 py-[11px] text-[14.5px] text-muted">
                   <span className="flex min-w-0 flex-[1_1_240px] items-center gap-2">
@@ -952,6 +986,8 @@ export function Room({ ticket, ready }: { ticket: SessionTicket; ready: ReadyToJ
                             <span className="text-[14.5px] text-muted" data-testid="producer-row">
                               Producer · not recorded
                             </span>
+                          ) : isHost && state?.recording && !state.uploads.some(u => u.participantId === p.id) && !staleIds.has(p.id) && health.some(h => h.participantId === p.id && h.alerts.includes("recording_unavailable")) ? (
+                            <span className="text-[14.5px] text-warn-strong">{t("room.recordingUnavailable")}</span>
                           ) : isHost && state?.recording ? (
                             <ParticipantUpload
                               upload={state.uploads.find((u) => u.participantId === p.id)}
@@ -1205,6 +1241,7 @@ function TrackRow({
   hasRecording,
   behindS,
   stale,
+  unavailable,
 }: {
   name: string;
   self: boolean;
@@ -1220,7 +1257,9 @@ function TrackRow({
   behindS: number | null | undefined;
   /** Their device has stopped reporting (offline, asleep or left). */
   stale: boolean;
+  unavailable: boolean;
 }) {
+  const { t } = useT();
   const off = !recording || muted || away;
   const talking = speaking && !off;
   const voice = muted ? "Muted" : away ? "Not connected" : !recording ? "Ready" : !callLive ? "" : talking ? "Speaking" : "Listening";
@@ -1239,6 +1278,8 @@ function TrackRow({
           ? { tone: "warn", icon: ICON.alert, text: "Not reporting" }
           : behindS !== undefined
             ? { tone: "warn", icon: ICON.cloudUp, text: behindText(behindS) }
+            : !upload && unavailable
+              ? { tone: "warn", icon: ICON.alert, text: t("room.recordingUnavailable") }
             : upload
               ? { tone: recording ? "ok" : "warn", icon: ICON.cloudUp, text: "Uploading" }
               : { tone: "idle", icon: ICON.clock, text: recording ? "Waiting" : "Nothing" };
@@ -1359,6 +1400,7 @@ function TalkShare({ share }: { share: number }) {
 
 /** The host's view of one person's quality alerts; "Not reporting" when their device went quiet. */
 function HealthChips({ health, offsetMs }: { health: SessionState["health"][number] | undefined; offsetMs: number }) {
+  const { t } = useT();
   const [now, setNow] = useState(localNow);
   useEffect(() => {
     const id = setInterval(() => setNow(localNow()), 5000);
@@ -1368,7 +1410,7 @@ function HealthChips({ health, offsetMs }: { health: SessionState["health"][numb
   const stale = now + offsetMs - health.reportedAt > STALE_REPORT_MS;
   const chips = stale
     ? [{ key: "stale", label: "Not reporting (offline, asleep or left?)", info: false }]
-    : health.alerts.map((a) => ({ key: a, label: alertLabel(a, health.uploadBehindS), info: a === "no_headphones" }));
+    : health.alerts.map((a) => ({ key: a, label: a === "recording_unavailable" ? t("room.recordingUnavailable") : alertLabel(a, health.uploadBehindS), info: a === "no_headphones" }));
   if (chips.length === 0) return null;
   return (
     <span className="flex flex-wrap gap-1.5" data-testid="health">
@@ -1436,6 +1478,7 @@ function EndedView({
   uploads,
   upload,
   finishing,
+  callOnly,
 }: {
   ticket: SessionTicket;
   isHost: boolean;
@@ -1445,6 +1488,7 @@ function EndedView({
   uploads: SessionState["uploads"];
   upload: UploadProgress | null;
   finishing: boolean;
+  callOnly: boolean;
 }) {
   const { t } = useT();
   const ownSent = upload?.uploadedBytes ?? 0;
@@ -1461,7 +1505,7 @@ function EndedView({
           const done = !missing && u!.tracks > 0 && u!.completeTracks === u!.tracks;
           return { name: p.displayName, done, missing, label: missing ? "Missing recorded chunks" : done ? "Received" : `Still arriving · ${mb(u!.bytes)} so far`, pct: done ? 100 : null };
         })
-    : [
+    : callOnly && ownDone && !ownMissing ? [] : [
         {
           name: selfName,
           done: ownDone && !ownMissing,
@@ -1488,6 +1532,8 @@ function EndedView({
       : allDone
         ? "Every recording has arrived. Your files will be ready to download in a few minutes."
         : "Guest recordings are still arriving. Your upload is finished, so you can leave this page."
+    : callOnly && ownDone && !ownMissing
+      ? t("room.callOnlyNotice")
     : !ownDone
       ? t("end.sending")
       : ownMissing
@@ -1558,7 +1604,7 @@ function EndedView({
         )}
         {!isHost && (
           <Notice tone={allDone ? "ok" : "warn"}>
-            {ownDone ? (ownMissing ? t("end.missingChunks") : t("end.free")) : t("end.reopen")}
+            {callOnly && ownDone && !ownMissing ? t("room.callOnlyNotice") : ownDone ? (ownMissing ? t("end.missingChunks") : t("end.free")) : t("end.reopen")}
           </Notice>
         )}
         {!isHost && ownMissing && !ownDone && <Notice tone="warn">{t("end.missingChunks")}</Notice>}

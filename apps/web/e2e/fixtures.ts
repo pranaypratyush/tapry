@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as base, expect, webkit, type Browser, type BrowserContext, type BrowserContextOptions, type Locator, type Page } from "@playwright/test";
 
+import { PREFLIGHT_TIMESLICE_MS } from "../src/lib/media/recording-preflight";
+
 export const PASSWORD = "e2e-only-throwaway-password";
 export const HOST_EMAIL = "host@tapry.test";
 
@@ -71,23 +73,28 @@ export const test = base.extend<{
     await page.addInitScript(() => {
       document.addEventListener("play", (e) => ((e.target as HTMLMediaElement).muted = true), true);
     });
-    // Record which formats MediaRecorder was actually created with.
-    await page.addInitScript((mp4Only: boolean) => {
+    // Count session recorders separately from the short green-room samples.
+    await page.addInitScript(({ mp4Only, preflightTimeslice }) => {
       const MR = window.MediaRecorder;
       if (!MR) return;
       const w = window as unknown as { __recordedMimeTypes: string[] };
       w.__recordedMimeTypes = [];
       class Spy extends MR {
+        private format: string;
         constructor(stream: MediaStream, options?: MediaRecorderOptions) {
           super(stream, options);
-          w.__recordedMimeTypes.push(options?.mimeType ?? "");
+          this.format = options?.mimeType ?? "";
+        }
+        start(timeslice?: number) {
+          super.start(timeslice);
+          if (timeslice !== undefined && timeslice !== preflightTimeslice) w.__recordedMimeTypes.push(this.format);
         }
         static isTypeSupported(type: string) {
           return mp4Only && type.includes("webm") ? false : MR.isTypeSupported(type);
         }
       }
       window.MediaRecorder = Spy as typeof MediaRecorder;
-    }, forceMp4);
+    }, { mp4Only: forceMp4, preflightTimeslice: PREFLIGHT_TIMESLICE_MS });
     await use(page);
   },
 });
@@ -97,20 +104,21 @@ export { expect };
 export const recordedMimeTypes = (page: Page) =>
   page.evaluate(() => (window as unknown as { __recordedMimeTypes?: string[] }).__recordedMimeTypes ?? []);
 
-/** Sign up the admin on a fresh server, or sign in when an earlier test already did. */
+/** Set up the host's real session cookie without depending on login-page hydration. */
+export async function authenticateHost(page: Page) {
+  const credentials = { email: HOST_EMAIL, password: PASSWORD };
+  const login = await page.request.post("/api/auth/login", { data: credentials });
+  if (login.status() === 401) {
+    const signup = await page.request.post("/api/auth/signup", {
+      data: { ...credentials, name: "Dev Host", setupToken: "e2e-setup-code-12345" },
+    });
+    expect(signup.status()).toBe(201);
+  } else expect(login.status()).toBe(200);
+}
+
 export async function signInHost(page: Page) {
-  await page.goto("/");
-  const fresh = await page.getByRole("link", { name: "Create admin account" }).isVisible();
-  if (fresh) {
-    await page.getByRole("link", { name: "Create admin account" }).click();
-    await page.getByLabel("Your name").fill("Dev Host");
-    await page.getByLabel("Setup code").fill("e2e-setup-code-12345"); // playwright.config.ts sets SETUP_TOKEN
-  } else {
-    await page.getByRole("link", { name: "Log in" }).click();
-  }
-  await page.getByLabel("Email").fill(HOST_EMAIL);
-  await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: fresh ? "Create account" : "Log in" }).click();
+  await authenticateHost(page);
+  await go(page, "/studios");
   // /studios redirects on to the newest show (or New studio): wait for that, or the test's next
   // navigation races it ("interrupted by another navigation").
   await expect(page).toHaveURL(/\/studios\/(new|std_[\w-]+)$/);
