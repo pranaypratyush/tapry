@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FfmpegError, run, withCancel } from "../src/ffmpeg.js";
@@ -1494,6 +1494,36 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           expect(out.failed).toEqual(durationMs === 6000 ? [] : [{ ...SAM_VIDEO[0], blurFallbackMs: 5100 }]);
         });
 
+        it.each([undefined, "true"])("blurs a camera with a missing mask upload only while blur is on (direct %s)", async (direct) => {
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const reference = await render(`mask-upload-reference-${direct}`, camera({ filters: undefined, endOffsetMs: 2500 }));
+            const out = await render(`mask-upload-gap-${direct}`, camera({
+              filters: undefined,
+              filterSpans: [{ fromMs: 600, toMs: 1800, filters: BLUR }, ...from(2100)],
+              endOffsetMs: 2500,
+              blurForMissingMask: true,
+            }));
+            expect(basename(out.video.path)).toBe(direct ? "track-0.mp4" : "trk_v.mp4");
+            for (const kind of ["video", "combined"] as const) {
+              for (const side of ["left", "right"] as const) {
+                const kept = (t: number) => detail(out[kind].path, side, t) / detail(reference[kind].path, side, t);
+                expect(kept(0.5666)).toBeGreaterThan(0.8);
+                expect(kept(0.6)).toBeLessThan(0.25);
+                expect(kept(1.7666)).toBeLessThan(0.25);
+                expect(kept(1.8)).toBeGreaterThan(0.8);
+                expect(kept(2.1)).toBeLessThan(0.25);
+                expect(kept(2.8)).toBeLessThan(0.25);
+              }
+            }
+            expect(out.failed).toEqual([]);
+            expect(out.skipped).toEqual([]);
+            expect(out.directFallback).not.toHaveBeenCalled();
+          } finally {
+            vi.unstubAllEnvs();
+          }
+        });
+
         it("keeps a video without a usable mask as recorded and reports the miss", async () => {
           const none = await render("blur-part-none", camera({ filters: undefined, filterSpans: from(1500) }));
           expect(none.failed).toEqual(SAM_VIDEO);
@@ -1550,18 +1580,43 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
           await expectUnblurred("blur-stub", camera({ mask: { rawPath: stub, offsetMs: 0 } }));
         });
 
-        it("a mask that ends, starts or pauses more than a second short of the video", async () => {
-          const short = await makeMask("mask-short.webm", 1.5);
-          await expectUnblurred("blur-short", camera({ mask: { rawPath: short, offsetMs: 0 } }));
-          await expectUnblurred("blur-mistimed", camera({ mask: { rawPath: leftMask, offsetMs: 1400 } }));
-          // The device stopped making the mask for a while (frames from 0.6 s to 2.4 s are missing).
-          const paused = join(dir, "mask-paused.webm");
-          await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=black:s=256x144:r=15:d=3,drawbox=x=0:y=0:w=128:h=144:color=white:t=fill",
-            "-vf", "select='lt(t,0.6)+gt(t,2.4)'", "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "200k", "-an", paused]);
-          await expectUnblurred("blur-paused", camera({ mask: { rawPath: paused, offsetMs: 0 } }));
+        it.each([
+          [undefined, "interior"], ["true", "interior"],
+          [undefined, "edges"], ["true", "edges"],
+        ] as const)("protects a single-choice mask gap (direct %s, %s)", async (direct, gap) => {
+          const mask = gap === "edges" ? await makeMask("short-single-choice-mask.webm", 0.55) : join(dir, "paused-single-choice-mask.webm");
+          if (gap === "interior") {
+            await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "color=black:s=256x144:r=15:d=3,drawbox=x=0:y=0:w=128:h=144:color=white:t=fill",
+              "-vf", "select='lt(t,0.6)+gt(t,2.1)'", "-fps_mode", "vfr", "-c:v", "libvpx", "-deadline", "realtime", "-an", mask]);
+          }
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const reference = await render(`single-choice-clear-${direct}-${gap}`, camera({ filters: undefined }));
+            const rendered = await render(`single-choice-blur-${direct}-${gap}`, camera({
+              mask: { rawPath: mask, offsetMs: gap === "edges" ? 1400 : 0 },
+            }));
+            expect(basename(rendered.video.path)).toBe(direct ? "track-0.mp4" : "trk_v.mp4");
+            for (const kind of ["video", "combined"] as const) {
+              const kept = (side: "left" | "right", at: number) =>
+                detail(rendered[kind].path, side, at) / detail(reference[kind].path, side, at);
+              for (const at of gap === "edges" ? [0.4, 2.8] : [1.5]) {
+                expect(kept("left", at), `${kind} foreground at ${at}s`).toBeLessThan(0.25);
+                expect(kept("right", at), `${kind} background at ${at}s`).toBeLessThan(0.25);
+              }
+              for (const at of gap === "edges" ? [1.7] : [0.3, 2.5]) {
+                expect(kept("left", at), `${kind} foreground at ${at}s`).toBeGreaterThan(0.8);
+                expect(kept("right", at), `${kind} background at ${at}s`).toBeLessThan(0.25);
+              }
+            }
+            expect(rendered.failed).toEqual([]);
+            expect(rendered.skipped).toEqual([]);
+            expect(rendered.directFallback).not.toHaveBeenCalled();
+          } finally {
+            vi.unstubAllEnvs();
+          }
         });
 
-        it("but a mask short by under a second is used: that stretch is blurred whole", async () => {
+        it("uses whole-frame blur for a mask short by under a second", async () => {
           const nearly = await makeMask("mask-nearly.webm", 2.4);
           const out = await render("blur-nearly", camera({ mask: { rawPath: nearly, offsetMs: 0 } }));
           expect(out.failed).toEqual([]);

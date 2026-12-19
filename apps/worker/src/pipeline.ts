@@ -34,8 +34,8 @@ export interface TrackInput {
   endOffsetMs?: number;
   /**
    * For a camera track whose filters blur the background: the mask the person's device recorded
-   * with it. Left out, unreadable or not covering the video: the file is rendered without the
-   * blur and `onFilterFailed` says so. A mask can only ever add the blur, never cost the file.
+   * with it. Readable masks keep blur on through uncovered intervals. If the mask is absent
+   * or unreadable, `onFilterFailed` reports the miss unless a known upload gap requires blur.
    */
   mask?: MaskInput;
   /**
@@ -47,6 +47,8 @@ export interface TrackInput {
   filterSpans?: FilterSpan[];
   /** With `filterSpans` that blur: the person's masks, each used for the time it covers. */
   masks?: MaskInput[];
+  /** A finalized mask lost upload chunks. Protect blur-on intervals without usable mask coverage. */
+  blurForMissingMask?: boolean;
 }
 
 /** Pre-render settings: validation and fallback may still remove an effect or mask.
@@ -93,6 +95,8 @@ export interface MaskInput {
   rawPath: string;
   /** Mask start minus recording start, server clock (the mask's own, not the camera's). */
   offsetMs: number;
+  /** A recovered mask may end before its camera even when all committed chunks are present. */
+  interrupted?: boolean;
 }
 
 /** A track or file left out because ffmpeg couldn't read or render it. */
@@ -924,18 +928,15 @@ async function directCameraPicture(
   const scale = multi ? canvas.scale : `scale=-2:${height}`;
   const frame = multi ? canvas.pad : "";
   const source = multi ? `[raw${index}]` : `[${index}:v]`;
-  const wantsBlur = effects.mode === "timeline" ? effects.spans.some((span) => span.filters.background === "blur") :
-    effects.filters?.background === "blur";
-  const mask = wantsBlur && effects.mode === "legacy" ? await usableMask(track, effects.mask, { opts }) : null;
-  const timed = wantsBlur && effects.mode === "timeline" ? await timedMasks(track, effects.spans, effects.masks, { opts }) : null;
-  if ((effects.mode === "timeline" ? timed?.missed : wantsBlur && !mask) && !unfiltered.has(track.participantId)) {
+  const { mask, timed, missed } = await cameraBlur(track, effects, { opts }, multi);
+  if (missed && !unfiltered.has(track.participantId)) {
     unfiltered.set(track.participantId, track);
   }
 
   if (timed) recordBlurFallback(track, timed.fallback);
   const picture = { look, align, scale: multi ? `${scale}:force_divisible_by=2` : scale, frame, height, fps, mirror };
   const masks = timed?.masks ?? (mask ? [mask] : []);
-  if (!masks.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
+  if (!masks.length && !timed?.uncovered.length) return `${source}${[look, align, scale, frame, mirror, "format=yuv420p"].filter(Boolean).join(",")},`;
 
   const blur = mask ? backgroundBlurGraph({ ...picture, maskOffsetMs: mask.offsetMs }) :
     timedBlurGraph({ ...picture, masks: timed!.masks, uncovered: timed!.uncovered, blurOffAt: timed!.blurOffAt });
@@ -1461,10 +1462,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
   const isScreen = track.kind === "screen";
   const shareEnd = screenBlackout(video.blackFromMs);
   const align = videoAlignmentFilters(plan, video, isScreen);
-  // Background blur needs a mask that covers this video; without one the file is made without it.
-  const wantsBlur = effects.mode === "timeline" ? effects.spans.some((f) => f.filters.background === "blur") : effects.filters?.background === "blur";
-  const mask = wantsBlur && effects.mode === "legacy" ? await usableMask(track, effects.mask, ctx) : null;
-  const timedBlur = wantsBlur && effects.mode === "timeline" ? await timedMasks(track, effects.spans, effects.masks, ctx) : null;
+  const { mask, timed: timedBlur, missed } = await cameraBlur(track, effects, ctx, multi);
   const mirror = isScreen ? "" : mirrorFilter(track, opts.durationMs);
   const cleanRanges = spans ? spanRanges(spans, (f) => f.noiseRemoval, opts.durationMs) : [];
   const wantsClean = effects.mode === "timeline" ? cleanRanges.length > 0 : !!effects.filters?.noiseRemoval;
@@ -1490,7 +1488,7 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
       clean = audioCleanFilters(effects.mode === "timeline" ? { ...NO_FILTERS, noiseRemoval: true } : effects.filters, { noiseFloorDb, delaySamples: await denoiseDelay(ctx) });
       if (spans) clean = timedCleanFilters(clean, cleanRanges);
     }
-    const picture = timedBlur?.masks.length
+    const picture = timedBlur && (timedBlur.masks.length || timedBlur.uncovered.length)
       ? [...timedBlur.masks.flatMap((m) => [...RAW_INPUT_FLAGS, "-i", m.rawPath]),
           ...await complexFilterArgs(timedBlurGraph({
             look, align, height: h, fps: video.fps, mirror,
@@ -1525,17 +1523,18 @@ async function renderPiece(track: TrackInput, path: string, ctx: RenderContext &
     );
   } catch (err) {
     if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
-    // A filter this ffmpeg can't run, or a mask it can't read, must never cost someone their
-    // file: first without the blur (their look stays), then as recorded.
+    // Retry without a damaged mask input. A known upload gap still requires blur
+    // on retry, even if that means skipping a piece whose blur graph cannot render.
     if (mask) return renderPiece({ ...track, mask: undefined }, path, ctx);
-    if (timedBlur?.masks.length) return renderPiece({ ...track, masks: undefined }, path, ctx);
+    if (timedBlur?.masks.length) return renderPiece({ ...track, mask: undefined, masks: undefined }, path, ctx);
+    if (timedBlur?.uncovered.length) throw err;
     if (!(look || wantsClean || mirror)) throw err;
     const rendered = await renderPiece({ ...track, filters: undefined, filterSpans: undefined, masks: undefined }, path, ctx);
     // Only now: had it failed again, the track is unreadable (skipped), not the filters.
     ctx.filterFailed?.(track);
     return rendered;
   }
-  if (spans ? timedBlur?.missed : wantsBlur && !mask) ctx.filterFailed?.(track);
+  if (missed) ctx.filterFailed?.(track);
   if (timedBlur) ctx.recordBlurFallback?.(track, timedBlur.fallback);
   return hasAudio;
 }
@@ -1559,27 +1558,50 @@ function blurFallbackNotices(opts: PipelineOptions) {
   };
 }
 
-/**
- * Intersect the masks with the camera's blur-on stretches. When at least one mask can be
- * used, uncovered time gets whole-frame blur. Without any usable mask the track is a miss.
- */
-async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: MaskInput[] | undefined, { opts }: Pick<RenderContext, "opts">) {
-  const videoStart = Math.max(0, track.offsetMs);
-  const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
-  const blurOn = spanRanges(spans, (f) => f.background === "blur", opts.durationMs);
-  const wanted = blurOn
-    .map(([a, b]): [number, number] => [Math.max(a, videoStart), Math.min(b, videoEnd)])
-    .filter(([a, b]) => b > a);
-  const masks: Array<TimedMask & { rawPath: string; sourceRange: TimeRange; gaps: TimeRange[] }> = [];
-  for (const mask of selectedMasks ?? []) {
-    let times: number[];
+type ProbedMask = MaskInput & { times: number[] };
+
+async function cameraBlur(track: TrackInput, effects: EffectiveEffects, { opts }: Pick<RenderContext, "opts">, multi: boolean) {
+  const spans = effects.mode === "timeline" ? effects.spans :
+    effects.filters?.background === "blur" ? [{ fromMs: 0, toMs: null, filters: effects.filters }] : [];
+  if (!spans.some((span) => span.filters.background === "blur")) return { mask: null, timed: null, missed: false };
+  const candidates = effects.mode === "timeline" ? effects.masks ?? [] :
+    effects.mask && !track.blurForMissingMask ? [effects.mask] : [];
+  const masks: ProbedMask[] = [];
+  for (const mask of candidates) {
     try {
-      times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS, opts.timeoutMs);
+      const times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS, opts.timeoutMs);
+      if (times.length >= 2) masks.push({ ...mask, times });
     } catch (err) {
       if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
-      continue;
     }
-    if (times.length < 2) continue;
+  }
+
+  if (effects.mode === "legacy") {
+    const mask = masks[0];
+    if (mask && !mask.interrupted && maskCoversVideo(track, mask, opts.durationMs)) {
+      return { mask, timed: null, missed: false };
+    }
+    if (!mask && !track.blurForMissingMask) return { mask: null, timed: null, missed: true };
+  }
+  const timed = timedMasks(track, spans, masks, opts.durationMs, multi);
+  return { mask: null, timed, missed: timed.missed };
+}
+
+/** Intersect readable masks with blur-on time. Uncovered intervals use whole-frame blur. */
+function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks: ProbedMask[], durationMs: number, multi: boolean) {
+  const videoStart = Math.max(0, track.offsetMs);
+  const videoEnd = Math.min(track.endOffsetMs ?? durationMs, durationMs);
+  const blurOn = spanRanges(spans, (f) => f.background === "blur", durationMs);
+  // Alignment can show camera pixels after the reported end, including a cloned
+  // tail for a lone camera. Keep that tail covered when a mask was admitted.
+  const useFallback = selectedMasks.length > 0 || track.blurForMissingMask;
+  const blurEnd = useFallback ? durationMs : videoEnd;
+  const wanted = blurOn
+    .map(([a, b]): [number, number] => [Math.max(a, videoStart), Math.min(b, blurEnd)])
+    .filter(([a, b]) => b > a);
+  const masks: Array<TimedMask & { rawPath: string; sourceRange: TimeRange; gaps: TimeRange[] }> = [];
+  for (const mask of selectedMasks) {
+    const { times } = mask;
     const from = mask.offsetMs + times[0]!;
     const to = mask.offsetMs + times.at(-1)!;
     const ranges: TimeRange[] = [];
@@ -1603,8 +1625,8 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
     masks.push({ rawPath: mask.rawPath, maskOffsetMs: mask.offsetMs, ranges, sourceRange: [from, to], gaps: mergeTimeRanges(gaps) });
   }
   const coverage = mergeTimeRanges(masks.flatMap((m) => m.ranges));
-  const uncovered = masks.length ? subtractTimeRanges(mergeTimeRanges(wanted), coverage) : [];
-  const missed = !masks.length && wanted.length > 0;
+  const uncovered = useFallback ? subtractTimeRanges(mergeTimeRanges(wanted), coverage) : [];
+  const missed = !useFallback && wanted.length > 0;
 
   // Match the overlay order. A working mask can replace the fallback beneath it, while
   // the mask's short padded edges contribute whole-frame blur of their own.
@@ -1618,31 +1640,22 @@ async function timedMasks(track: TrackInput, spans: FilterSpan[], selectedMasks:
   }
   // A look change can split a blur-on span. A camera cut can shorten it.
   // Only an actual end of blur-on time switches off the fallback.
-  const blurOffAt = new Set(mergeTimeRanges(blurOn).map(([, end]) => end).filter((end) => end < opts.durationMs));
-  return { masks, uncovered, fallback, missed, blurOffAt };
+  const blurOffAt = new Set(mergeTimeRanges(blurOn).map(([, end]) => end).filter((end) => end < durationMs));
+  // Reconnect pieces use black padding. Avoid counting that padding as a blur fallback.
+  const reportableFallback = multi
+    ? fallback.map(([a, b]): TimeRange => [a, Math.min(b, videoEnd)]).filter(([a, b]) => b > a)
+    : fallback;
+  return { masks, uncovered, fallback: reportableFallback, missed, blurOffAt };
 }
 
-/**
- * The track's mask, when it can be trusted for the whole of this video: readable, and leaving
- * no more than MASK_MAX_GAP_MS uncovered at the start, the end, or between two of its frames
- * (see there for why). Its frame times are read from the file itself, not taken on trust.
- */
-async function usableMask(track: TrackInput, mask: MaskInput | undefined, { opts }: Pick<RenderContext, "opts">): Promise<MaskInput | null> {
-  if (!mask) return null;
-  let times: number[];
-  try {
-    times = await probeFrameTimesMs(opts.ffprobe, mask.rawPath, RAW_FORMATS, opts.timeoutMs);
-  } catch (err) {
-    if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
-    return null;
-  }
-  if (times.length < 2) return null;
+/** Keep the established graph when the legacy mask covers the whole camera piece. */
+function maskCoversVideo(track: TrackInput, mask: ProbedMask, durationMs: number): boolean {
+  const { times } = mask;
   const videoStart = Math.max(0, track.offsetMs);
-  const videoEnd = Math.min(track.endOffsetMs ?? opts.durationMs, opts.durationMs);
-  if (mask.offsetMs + times[0]! - videoStart > MASK_MAX_GAP_MS) return null;
-  if (videoEnd - (mask.offsetMs + times.at(-1)!) > MASK_MAX_GAP_MS) return null;
-  for (let i = 1; i < times.length; i++) if (times[i]! - times[i - 1]! > MASK_MAX_GAP_MS) return null;
-  return mask;
+  const videoEnd = Math.min(track.endOffsetMs ?? durationMs, durationMs);
+  if (mask.offsetMs + times[0]! - videoStart > MASK_MAX_GAP_MS) return false;
+  if (videoEnd - (mask.offsetMs + times.at(-1)!) > MASK_MAX_GAP_MS) return false;
+  return !times.some((time, i) => i > 0 && time - times[i - 1]! > MASK_MAX_GAP_MS);
 }
 
 function pieceCanvas(height: number) {

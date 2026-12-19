@@ -259,7 +259,7 @@ export class UploadService {
       }
       const [track] = await tx.query<Pick<TrackRow, "kind" | "status">>("SELECT kind, status FROM tracks WHERE id = $1", [trackId]);
       if (track!.kind === "mask") {
-        if (track!.status !== "complete") return;
+        if (track!.status === "recording") return;
         const [updated] = await tx.query<{ whole: boolean }>(
           `UPDATE tracks SET missing_seqs = array_remove(missing_seqs, $2), last_seq = greatest(last_seq, $2)
            WHERE id = $1 RETURNING coalesce(cardinality(missing_seqs), 0) = 0 AS whole`,
@@ -331,8 +331,8 @@ export class UploadService {
         `UPDATE tracks SET status = $2, stopped_at = $3, last_seq = $4, missing_seqs = $5 WHERE id = $1`,
         [trackId, status, body.stoppedAt, lastSeq, missingSeqs],
       );
-      // A whole mask becomes a render input upon completion.
-      if (track!.kind === "mask" && status === "complete" && max_seq !== null && missingSeqs.length === 0) {
+      // Completion can make a mask usable or confirm a gap that needs whole-frame blur.
+      if (track!.kind === "mask" && (missingSeqs.length > 0 || max_seq !== null)) {
         await tx.query("UPDATE recordings SET media_version = media_version + 1 WHERE id = $1", [owned.recording_id]);
       }
       return { result: { trackId, status, lastSeq, missingSeqs }, notify: await this.scheduleProcessing(owned.recording_id, tx) };

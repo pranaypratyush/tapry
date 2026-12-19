@@ -1678,13 +1678,14 @@ export class JobRunner {
        ORDER BY p.created_at, t.kind`,
       params,
     );
-    // Masks (background blur): only whole ones are any use. One still uploading, cut short or
-    // missing a chunk is left out, and the pipeline then makes that video without the blur and says so.
-    const masks = await tx.query<{ id: string; participant_id: string; started_at: number }>(
-      `SELECT t.id, t.participant_id, t.started_at FROM tracks t
-       WHERE t.recording_id = $1 AND t.kind = 'mask' AND t.status = 'complete' AND coalesce(cardinality(t.missing_seqs), 0) = 0
+    // A recovered mask can still cover its readable prefix.
+    const masks = await tx.query<{ id: string; participant_id: string; started_at: number; status: "complete" | "interrupted"; last_seq: number | null; missing_count: number }>(
+      `SELECT t.id, t.participant_id, t.started_at, t.status, t.last_seq, coalesce(cardinality(t.missing_seqs), 0)::int AS missing_count
+       FROM tracks t
+       WHERE t.recording_id = $1 AND t.kind = 'mask'
+         AND t.status IN ('complete', 'interrupted')
          AND ($2::text IS NULL OR t.participant_id = $2)
-         AND EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id)`,
+         AND (t.last_seq >= 0 OR cardinality(t.missing_seqs) > 0 OR EXISTS (SELECT 1 FROM chunks c WHERE c.track_id = t.id))`,
       params.slice(0, 2),
     );
 
@@ -1702,7 +1703,7 @@ export class JobRunner {
     if (tracks.length > 0) {
       const rows = await tx.query<RenderChunk>(
         "SELECT track_id, seq, storage_key, end_ts, bytes FROM chunks WHERE track_id = ANY($1::text[]) ORDER BY track_id, seq",
-        [[...tracks, ...masks].map(({ id }) => id)],
+        [[...tracks, ...masks.filter((m) => m.missing_count === 0)].map(({ id }) => id)],
       );
       for (const row of rows) {
         const track = chunks.get(row.track_id);
@@ -1739,6 +1740,8 @@ export class JobRunner {
 
     const inputs: TrackInput[] = [];
     let lastEnd = rec.started_at;
+    const hasSequenceGap = (parts: RenderChunk[]) =>
+      parts.some((c, n) => n === 0 ? c.seq !== 0 : c.seq !== parts[n - 1]!.seq + 1);
     /** A track's chunks from storage, joined in order. */
     const collect = async (trackId: string) => {
       const parts = chunks.get(trackId) ?? [];
@@ -1757,39 +1760,32 @@ export class JobRunner {
       await rm(dir, { recursive: true, force: true });
       return {
         rawPath,
-        hasGaps: parts.some((c, n) => n === 0 ? c.seq !== 0 : c.seq !== parts[n - 1]!.seq + 1),
+        hasGaps: hasSequenceGap(parts),
         endTs: parts.reduce((end, c) => Math.max(end, c.end_ts), 0),
       };
     };
-    const collectedMasks = new Map<string, MaskInput | null>();
-    /**
-     * The mask recorded with a camera track: the person's mask that started nearest to it (a
-     * device starts the two together; someone who rejoined has one for each piece). Whether it
-     * really covers the video is the pipeline's to judge. A mask that can't be fetched is no mask.
-     */
-    const maskFor = async (t: { participant_id: string; started_at: number }): Promise<MaskInput | undefined> => {
-      const mine = masks.filter((m) => m.participant_id === t.participant_id);
-      const mask = mine.sort((a, b) => Math.abs(a.started_at - t.started_at) - Math.abs(b.started_at - t.started_at))[0];
-      if (!mask) return undefined;
-      if (!collectedMasks.has(mask.id)) {
+    type CollectedMask = MaskInput | "missingChunks" | null;
+    const collectedMasks = new Map<string, CollectedMask>();
+    const collectMask = async (mask: typeof masks[number]): Promise<CollectedMask> => {
+      const cached = collectedMasks.get(mask.id);
+      if (cached !== undefined) return cached;
+      const parts = chunks.get(mask.id) ?? [];
+      let result: CollectedMask = null;
+      // MediaRecorder chunks are pieces of one container. A missing piece can break
+      // decoding or alignment for later bytes, so only intact streams reach FFmpeg.
+      if (mask.missing_count > 0 || hasSequenceGap(parts) || (mask.last_seq ?? -1) > (parts.at(-1)?.seq ?? -1)) {
+        result = "missingChunks";
+      } else if (parts.length) {
         try {
-          const { rawPath, hasGaps } = await collect(mask.id);
-          collectedMasks.set(mask.id, hasGaps ? null : { rawPath, offsetMs: mask.started_at - rec.started_at });
+          const { rawPath } = await collect(mask.id);
+          result = { rawPath, offsetMs: mask.started_at - rec.started_at, interrupted: mask.status === "interrupted" };
         } catch (err) {
           throwIfCancelled();
           console.error(`[worker] could not fetch a mask of ${rec.id}:`, String(err).slice(0, 300));
-          collectedMasks.set(mask.id, null);
         }
       }
-      return collectedMasks.get(mask.id) ?? undefined;
-    };
-    const masksOf = async (participantId: string): Promise<MaskInput[]> => {
-      const found: MaskInput[] = [];
-      for (const m of masks.filter((m) => m.participant_id === participantId)) {
-        const mask = await maskFor({ participant_id: participantId, started_at: m.started_at });
-        if (mask && !found.includes(mask)) found.push(mask);
-      }
-      return found;
+      collectedMasks.set(mask.id, result);
+      return result;
     };
     for (const [i, t] of tracks.entries()) {
       if (reportProgress) await this.progress(rec, { stage: "collecting", done: i, total: tracks.length, current: t.display_name });
@@ -1799,9 +1795,22 @@ export class JobRunner {
       const timeline = t.kind === "screen" ? {} : timelines.get(t.participant_id);
       const filters = t.kind === "screen" ? undefined : timeline ? timeline.whole : filtersFor(t.filters).filters;
       const spans = timeline?.spans;
-      const mask = t.kind === "video" && filters?.background === "blur" ? await maskFor(t) : undefined;
-      // Blur that came and went: every whole mask of theirs, each good for the time it covers.
-      const blurMasks = t.kind === "video" && spans?.some((s) => s.filters.background === "blur") ? await masksOf(t.participant_id) : [];
+      const timedBlur = spans?.some((s) => s.filters.background === "blur");
+      const candidates = t.kind === "video" && (timedBlur || filters?.background === "blur")
+        ? masks.filter((m) => m.participant_id === t.participant_id) : [];
+      // Timed blur uses each mask for its own coverage. A single choice pairs each
+      // camera piece with the mask whose recorder started nearest to it.
+      if (!timedBlur) {
+        candidates.sort((a, b) => Math.abs(a.started_at - t.started_at) - Math.abs(b.started_at - t.started_at));
+        candidates.splice(1);
+      }
+      const blurMasks: MaskInput[] = [];
+      let blurForMissingMask = false;
+      for (const candidate of candidates) {
+        const mask = await collectMask(candidate);
+        if (mask === "missingChunks") blurForMissingMask = true;
+        else if (mask) blurMasks.push(mask);
+      }
       inputs.push({
         trackId: t.id,
         participantId: t.participant_id,
@@ -1812,9 +1821,9 @@ export class JobRunner {
         hasGaps: hasGaps || t.missing_count > 0,
         endOffsetMs: endTs - rec.started_at,
         ...(filters && { filters }),
-        ...(mask && { mask }),
         ...(spans && { filterSpans: spans }),
-        ...(blurMasks.length > 0 && { masks: blurMasks }),
+        ...(blurMasks.length > 0 && (timedBlur ? { masks: blurMasks } : { mask: blurMasks[0] })),
+        ...(blurForMissingMask && { blurForMissingMask }),
       });
     }
 
@@ -1879,7 +1888,9 @@ export class JobRunner {
     });
     if (!hasRequiredExports(files)) throw new Error("Required combined export is missing or has the wrong format");
     // Inputs and masks are no longer read after the pipeline returns.
-    await Promise.all([...new Set([...inputs.map((t) => t.rawPath), ...[...collectedMasks.values()].filter((m): m is MaskInput => m !== null).map((m) => m.rawPath)])].map((path) => rm(path, { force: true })));
+    const maskPaths = [...collectedMasks.values()].flatMap((m) => m && m !== "missingChunks" ? [m.rawPath] : []);
+    const rawPaths = new Set([...inputs.map((t) => t.rawPath), ...maskPaths]);
+    await Promise.all([...rawPaths].map((path) => rm(path, { force: true })));
 
 
     const guestIds = new Set(tracks.filter((track) => track.role === "guest").map((track) => track.participant_id));
