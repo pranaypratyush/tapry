@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { NO_FILTERS, type TrackFilters } from "@tapry/shared";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FfmpegError, run, withCancel } from "../src/ffmpeg.js";
@@ -1437,6 +1437,36 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
             filters: undefined, endOffsetMs: durationMs, filterSpans: from(0), masks: [{ rawPath: mask, offsetMs: 2800 }],
           }), durationMs);
           expect(out.failed).toEqual(durationMs === 6000 ? [] : [{ ...SAM_VIDEO[0], blurFallbackMs: 5100 }]);
+        });
+
+        it.each([undefined, "true"])("blurs a camera with a missing mask upload only while blur is on (direct %s)", async (direct) => {
+          vi.stubEnv("DIRECT_COMPOSITION", direct);
+          try {
+            const reference = await render(`mask-upload-reference-${direct}`, camera({ filters: undefined, endOffsetMs: 2500 }));
+            const out = await render(`mask-upload-gap-${direct}`, camera({
+              filters: undefined,
+              filterSpans: [{ fromMs: 600, toMs: 1800, filters: BLUR }, ...from(2100)],
+              endOffsetMs: 2500,
+              blurForMissingMask: true,
+            }));
+            expect(basename(out.video.path)).toBe(direct ? "track-0.mp4" : "trk_v.mp4");
+            for (const kind of ["video", "combined"] as const) {
+              for (const side of ["left", "right"] as const) {
+                const kept = (t: number) => detail(out[kind].path, side, t) / detail(reference[kind].path, side, t);
+                expect(kept(0.5666)).toBeGreaterThan(0.8);
+                expect(kept(0.6)).toBeLessThan(0.25);
+                expect(kept(1.7666)).toBeLessThan(0.25);
+                expect(kept(1.8)).toBeGreaterThan(0.8);
+                expect(kept(2.1)).toBeLessThan(0.25);
+                expect(kept(2.8)).toBeLessThan(0.25);
+              }
+            }
+            expect(out.failed).toEqual([]);
+            expect(out.skipped).toEqual([]);
+            expect(out.directFallback).not.toHaveBeenCalled();
+          } finally {
+            vi.unstubAllEnvs();
+          }
         });
 
         it("keeps a video without a usable mask as recorded and reports the miss", async () => {

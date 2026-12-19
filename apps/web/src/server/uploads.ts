@@ -331,8 +331,8 @@ export class UploadService {
         `UPDATE tracks SET status = $2, stopped_at = $3, last_seq = $4, missing_seqs = $5 WHERE id = $1`,
         [trackId, status, body.stoppedAt, lastSeq, missingSeqs],
       );
-      // A whole mask becomes a render input upon completion.
-      if (track!.kind === "mask" && status === "complete" && max_seq !== null && missingSeqs.length === 0) {
+      // Completion can make a mask usable or confirm a gap that needs whole-frame blur.
+      if (track!.kind === "mask" && (missingSeqs.length > 0 || (status === "complete" && max_seq !== null))) {
         await tx.query("UPDATE recordings SET media_version = media_version + 1 WHERE id = $1", [owned.recording_id]);
       }
       return { result: { trackId, status, lastSeq, missingSeqs }, notify: await this.scheduleProcessing(owned.recording_id, tx) };
