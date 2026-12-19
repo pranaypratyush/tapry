@@ -89,6 +89,10 @@ process.exit(result.status ?? 1);
     return { opts, encoders, skipped, commands };
   }
 
+  function audioEncoderArgs(args: string[]) {
+    return args.flatMap((arg, i) => arg === "-c:a" || arg === "-aac_coder" ? args.slice(i, i + 2) : []);
+  }
+
   async function expectPlayableVideo(path: string) {
     const codec = await run(ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", path]);
     expect(codec.trim()).toBe("h264");
@@ -104,6 +108,10 @@ process.exit(result.status ?? 1);
     expect(encoded.map((args) => args.slice(args.indexOf("-c:v"), args.indexOf("-r")))).toEqual([
       ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "4000000", "-bufsize", "8000000"],
       ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"],
+    ]);
+    expect(encoded.map(audioEncoderArgs)).toEqual([
+      ["-c:a", "aac", "-aac_coder", "fast"],
+      ["-c:a", "aac", "-aac_coder", "fast"],
     ]);
     await expectPlayableVideo(outputs[2]!.path);
   });
@@ -143,6 +151,12 @@ process.exit(result.status ?? 1);
     const outputFiles = (await commands()).filter((args) => args.at(-1)?.endsWith(".mp4") && args.includes("-c:v"));
     expect(outputFiles.map((args) => [args[args.indexOf("-c:v") + 1], args.at(-1)?.split("/").at(-1)])).toEqual([
       ["libx264", "camera.part.mp4"], ["libx264", "camera-rejoin.part.mp4"], ["h264_nvenc", "camera.mp4"], ["h264_nvenc", "combined.mp4"],
+    ]);
+    expect(outputFiles.map(audioEncoderArgs)).toEqual([
+      ["-c:a", "pcm_s16le"],
+      ["-c:a", "pcm_s16le"],
+      ["-c:a", "aac", "-aac_coder", "fast"],
+      ["-c:a", "aac", "-aac_coder", "fast"],
     ]);
     expect(outputFiles[2]).toEqual(expect.arrayContaining(["-cq", "20", "-rc", "vbr", "-maxrate", "4000000"]));
     const profile = outputFiles[2]!.indexOf("-profile:v");

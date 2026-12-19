@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 
 export class FfmpegError extends Error {
   constructor(
@@ -149,9 +149,39 @@ export function run(
       }
     });
     const stallMs = opts.watchProgress ? progressTimeoutMs() : undefined;
+    // Direct composition can rewrite several MP4s after media progress stops.
+    // Match each faststart flag to its output group and require an overall deadline.
+    const faststartPaths = stallMs !== undefined && opts.timeoutMs
+      ? (indices ?? [firstOutput]).flatMap((end, i, boundaries) => {
+        const start = (boundaries[i - 1] ?? -1) + 1;
+        const flags = args.slice(start, end);
+        return flags.some((arg, j) => arg === "-movflags" && flags[j + 1] === "+faststart") ? [args[end]!] : [];
+      })
+      : [];
     let watchdog: NodeJS.Timeout | undefined;
+    let windowStartedAt = 0;
     let pendingLine = "";
     let latestOutputTime = 0;
+    const checkStall = async () => {
+      if (faststartPaths.length) {
+        const outputTime = latestOutputTime;
+        const checkedAt = Date.now();
+        const files = await Promise.all(faststartPaths.map((path) => stat(path).catch(() => undefined)));
+        // Progress, exit or cancellation can arrive during the checks.
+        if (settled || failure || cancel?.aborted || latestOutputTime !== outputTime) return;
+        const now = Date.now();
+        const latestWrite = files.reduce(
+          (latest, file) => file?.isFile() && file.mtimeMs > latest && Math.floor(file.mtimeMs) <= now ? file.mtimeMs : latest,
+          windowStartedAt,
+        );
+        if (latestWrite > windowStartedAt) {
+          windowStartedAt = Math.max(checkedAt, latestWrite);
+          watchdog?.refresh();
+          return;
+        }
+      }
+      fail(`${bin} output time did not advance for ${stallMs} ms`);
+    };
     // FFmpeg is chatty and only the last lines explain a failure.
     const keepStderr = (chunk: string) => { stderr = (stderr + chunk).slice(-8000); };
     child.stderr!.on("data", (d: Buffer) => {
@@ -171,8 +201,9 @@ export function run(
           latestOutputTime = outputTime;
           // Seeking and filter startup may precede output by minutes. Keep the overall
           // deadline in charge until the encoder has actually moved past time zero.
+          if (faststartPaths.length) windowStartedAt = Date.now();
           if (watchdog) watchdog.refresh();
-          else watchdog = setTimeout(() => fail(`${bin} output time did not advance for ${stallMs} ms`), stallMs);
+          else watchdog = setTimeout(checkStall, stallMs);
           try {
             opts.onOutputTime?.(outputTime);
           } catch (err) {
