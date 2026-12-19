@@ -429,6 +429,8 @@ export class JobRunner {
             this.current = null;
           }
         }
+        if (!this.stopped) await this.sweepProcessingOutputs()
+          .catch((err) => console.error("[worker] processing output sweep failed:", String(err)));
         if (!this.stopped) await this.sweepDeferredStages()
           .catch((err) => console.error("[worker] deferred guest stage sweep failed:", String(err)));
         if (!this.stopped) await this.recaps();
@@ -1212,12 +1214,54 @@ export class JobRunner {
     return this.opts.purgeRepeatMs ?? (UPLOAD_URL_TTL_S + 60) * 1000;
   }
 
+  private async sweepProcessingOutputs() {
+    // A live claim owns its stage keys until the publication transaction removes them.
+    // Queued retries keep their staged keys until the retry's backoff has elapsed.
+    const batch = await this.db.query<{ storage_key: string; forget: boolean }>(
+      `UPDATE processing_output_cleanup
+       SET retired_at = coalesce(retired_at, now()), run_after = now() + interval '10 minutes'
+       WHERE storage_key IN (
+         SELECT c.storage_key FROM processing_output_cleanup c
+         WHERE c.run_after <= now() AND NOT EXISTS (
+           SELECT 1 FROM jobs j WHERE j.id = c.job_id
+             AND ((j.status = 'running' AND j.run_after = c.claimed_at)
+                  OR (j.status = 'queued' AND j.run_after > now()))
+         )
+         ORDER BY c.run_after, c.storage_key LIMIT 50 FOR UPDATE OF c SKIP LOCKED
+       )
+       RETURNING storage_key, (job_id IS NULL OR retired_at <= now() - interval '24 hours') AS forget`,
+    );
+    if (!batch.length) return;
+    const signal = AbortSignal.timeout(PURGE_VERIFY_TIMEOUT_MS);
+    const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    for (const { storage_key: key, forget } of batch) {
+      if (signal.aborted) break;
+      try {
+        // Storage keys identify objects globally. The cleanup row's recording
+        // is provenance, and any published reference protects the object.
+        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE storage_key = $1 LIMIT 1", [key]);
+        if (!published) {
+          signal.throwIfAborted();
+          await Promise.race([this.storage.delete([key], signal), aborted]);
+          signal.throwIfAborted();
+        }
+        // A disconnected worker's upload can finish after the first delete.
+        // Keep retrying stage keys for a day. Superseded keys have no writer.
+        if (published || forget) {
+          await this.db.query("DELETE FROM processing_output_cleanup WHERE storage_key = $1", [key]);
+        }
+      } catch (err) {
+        console.error("[worker] could not sweep processing output:", String(err));
+      }
+    }
+  }
+
   private lockSeconds() {
     return Math.max(1, Math.round((this.opts.lockMs ?? 10 * 60 * 1000) / 1000));
   }
 
   private async processRecording(rec: RecordingRow, work: string, job: JobRow, render: NonNullable<Awaited<ReturnType<JobRunner["startProcessing"]>>>) {
-    const { outputs, skipped, filtersFailed, settings, selection, deferredGuestIds } = await this.render(rec, work, render);
+    const { outputs, skipped, filtersFailed, settings, selection, deferredGuestIds } = await this.render(rec, work, job, render);
     const discardUnpublished = async () => {
       if (!outputs.length) return;
       await this.storage.delete(outputs.map((o) => o.key))
@@ -1233,7 +1277,7 @@ export class JobRunner {
       applyFilters: render.apply_filters,
     };
     let bodyDone = false;
-    const { replaced, rerun } = await this.db.transaction(async (tx) => {
+    const rerun = await this.db.transaction(async (tx) => {
       // Locked first, so a track finishing right now either asks for a rerun before we read it or finds the job done.
       const [row] = await tx.query<{ rerun_requested: boolean; published_media_version: number }>(
         `SELECT rerun_requested, published_media_version FROM recordings WHERE id = $1 AND processing_started_at = $2::timestamptz
@@ -1244,8 +1288,8 @@ export class JobRunner {
       if (!row) throw new ProcessingClaimLost();
       const [finished] = await tx.query(
         `UPDATE jobs SET status = 'done', finished_at = now(), error = NULL
-         WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id`,
-        [job.id, job.attempts],
+         WHERE id = $1 AND status = 'running' AND attempts = $2 AND run_after = $3::timestamptz RETURNING id`,
+        [job.id, job.attempts, job.claimedAt],
       );
       if (!finished) throw new ProcessingClaimLost();
       const rerun = row.rerun_requested;
@@ -1256,6 +1300,19 @@ export class JobRunner {
         "DELETE FROM outputs WHERE recording_id = $1 AND ($2 OR kind <> 'clip') RETURNING storage_key",
         [rec.id, mediaChanged],
       );
+      // The manifest, staged-key release and old-key retirement settle together.
+      await tx.query(
+        "DELETE FROM processing_output_cleanup WHERE job_id = $1 AND claimed_at = $2::timestamptz",
+        [job.id, job.claimedAt],
+      );
+      if (old.length) {
+        await tx.query(
+          `INSERT INTO processing_output_cleanup (storage_key, recording_id)
+           SELECT DISTINCT storage_key, $1::text FROM unnest($2::text[]) AS keys(storage_key)
+           ON CONFLICT (storage_key) DO NOTHING`,
+          [rec.id, old.map((o) => o.storage_key)],
+        );
+      }
       for (const o of outputs) await insertOutput(tx, rec.id, o);
       const [published] = await tx.query<{ revision: number }>(
         // The old notes went with the old files; new ones follow the new transcript.
@@ -1310,7 +1367,7 @@ export class JobRunner {
       if (!rerun) await emitWebhook(tx, rec.id, "recording.ready");
       throwIfCancelled();
       bodyDone = true;
-      return { replaced: old.map((o) => o.storage_key), rerun };
+      return rerun;
     }).catch(async (err) => {
       if (bodyDone) {
         console.error("[worker] publication outcome ambiguous; retained output keys:", outputs.map((output) => output.key));
@@ -1328,7 +1385,6 @@ export class JobRunner {
       }
       throw err;
     });
-    await this.removeReplaced(replaced);
     if (rerun) this.kicked = true;
     else if (this.opts.httpAsr || this.opts.whisper) this.kicked = true; // pick the transcript up right after
   }
@@ -1825,7 +1881,7 @@ export class JobRunner {
     return { inputs, lastEnd, collectedMasks };
   }
 
-  private async render(rec: RecordingRow, work: string, source: Awaited<ReturnType<JobRunner["readRenderInputs"]>> & {
+  private async render(rec: RecordingRow, work: string, job: JobRow, source: Awaited<ReturnType<JobRunner["readRenderInputs"]>> & {
     queued_export_recipe: QueuedExportRecipe | null;
   }) {
     const { inputs, lastEnd, collectedMasks } = await this.collectRenderInputs(rec, work, source, true);
@@ -1895,17 +1951,30 @@ export class JobRunner {
       deferredGuestIds.add(file.participantId);
       return false;
     });
-    const uploaded = [];
-    for (const [i, f] of publish.entries()) {
-      await this.progress(rec, { stage: "saving", done: i, total: publish.length, current: null });
+    const stages = publish.map((file) => {
       const id = newId("out");
-      const ext = f.path.split(".").pop();
-      const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
+      const ext = file.path.split(".").pop();
+      return { ...file, id, key: `outputs/${rec.session_id}/${rec.id}/${id}.${ext}` };
+    });
+    if (stages.length) {
+      const reserved = await this.db.query(
+        `INSERT INTO processing_output_cleanup (storage_key, recording_id, job_id, claimed_at)
+         SELECT keys.storage_key, j.recording_id, j.id, j.run_after
+         FROM jobs j CROSS JOIN unnest($4::text[]) AS keys(storage_key)
+         WHERE j.id = $1 AND j.status = 'running' AND j.attempts = $2 AND j.run_after = $3::timestamptz
+         RETURNING storage_key`,
+        [job.id, job.attempts, job.claimedAt, stages.map((f) => f.key)],
+      );
+      if (reserved.length !== stages.length) throw new ProcessingClaimLost();
+    }
+    const uploaded = [];
+    for (const [i, f] of stages.entries()) {
+      await this.progress(rec, { stage: "saving", done: i, total: stages.length, current: null });
       throwIfCancelled();
-      const bytes = await this.storage.uploadFrom(key, f.path, f.contentType, currentCancelSignal());
+      const bytes = await this.storage.uploadFrom(f.key, f.path, f.contentType, currentCancelSignal());
       if (bytes <= 0) throw new Error("Rendered export is empty");
-      uploaded.push({ ...f, id, key, bytes });
-      if (!publish.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
+      uploaded.push({ ...f, bytes });
+      if (!stages.slice(i + 1).some((later) => later.path === f.path)) await rm(f.path, { force: true });
     }
     for (const kind of ["audio", "video"] as const) {
       const count = filtersFailed.filter((f) => f.kind === kind && f.blurFallbackMs === undefined).length;
