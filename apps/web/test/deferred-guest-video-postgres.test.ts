@@ -75,6 +75,22 @@ async function withDatabase<T>(body: (fixture: {
   }
 }
 
+async function applyMigrationPrefix(db: Queryable, count: number) {
+  // Seed the legacy fixture without paying a disk flush for each setup statement.
+  await db.query("BEGIN");
+  try {
+    await db.query("CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+    for (const [i, migration] of MIGRATIONS.slice(0, count).entries()) {
+      for (const statement of migration.split(/;\s*$/m).filter((s) => s.trim())) await db.query(statement);
+      await db.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
+    }
+    await db.query("COMMIT");
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  }
+}
+
 async function seedSession(db: Queryable) {
   await db.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Owner', 'unused')", [owner.id, owner.email]);
   await db.query("INSERT INTO studios (id, owner_id, name, invite_code) VALUES ($1, $2, 'Qualification', 'qualification-code')", [studioId, owner.id]);
@@ -523,6 +539,89 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
     expect(storage.objects.has(combinedKey)).toBe(true);
   }), 120000);
 
+
+  it("waits beyond the DDL timeout for another migrator's advisory lock", () => withDatabase(async ({ url, open }) => {
+    const holder = new pg.Client({ connectionString: url.href });
+    await holder.connect();
+    let attempt: Promise<{ state: string; error?: unknown }> | undefined;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(7472736)");
+      attempt = open().then(() => ({ state: "opened" }), (error: unknown) => ({ state: "failed", error }));
+      await expect.poll(async () => (await holder.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")).rows[0].n,
+        { timeout: 2500, interval: 25 }).toBe(1);
+      const early = await Promise.race([attempt, delay(3600, { state: "waiting" })]);
+      expect(early).toEqual({ state: "waiting" });
+      await holder.query("ROLLBACK");
+      expect(await attempt).toEqual({ state: "opened" });
+    } finally {
+      await holder.query("ROLLBACK");
+      await attempt;
+      await holder.end();
+    }
+  }), 45000);
+
+  it("bounds migration lock waits and resumes from the last committed version", () => withDatabase(async ({ url, open }) => {
+    // Migration 46 needs ACCESS EXCLUSIVE on recordings. A real SELECT in an open
+    // transaction holds the conflicting ACCESS SHARE lock until rollback.
+    const blocker = new pg.Client({ connectionString: url.href });
+    await blocker.connect();
+    const before: Queryable = { query: async <T,>(sql: string, params?: unknown[]) => (await blocker.query(sql, params)).rows as T[] };
+    let attempt: Promise<unknown> | undefined;
+    const watchdog = new AbortController();
+    try {
+      await applyMigrationPrefix(before, 45);
+      const ledgerSql = "SELECT version, applied_at::text FROM schema_migrations ORDER BY version";
+      const prefix = await before.query(ledgerSql);
+      expect(prefix).toHaveLength(45);
+      await before.query("BEGIN");
+      await before.query("SELECT id FROM recordings");
+      const started = performance.now();
+      const migration = open().then(
+        () => ({ state: "opened" } as const),
+        (error: unknown) => ({ state: "failed", error } as const),
+      );
+      attempt = migration;
+      const waiting = () => before.query<{ pid: number }>(
+        "SELECT pid FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
+        "AND relation = 'recordings'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted",
+      );
+      let waiters: Array<{ pid: number }> = [];
+      await expect.poll(async () => (waiters = await waiting()), { timeout: 2500, interval: 25 })
+        .toEqual([{ pid: expect.any(Number) }]);
+      const result = await Promise.race([
+        migration,
+        delay(5000, { state: "still waiting" } as const, { signal: watchdog.signal }),
+      ]);
+      console.log("Migration 46 with reader still open:", result.state, Math.round(performance.now() - started), "ms");
+      expect(result).toMatchObject({
+        state: "failed",
+        error: { message: expect.stringMatching(/migration 46.*lock.*health check.*worker/i), cause: { code: "55P03" } },
+      });
+      await expect.poll(async () => {
+        await before.query("SELECT pg_stat_clear_snapshot()");
+        return before.query("SELECT pid FROM pg_stat_activity WHERE pid = $1", [waiters[0]!.pid]);
+      }, { timeout: 1000, interval: 25 }).toEqual([]);
+      expect(await before.query(ledgerSql)).toEqual(prefix);
+      expect(await before.query(
+        "SELECT 1 FROM information_schema.columns WHERE table_name = 'recordings' AND column_name = 'published_guest_video_recipe'",
+      )).toEqual([]);
+
+      await before.query("ROLLBACK");
+      const db = await open();
+      expect(await db.query("SHOW lock_timeout")).toEqual([{ lock_timeout: "0" }]);
+      const ledger = await db.query<{ version: number }>(ledgerSql);
+      expect(ledger.slice(0, 45)).toEqual(prefix);
+      expect(ledger.map(({ version }) => version)).toEqual(MIGRATIONS.map((_, i) => i + 1));
+      expect(await db.query("SELECT published_guest_video_recipe FROM recordings")).toEqual([]);
+    } finally {
+      watchdog.abort();
+      await blocker.query("ROLLBACK");
+      await attempt;
+      await blocker.end();
+    }
+  }), 45000);
+
   it("upgrades populated 14209d59 databases and preserves legacy recordings and downloads", () => withDatabase(async ({ url, open, storage }) => {
     const legacy = MIGRATIONS.slice(0, legacyMigrationCount);
     expect(createHash("sha256").update(JSON.stringify(legacy)).digest("hex")).toBe(legacyMigrationDigest);
@@ -530,11 +629,7 @@ describe.skipIf(!serverUrl)("deferred guest video on disposable PostgreSQL", () 
     await client.connect();
     try {
       const before: Queryable = { query: async <T,>(sql: string, params?: unknown[]) => (await client.query(sql, params)).rows as T[] };
-      await before.query("CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-      for (const [i, migration] of legacy.entries()) {
-        for (const statement of migration.split(/;\s*$/m).filter((s) => s.trim())) await before.query(statement);
-        await before.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
-      }
+      await applyMigrationPrefix(before, legacyMigrationCount);
       expect(await before.query("SELECT to_regclass('deferred_guest_video_work') AS work")).toEqual([{ work: null }]);
       await seedSession(before);
       await seedPublication(before, storage, "legacy-ready", true);

@@ -20,8 +20,13 @@ const INT8_OID = 20;
  */
 export async function openDb(url: string | undefined): Promise<Db> {
   const db = url?.startsWith("postgres") ? await openPg(url) : await openPglite(url ?? "pglite://.data/pglite");
-  await migrate(db);
-  return db;
+  try {
+    await migrate(db);
+    return db;
+  } catch (error) {
+    await db.close().catch(() => {});
+    throw error;
+  }
 }
 
 async function openPg(url: string): Promise<Db> {
@@ -75,10 +80,30 @@ async function openPglite(url: string): Promise<Db> {
 // (Even CREATE TABLE IF NOT EXISTS isn't safe when two sessions run it concurrently.)
 const MIGRATION_LOCK = 7472736; // arbitrary key: "migrations"
 
+async function migrationTransaction(db: Db, step: string, run: (tx: Queryable) => Promise<void>) {
+  try {
+    await db.transaction(async (tx) => {
+      // Serialize migrators without limiting their wait; only DDL lock waits need a bound.
+      await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+      await tx.query("SET LOCAL lock_timeout = '3s'");
+      await run(tx);
+    });
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "55P03") {
+      throw new Error(
+        `${step} timed out waiting for a database lock. Stop the other Tapry services, ` +
+          "let backups and open database transactions finish. Web retries on its next health check; " +
+          "restart the worker if it exited and does not restart automatically.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
 /** Applies pending migrations. Safe to call again (and from several processes at once). */
 export async function migrate(db: Db) {
-  await db.transaction(async (tx) => {
-    await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+  await migrationTransaction(db, "Migration setup", async (tx) => {
     await tx.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version integer PRIMARY KEY,
       applied_at timestamptz NOT NULL DEFAULT now()
@@ -86,8 +111,7 @@ export async function migrate(db: Db) {
   });
   for (const [i, sql] of MIGRATIONS.entries()) {
     const version = i + 1;
-    await db.transaction(async (tx) => {
-      await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+    await migrationTransaction(db, `Migration ${version}`, async (tx) => {
       const [done] = await tx.query("SELECT 1 FROM schema_migrations WHERE version = $1", [version]);
       if (done) return;
       for (const statement of sql.split(/;\s*$/m).filter((s) => s.trim())) await tx.query(statement);
