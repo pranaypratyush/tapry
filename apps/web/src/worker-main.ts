@@ -39,7 +39,7 @@ async function main() {
   alive.unref();
   writeFileSync(HEARTBEAT_FILE, String(Date.now()));
   console.log(
-    `[worker] started: polling every ${config.worker.pollMs} ms, transcripts ${config.worker.whisper ? "on" : "off"}`,
+    `[worker] started: polling every ${config.worker.pollMs} ms, transcripts ${config.worker.httpAsr ? "HTTP ASR configured" : config.worker.whisper ? "on" : "off"}`,
   );
 
   let stopping = false;

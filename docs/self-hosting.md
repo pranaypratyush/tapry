@@ -138,14 +138,37 @@ covers seeking and filter startup before the first output.
 
 ## Transcripts
 
-On by default. Each person's audio is transcribed separately with whisper.cpp (language
-detected per speaker), then merged into `Transcript.txt`, `.docx`, `.srt` and `.vtt` with speaker names.
+On by default in the Docker image. Each person's audio is transcribed separately, then merged into `Transcript.txt`, `.docx`, `.srt` and `.vtt` with speaker names.
 They appear on the recording a little after its audio and video files.
 
 - **Model:** the image ships Whisper `base` (multilingual, 148 MB). For better accuracy, build
   with `--build-arg WHISPER_MODEL=small --build-arg WHISPER_MODEL_SHA256=<sha>` (466 MB, ~3x slower).
 - **Speed:** CPU only. `WHISPER_THREADS` (default 4) sets how many cores one transcript uses.
-- **Off:** set `WHISPER_MODEL=` (empty) in `.env` and `docker compose up -d`.
+- **Off:** with the default Whisper backend, set `WHISPER_MODEL=` (empty) in `.env` and run `docker compose up -d`.
+
+### Local HTTP transcription
+
+Set `TRANSCRIBE_BACKEND=http` and `TRANSCRIBE_URL=http://127.0.0.1:18580/v1/audio/transcriptions/details`
+to select an audio.cpp-compatible engine. The engine must be reachable on loopback in the worker's
+network namespace. Use `127.0.0.1`, `localhost` (IPv4 loopback), or `[::1]` over plain HTTP.
+The worker sends multipart `file` (16 kHz mono PCM WAV), `model` (`TRANSCRIBE_MODEL`,
+default `qwen3-asr`), and an optional `language` field. Set `TRANSCRIBE_LANGUAGE=hi` or
+`en` to send `Hindi` or `English` to the engine. `auto` (default) omits the hint. For the benchmark sidecar at
+`/transcribe`, the same field takes `auto`, `hi`, or `en` directly. `TRANSCRIBE_TIMEOUT_MS`
+bounds each attempt (default 120,000 ms). Transient connection errors, HTTP 429 and server
+errors get up to two retries. A timed-out request is left to the job retry policy.
+
+The [audio.cpp details endpoint](https://github.com/0xShug0/audio.cpp/blob/v0.9.8/app/server/api.md#post-v1audiotranscriptionsdetails)
+can return aligned words or timed speech segments. For Qwen, configure the server model with a
+forced aligner and set the default request option `return_timestamps` to true. Tapry converts
+sample offsets to the recording timeline and assigns each timed span in a shared window boundary
+to one cue. The worker also accepts the plain `/v1/audio/transcriptions` endpoint.
+
+When a response lacks timings or its timed text covers only part of the transcript, Tapry uses
+the full response text with estimated timing from energy-detected speech regions. These cues
+last at most eight seconds. At a continuous-speech cut, up to 320 ms of shared audio
+helps recognition and the worker compares one normalized boundary token. Background sound and
+quiet speech can affect approximate cues.
 
 ## Names on the combined video
 

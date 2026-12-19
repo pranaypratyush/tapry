@@ -3,6 +3,7 @@
 // job. Transcript text is read from storage to show and search it, and never logged.
 import { basename } from "node:path";
 import type { StudioSettings, TechCheckResult } from "@tapry/shared";
+import { HTTP_ASR_UNREACHABLE } from "@tapry/worker";
 import type { User } from "./auth";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
@@ -19,7 +20,8 @@ export interface ServerInfo {
   storage: { endpoint: string | null; region: string; bucket: string; accessKeyId: string };
   /** RAW_RETENTION_DAYS; null keeps the originals. */
   rawRetentionDays: number | null;
-  /** WHISPER_MODEL on this web server (a separate worker reports its own). */
+  /** Model settings on this web server (a separate worker reports its own). */
+  httpAsrModel?: string;
   whisperModel: string | null;
   emailOn: boolean;
   updateRepo: string | null;
@@ -118,10 +120,16 @@ export interface StorageOverview {
   } | null;
 }
 
+interface TranscriptModel {
+  name: string;
+  found: boolean | null;
+  backend?: "http";
+}
+
 export interface WorkspaceInfo {
   version: string;
   emailOn: boolean;
-  transcriptsModel: { name: string; found: boolean | null } | null;
+  transcriptsModel: TranscriptModel | null;
   updateRepo: string | null;
   rawRetentionDays: number | null;
   setupTokenSet: boolean;
@@ -361,9 +369,24 @@ export class LibraryService {
   }
 
   /** What was said in one recording, turn by turn (speaker = track), or null before it's ready. */
-  async transcriptTurns(owner: User, recordingId: string): Promise<{ state: OwnedRecording["transcript"]; turns: TranscriptTurn[] | null }> {
+  async transcriptTurns(owner: User, recordingId: string): Promise<{
+    state: OwnedRecording["transcript"];
+    turns: TranscriptTurn[] | null;
+    engineUnavailable?: true;
+  }> {
     const r = await this.processing.getForOwner(owner, recordingId);
     const parsed = await this.read(r);
+    if (r.transcript === "failed") {
+      const [job] = await this.db.query<{ error: string | null }>(
+        `SELECT error FROM jobs
+         WHERE recording_id = $1 AND type = 'transcribe_recording' AND status = 'failed'
+         ORDER BY finished_at DESC NULLS LAST, created_at DESC, id DESC LIMIT 1`,
+        [recordingId],
+      );
+      if (job?.error?.includes(HTTP_ASR_UNREACHABLE)) {
+        return { state: r.transcript, turns: parsed?.turns ?? null, engineUnavailable: true };
+      }
+    }
     return { state: r.transcript, turns: parsed?.turns ?? null };
   }
 
@@ -425,16 +448,18 @@ export class LibraryService {
   }
 
   /**
-   * The transcript model the running workers use (its file name), or null when transcripts are off.
-   * `found` is false when a running worker reports the file missing (transcripts then fail), and
-   * null when no worker is running to say.
+   * The transcript model the running workers use, or null when transcripts are off.
+   * `found` reports the Whisper model file check when a worker has checked it.
    */
-  async transcriptsModel(): Promise<{ name: string; found: boolean | null } | null> {
+  async transcriptsModel(): Promise<TranscriptModel | null> {
     const rows = await this.db.query<{ info: WorkerInfo }>(
       "SELECT info FROM workers WHERE seen_at > now() - ($1::int * interval '1 millisecond') ORDER BY seen_at DESC",
       [3 * HEARTBEAT_MS],
     );
-    const whisper = rows.find((r) => r.info?.whisper)?.info.whisper;
+    const info = rows.find((r) => r.info?.httpAsr || r.info?.whisper)?.info;
+    const http = info?.httpAsr?.model ?? (!info ? this.info.httpAsrModel : undefined);
+    if (http) return { name: http, found: null, backend: "http" };
+    const whisper = info?.whisper;
     const model = whisper?.model ?? this.info.whisperModel;
     return model ? { name: basename(model), found: whisper ? whisper.modelFound : null } : null;
   }

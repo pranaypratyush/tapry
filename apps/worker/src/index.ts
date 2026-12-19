@@ -36,10 +36,12 @@ export {
   toTxt,
   toVtt,
   transcribeAudio,
+  type HttpAsrOptions,
   type Line,
   type Segment,
   type SpeakerTranscript,
   type WhisperOptions,
 } from "./transcribe.js";
+export { DEFAULT_HTTP_ASR_MODEL, DEFAULT_HTTP_ASR_TIMEOUT_MS, HTTP_ASR_UNREACHABLE, loopbackAsrUrl } from "./http-asr.js";
 
 export { cleanupTemporaryDirectories, makeTemporaryDirectory, withTemporaryJob } from "./temporary.js";

@@ -199,7 +199,8 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
                 )}
               </span>
             </span>
-            <TranscriptBody state={transcript.state} turns={transcript.turns} ready={ready} on={model !== null} />
+            <TranscriptBody state={transcript.state} turns={transcript.turns} ready={ready} on={model !== null}
+              engineUnavailable={transcript.engineUnavailable} />
           </div>
           {ready && media.some((o) => o.kind === "audio" || o.kind === "video" || o.kind === "screen") && (
             <div className="flex flex-col rounded-xl border border-border bg-surface px-[18px] pt-1 pb-3.5" data-testid="timelines">
@@ -295,7 +296,13 @@ export default async function RecordingPage({ params }: { params: Promise<{ reco
   );
 }
 
-function TranscriptBody({ state, turns, ready, on }: { state: string; turns: Array<{ speaker: string; startMs: number; text: string }> | null; ready: boolean; on: boolean }) {
+function TranscriptBody({ state, turns, ready, on, engineUnavailable }: {
+  state: string;
+  turns: Array<{ speaker: string; startMs: number; text: string }> | null;
+  ready: boolean;
+  on: boolean;
+  engineUnavailable?: true;
+}) {
   const note = (text: string, busy = false) => (
     <span className="flex items-center gap-2 border-t border-divider pt-3 text-[14.5px] text-muted">
       {busy && <Spinner size={14} />}
@@ -321,7 +328,9 @@ function TranscriptBody({ state, turns, ready, on }: { state: string; turns: Arr
   }
   if (turns) return note("Nobody was heard in this recording.");
   if (state === "queued" || state === "processing") return note("Writing the transcript on this server. It appears here when it's done.", true);
-  if (state === "failed") return note("The transcript couldn't be made. The audio and video files are fine.");
+  if (state === "failed") return note(engineUnavailable
+    ? "The local transcription engine was unavailable. Ask the server admin to start it and retry the transcript."
+    : "The transcript couldn't be made. The audio and video files are fine.");
   if (state === "ready") return note("Couldn't read the transcript just now. The files above still download.");
   if (!on) return note("Transcripts are off on this server (the admin turns them on with WHISPER_MODEL).");
   if (!ready) return note("The transcript is written once the files are ready.");

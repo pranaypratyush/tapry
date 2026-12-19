@@ -75,6 +75,7 @@ export function getServices(): Promise<Services> {
       serverInfo: {
         storage: { endpoint: config.storage.endpoint ?? null, region: config.storage.region, bucket: config.storage.bucket, accessKeyId: config.storage.accessKeyId },
         rawRetentionDays: config.worker.rawRetentionMs === undefined ? null : config.worker.rawRetentionMs / 86_400_000,
+        httpAsrModel: config.worker.httpAsr?.model,
         whisperModel: config.worker.whisper?.model ?? null,
         emailOn: !!config.mail,
         updateRepo: config.updateRepo,

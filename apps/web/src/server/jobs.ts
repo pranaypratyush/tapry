@@ -24,6 +24,7 @@ import {
   toTxt,
   toVtt,
   transcribeAudio,
+  type HttpAsrOptions,
   type SpeakerTranscript,
   type TrackInput,
   type VideoEncoder,
@@ -97,6 +98,7 @@ export interface JobRunnerOptions {
   font?: string;
   /** Transcription; leave out to turn it off. */
   whisper?: Omit<WhisperOptions, "ffmpeg">;
+  httpAsr?: Omit<HttpAsrOptions, "ffmpeg">;
   /**
    * A deleted recording's files are purged at once and again this long after, once every
    * upload URL signed before the delete has expired. Default: upload URL lifetime + 1 min.
@@ -261,7 +263,9 @@ export class JobRunner {
   async heartbeat() {
     this.sweepTemporary();
     try {
-      const info = await (this.info ??= gatherWorkerInfo({ ffmpeg: this.opts.ffmpeg, ffprobe: this.opts.ffprobe, whisper: this.opts.whisper }));
+      const info = await (this.info ??= gatherWorkerInfo({
+        ffmpeg: this.opts.ffmpeg, ffprobe: this.opts.ffprobe, whisper: this.opts.whisper, httpAsr: this.opts.httpAsr,
+      }));
       const current = { ...info, tmpFreeBytes: await freeBytes(), storage: await this.checkStorage() };
       await this.db.query(
         `INSERT INTO workers (id, kind, version, info) VALUES ($1, $2, $3, $4)
@@ -1267,7 +1271,7 @@ export class JobRunner {
       );
       if (rerun) {
         await tx.query(`INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'process_recording', $2)`, [newId("job"), rec.id]);
-      } else if (this.opts.whisper) {
+      } else if (this.opts.httpAsr || this.opts.whisper) {
         // Queued in the same transaction: a recording can't end up processed without its transcript job.
         await tx.query(
           `INSERT INTO jobs (id, type, recording_id) VALUES ($1, 'transcribe_recording', $2)
@@ -1326,12 +1330,13 @@ export class JobRunner {
     });
     await this.removeReplaced(replaced);
     if (rerun) this.kicked = true;
-    else if (this.opts.whisper) this.kicked = true; // pick the transcript up right after
+    else if (this.opts.httpAsr || this.opts.whisper) this.kicked = true; // pick the transcript up right after
   }
 
   /** Transcribe each person's audio separately (each track is one speaker), then merge by time. */
   private async transcribeRecording(rec: RecordingRow, work: string, job: JobRow) {
-    if (!this.opts.whisper) throw new Error("Transcription is not configured on this worker");
+    const transcription = this.opts.httpAsr ?? this.opts.whisper;
+    if (!transcription) throw new Error("Transcription is not configured on this worker");
     const processedAt = async (q: Queryable, lock = "") =>
       (await q.query<{ at: string | null }>(`SELECT processed_at::text AS at FROM recordings WHERE id = $1 ${lock}`, [rec.id]))[0]?.at ?? null;
     const audioFrom = await processedAt(this.db);
@@ -1348,7 +1353,7 @@ export class JobRunner {
       await this.progress(rec, { stage: "transcribing", done: i, total: audio.length, current: speaker });
       const path = join(work, `speaker-${i}.${a.file_name.split(".").pop()}`);
       await this.storage.downloadTo(a.storage_key, path, currentCancelSignal());
-      const { language, segments } = await transcribeAudio(path, { ...this.opts.whisper, ffmpeg: this.opts.ffmpeg });
+      const { language, segments } = await transcribeAudio(path, { ...transcription, ffmpeg: this.opts.ffmpeg });
       // The file name already holds the unique display name ("Sam (2) - audio.wav").
       speakers.push({ speaker, language, segments });
     }

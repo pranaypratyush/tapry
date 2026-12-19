@@ -217,7 +217,8 @@ export class HealthService {
 
   private transcripts(alive: HealthReport["workers"]): HealthCheck {
     const configured = alive.filter((w) => w.info.whisper);
-    if (configured.length === 0) {
+    const httpModels = alive.flatMap((w) => w.info.httpAsr ? [`${w.info.httpAsr.model} (HTTP ASR)`] : []);
+    if (configured.length === 0 && httpModels.length === 0) {
       return { id: "transcripts", label: "Transcripts", tone: "off", summary: "Off (set WHISPER_MODEL to turn them on)", details: [] };
     }
     const missing = configured.filter((w) => !w.info.whisper!.modelFound);
@@ -229,7 +230,7 @@ export class HealthService {
           summary: "The transcript model file is missing: transcripts will fail",
           details: [...new Set(missing.map((w) => w.info.whisper!.model))].map((m) => `Not found: ${m}`),
         }
-      : { id: "transcripts", label: "Transcripts", tone: "ok", summary: "On", details: [...new Set(configured.map((w) => w.info.whisper!.model))] };
+      : { id: "transcripts", label: "Transcripts", tone: "ok", summary: httpModels.length ? "Configured" : "On", details: [...new Set([...configured.map((w) => w.info.whisper!.model), ...httpModels])] };
   }
 
   private disk(alive: HealthReport["workers"]): HealthCheck {

@@ -1,6 +1,7 @@
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { makeTemporaryDirectory } from "./temporary.js";
+import { loopbackAsrUrl, transcribePcm } from "./http-asr.js";
 import { run } from "./ffmpeg.js";
 import { zipStored } from "./zip.js";
 
@@ -18,6 +19,16 @@ export interface WhisperOptions {
   timeoutMs?: number;
 }
 
+export interface HttpAsrOptions {
+  backend: "http";
+  ffmpeg: string;
+  url: string;
+  /** Registered model ID in the HTTP engine. */
+  model?: string;
+  language?: "auto" | "hi" | "en";
+  requestTimeoutMs?: number;
+}
+
 export interface Segment {
   startMs: number;
   endMs: number;
@@ -31,20 +42,28 @@ export interface SpeakerTranscript {
 }
 
 /** Transcribe one person's audio (any format ffmpeg reads). */
-export async function transcribeAudio(audioPath: string, opts: WhisperOptions): Promise<{ language: string | null; segments: Segment[] }> {
-  const work = await makeTemporaryDirectory("whisper");
+export async function transcribeAudio(audioPath: string, opts: WhisperOptions | HttpAsrOptions): Promise<{
+  language: string | null;
+  segments: Segment[];
+  timing?: "engine" | "approximate";
+}> {
+  const http = "backend" in opts;
+  const url = http ? loopbackAsrUrl(opts.url) : null;
+  const work = await makeTemporaryDirectory(http ? "asr" : "whisper");
   try {
-    // whisper.cpp wants 16 kHz mono PCM.
-    const wav16 = join(work, "in.wav");
-    await run(opts.ffmpeg, ["-y", "-hide_banner", "-nostdin", "-i", audioPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16], {
-      timeoutMs: opts.timeoutMs,
-    });
+    // HTTP wraps bounded chunks of raw PCM in individual WAVs. Whisper uses one WAV.
+    const audio16 = join(work, http ? "in.pcm" : "in.wav");
+    await run(opts.ffmpeg, [
+      "-y", "-hide_banner", "-nostdin", "-i", audioPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+      ...(http ? ["-f", "s16le"] : []), audio16,
+    ], { timeoutMs: http ? undefined : opts.timeoutMs });
+    if (http) return await transcribePcm(audio16, url!, opts);
     const outBase = join(work, "out");
     await run(
       opts.whisper,
       [
         "-m", opts.model,
-        "-f", wav16,
+        "-f", audio16,
         "-l", opts.language ?? "auto",
         "-t", String(opts.threads ?? 4),
         "-oj", "-of", outBase,

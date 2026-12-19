@@ -93,7 +93,7 @@ export default async function HealthPage() {
                   <span className="text-[14px] text-muted">version {w.version}</span>
                   <span className="text-[14px] text-muted">seen {formatWhen(w.seenAt, report.checkedAt)}</span>
                   {w.info.tmpFreeBytes !== null && <span className="text-[14px] text-muted">{formatBytes(w.info.tmpFreeBytes)} free</span>}
-                  <span className="text-[14px] text-muted">transcripts {w.info.whisper ? (w.info.whisper.modelFound ? "on" : "model missing") : "off"}</span>
+                  <span className="text-[14px] text-muted">transcripts {w.info.httpAsr ? "HTTP ASR configured" : w.info.whisper ? (w.info.whisper.modelFound ? "on" : "model missing") : "off"}</span>
                 </li>
               ))}
             </ul>
