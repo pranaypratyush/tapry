@@ -230,6 +230,11 @@ keys. Your provider must accept presigned `PUT`s with a signed `x-amz-checksum-s
 check with `pnpm --filter @tapry/web test:s3` pointed at it (`S3_E2E_*` variables).
 The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
 
+For backends that support it, enable a bucket lifecycle rule to abort incomplete multipart
+uploads. A worker crash can leave uploaded parts behind before the provider assembles the object.
+Set the age threshold above the longest upload the deployment expects to complete.
+[AWS incomplete multipart lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
+
 ## Operating
 
 - **Update:** Read the [changelog](../CHANGELOG.md) and build or pull the new image before the
@@ -333,6 +338,8 @@ The bucket also needs CORS allowing `PUT` and `GET` from your studio's origin.
   worker and web and switch back to the older image. Keep the database in place, including all
   `schema_migrations` rows, the new tables and columns, and the widened constraint. Start web
   first, then worker and caddy after web is healthy.
+  If the older worker predates processing output reclamation, cleanup of entries in
+  `processing_output_cleanup` pauses until a newer worker returns. Keep the table and its entries.
   If the older release predates deferred guest video, skip the reset below. It ignores deferred
   work, pauses its storage cleanup until a newer worker returns, and may show a negative count of
   unapplied migrations on the admin Health page. Restarting does not clear that count. Before later
