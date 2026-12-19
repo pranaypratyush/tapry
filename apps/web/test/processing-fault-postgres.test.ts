@@ -126,7 +126,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
         ...row, data: await readFile(join(root, row.storage_key)),
       })));
       const state = async () => (await t.db.query("SELECT revision, processing, processing_error FROM recordings WHERE id = $1", [t.recordingId]))[0];
-      const job = async () => (await t.db.query(
+      const job = async () => (await t.db.query<{ id: string; status: string; attempts: number; error: string | null }>(
         "SELECT id, status, attempts, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording' ORDER BY created_at DESC LIMIT 1", [t.recordingId],
       ))[0]!;
       const enqueue = () => expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
@@ -190,6 +190,46 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     await stale.success();
     expect(await f.state()).toEqual({ revision: 2, processing: "ready", processing_error: null });
     expect(await f.snapshot()).toEqual(current);
+    await f.assertNoOrphans();
+  }), 40_000);
+
+  it("fences a superseded claim with the same attempt number and processing start", () => fixture(async (f) => {
+    const stale = f.launch("upload");
+    await stale.paused();
+    expect(await f.files()).toHaveLength(4);
+
+    const ownership = async (id: string) => (await f.db.query(
+      `SELECT j.status, j.attempts, j.run_after::text AS claimed_at,
+              r.processing_started_at::text AS started_at
+       FROM jobs j JOIN recordings r ON r.id = j.recording_id WHERE j.id = $1`, [id],
+    ))[0]!;
+    const { id } = await f.job();
+    const original = await ownership(id);
+    expect(original).toMatchObject({ status: "running", attempts: 1, started_at: expect.any(String) });
+
+    // Reproduce the refund and a replacement claiming the existing job, then
+    // hold that replacement before startProcessing changes the recording.
+    await f.db.transaction(async (tx) => {
+      await tx.query("UPDATE jobs SET attempts = attempts - 1, locked_until = now() - interval '1 second' WHERE id = $1", [id]);
+      await tx.query(
+        `UPDATE jobs SET attempts = attempts + 1, run_after = clock_timestamp(),
+                         locked_until = now() + interval '10 minutes'
+         WHERE id = $1 AND status = 'running' AND locked_until < now()`, [id],
+      );
+    });
+    const replacement = await ownership(id);
+    expect(replacement).toEqual({ ...original, claimed_at: expect.any(String) });
+    expect(replacement.claimed_at).not.toBe(original.claimed_at);
+
+    await f.launch().success();
+    expect(await ownership(id)).toEqual(replacement);
+    await f.assertNoOrphans(); // The sweep reclaimed the superseded claim's staged keys.
+
+    stale.resume();
+    await stale.success();
+    expect(await f.state()).toEqual({ revision: 1, processing: "processing", processing_error: null });
+    expect(await ownership(id)).toEqual(replacement);
+    expect(await f.snapshot()).toEqual(f.prior);
     await f.assertNoOrphans();
   }), 40_000);
 
