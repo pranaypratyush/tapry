@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 import { expect, it, vi } from "vitest";
-import { openDb } from "../src/server/db";
+import { createApiHandlers } from "../src/server/api";
+import { migrate, openDb } from "../src/server/db";
+import { MIGRATIONS } from "../src/server/migrations";
 
 // Run against a disposable instance, as with retention-postgres.test.ts.
 const url = process.env.TAPRY_DISPOSABLE_PG_URL;
@@ -45,6 +48,87 @@ it.skipIf(!url)("bounds a stalled PostgreSQL statement and rolls the transaction
     await db.close();
   }
 }, 40_000);
+
+it.skipIf(!url)("allows migration statements and advisory waits beyond the application deadlines", async () => {
+  const database = "migration_deadline_" + randomUUID().replaceAll("-", "");
+  const admin = new pg.Client({ connectionString: url });
+  const fixture = new URL("/" + database, url).href;
+  const opened: Awaited<ReturnType<typeof openDb>>[] = [];
+  const slowSql = "SELECT pg_sleep(38)";
+  const version = MIGRATIONS.length + 1;
+  await admin.connect();
+  try {
+    await admin.query(`CREATE DATABASE "${database}"`);
+    const cached = await openDb(fixture);
+    opened.push(cached);
+    MIGRATIONS.push(`${slowSql};\nCREATE TABLE migration_deadline_probe (id integer);`);
+    try {
+      // The existing handle exercises the hot-reload path. Its successor
+      // starts up while the first migrator holds the advisory lock.
+      const first = migrate(cached);
+      void first.catch(() => {});
+      await vi.waitFor(async () => {
+        const { rows } = await admin.query(
+          "SELECT state FROM pg_stat_activity WHERE datname = $1 AND query = $2", [database, slowSql],
+        );
+        expect(rows).toEqual([{ state: "active" }]);
+      });
+      const waitingAt = performance.now();
+      const second = openDb(fixture).then((db) => { opened.push(db); return db; });
+      const both = Promise.all([first, second]);
+      void both.catch(() => {});
+      try {
+        await vi.waitFor(async () => {
+          const { rows } = await admin.query(
+            "SELECT wait_event FROM pg_stat_activity WHERE datname = $1 AND wait_event = 'advisory'", [database],
+          );
+          expect(rows).toEqual([{ wait_event: "advisory" }]);
+        });
+      } catch (err) {
+        await both.catch(() => {});
+        throw err;
+      }
+      const [, fresh] = await both;
+      expect(performance.now() - waitingAt).toBeGreaterThan(35_000);
+      for (const db of [cached, fresh]) {
+        expect(await db.query("SHOW statement_timeout")).toEqual([{ statement_timeout: "30s" }]);
+        expect(await db.query("SHOW lock_timeout")).toEqual([{ lock_timeout: "0" }]);
+        expect(await db.query("SELECT version FROM schema_migrations WHERE version = $1", [version]))
+          .toEqual([{ version }]);
+      }
+    } finally {
+      MIGRATIONS.pop();
+    }
+  } finally {
+    try {
+      await Promise.all(opened.map((db) => db.close()));
+      await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`);
+    } finally {
+      await admin.end();
+    }
+  }
+}, 80_000);
+
+it.skipIf(!url)("returns a clear retryable response for a cancelled PostgreSQL statement", async () => {
+  const db = await openDb(url);
+  try {
+    const api = createApiHandlers(async () => {
+      await db.transaction(async (tx) => {
+        await tx.query("SET LOCAL statement_timeout = '25ms'");
+        await tx.query("SELECT pg_sleep(1)");
+      });
+      throw new Error("Expected PostgreSQL to cancel the statement");
+    });
+    const res = await api.listStudios(new Request("http://localhost/api/studios"), {});
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: "database_query_cancelled",
+      message: "The database cancelled the request. Try again.",
+    });
+  } finally {
+    await db.close();
+  }
+});
 
 it.skipIf(!url)("bounds a connection whose startup handshake never responds", async () => {
   const server = createServer((socket) => {

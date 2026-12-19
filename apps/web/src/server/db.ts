@@ -8,6 +8,8 @@ export interface Queryable {
 export interface Db extends Queryable {
   /** Runs fn on one connection inside BEGIN/COMMIT; rolls back if it throws. */
   transaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T>;
+  /** A dedicated connection for migrations, with application query deadlines disabled. */
+  openMigrationConnection?(): Promise<Db>;
   close(): Promise<void>;
 }
 
@@ -31,7 +33,7 @@ export async function openDb(url: string | undefined): Promise<Db> {
   }
 }
 
-async function openPg(url: string): Promise<Db> {
+async function openPg(url: string, migration = false): Promise<Db> {
   const pg = (await import("pg")).default;
   // BIGINT columns hold millisecond timestamps, well inside Number's safe range.
   const types = {
@@ -42,12 +44,14 @@ async function openPg(url: string): Promise<Db> {
     connectionString: url,
     types,
     connectionTimeoutMillis: 5000,
-    statement_timeout: PG_STATEMENT_TIMEOUT_MS,
-    query_timeout: PG_QUERY_TIMEOUT_MS,
+    ...(migration
+      ? { max: 1 }
+      : { statement_timeout: PG_STATEMENT_TIMEOUT_MS, query_timeout: PG_QUERY_TIMEOUT_MS }),
   });
   // An idle connection can disappear during a restart or network interruption.
   pool.on("error", (err) => console.error("[db] idle PostgreSQL connection failed:", err.message));
   return {
+    openMigrationConnection: migration ? undefined : () => openPg(url, true),
     query: async <T,>(sql: string, params?: unknown[]) => (await pool.query(sql, params)).rows as T[],
     async transaction(fn) {
       const client = await pool.connect();
@@ -109,8 +113,8 @@ const MIGRATION_LOCK = 7472736; // arbitrary key: "migrations"
 async function migrationTransaction(db: Db, step: string, run: (tx: Queryable) => Promise<void>) {
   try {
     await db.transaction(async (tx) => {
-      // Allow the regular statement deadline for migration serialization. DDL lock waits
-      // get a shorter deadline so a backup or open transaction fails startup promptly.
+      // Migrators wait for each other first. A backup or open transaction can
+      // only block a subsequent DDL lock for three seconds.
       await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
       await tx.query("SET LOCAL lock_timeout = '3s'");
       await run(tx);
@@ -130,6 +134,15 @@ async function migrationTransaction(db: Db, step: string, run: (tx: Queryable) =
 
 /** Applies pending migrations. Safe to call again (and from several processes at once). */
 export async function migrate(db: Db) {
+  const connection = await db.openMigrationConnection?.();
+  try {
+    await applyMigrations(connection ?? db);
+  } finally {
+    await connection?.close();
+  }
+}
+
+async function applyMigrations(db: Db) {
   await migrationTransaction(db, "Migration setup", async (tx) => {
     await tx.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version integer PRIMARY KEY,
