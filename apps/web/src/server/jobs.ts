@@ -1213,7 +1213,7 @@ export class JobRunner {
   private async sweepProcessingOutputs() {
     // A live claim owns its stage keys until the publication transaction removes them.
     // Queued retries keep their staged keys until the retry's backoff has elapsed.
-    const batch = await this.db.query<{ storage_key: string; recording_id: string; forget: boolean }>(
+    const batch = await this.db.query<{ storage_key: string; forget: boolean }>(
       `UPDATE processing_output_cleanup
        SET retired_at = coalesce(retired_at, now()), run_after = now() + interval '10 minutes'
        WHERE storage_key IN (
@@ -1225,17 +1225,17 @@ export class JobRunner {
          )
          ORDER BY c.run_after, c.storage_key LIMIT 50 FOR UPDATE OF c SKIP LOCKED
        )
-       RETURNING storage_key, recording_id, (job_id IS NULL OR retired_at <= now() - interval '24 hours') AS forget`,
+       RETURNING storage_key, (job_id IS NULL OR retired_at <= now() - interval '24 hours') AS forget`,
     );
     if (!batch.length) return;
     const signal = AbortSignal.timeout(PURGE_VERIFY_TIMEOUT_MS);
     const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-    for (const { storage_key: key, recording_id: recordingId, forget } of batch) {
+    for (const { storage_key: key, forget } of batch) {
       if (signal.aborted) break;
       try {
-        const [published] = await this.db.query(
-          "SELECT 1 FROM outputs WHERE recording_id = $1 AND storage_key = $2", [recordingId, key],
-        );
+        // Storage keys identify objects globally. The cleanup row's recording
+        // is provenance, and any published reference protects the object.
+        const [published] = await this.db.query("SELECT 1 FROM outputs WHERE storage_key = $1 LIMIT 1", [key]);
         if (!published) {
           signal.throwIfAborted();
           await Promise.race([this.storage.delete([key], signal), aborted]);

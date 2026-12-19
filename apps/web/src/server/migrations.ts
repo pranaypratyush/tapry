@@ -680,5 +680,6 @@ CREATE TABLE processing_output_cleanup (
 );
 CREATE INDEX processing_output_cleanup_due ON processing_output_cleanup (run_after, storage_key);
 CREATE INDEX processing_output_cleanup_claim ON processing_output_cleanup (job_id, claimed_at);
+CREATE INDEX outputs_storage_key_idx ON outputs (storage_key);
 `,
 ];

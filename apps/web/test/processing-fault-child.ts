@@ -1,12 +1,14 @@
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rm, stat, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import pg from "pg";
 import { openDb, type Queryable } from "../src/server/db";
 import { JobRunner } from "../src/server/jobs";
 import type { Storage } from "../src/server/storage";
 
-export type Fault = "none" | "upload" | "commit" | "rollback" | "scratch-full" | "publication-full";
+export type Fault = "none" | "upload" | "commit" | "rollback" | "socket-commit" | "socket-rollback" | "scratch-full" | "publication-full";
 
 async function pause(fault: Fault, key?: string) {
   await new Promise<void>((resolve) => {
@@ -52,6 +54,35 @@ async function main() {
       for (const key of keys) await rm(join(root, key), { force: true });
     },
   } satisfies Pick<Storage, "downloadTo" | "uploadFrom" | "head" | "delete">;
+
+  if (fault === "socket-commit" || fault === "socket-rollback") {
+    const transaction = db.transaction.bind(db);
+    const query = pg.Client.prototype.query;
+    let dropNextCommit = false;
+    db.transaction = (fn) => transaction(async (tx) => {
+      let publishing = false;
+      const result = await fn({
+        query: (sql, params) => {
+          if (sql.includes("DELETE FROM outputs WHERE recording_id")) publishing = true;
+          return tx.query(sql, params);
+        },
+      });
+      dropNextCommit = publishing;
+      return result;
+    });
+    pg.Client.prototype.query = function (this: pg.Client, ...args: unknown[]) {
+      if (dropNextCommit && args[0] === "COMMIT") {
+        dropNextCommit = false;
+        const { stream } = (this as unknown as { connection: { stream: Duplex } }).connection;
+        // Hold inbound replies before COMMIT is sent. Cork the socket for the
+        // rollback variant so PostgreSQL never receives the pending COMMIT.
+        stream.pause();
+        if (fault === "socket-rollback") stream.cork();
+        void pause(fault).then(() => stream.destroy(new Error("Test disconnected the PostgreSQL COMMIT socket")));
+      }
+      return Reflect.apply(query, this, args);
+    } as typeof query;
+  }
 
   if (fault === "commit" || fault === "rollback") {
     const transaction = db.transaction.bind(db);

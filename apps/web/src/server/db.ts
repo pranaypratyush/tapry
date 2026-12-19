@@ -36,6 +36,11 @@ async function openPg(url: string): Promise<Db> {
     query: async <T,>(sql: string, params?: unknown[]) => (await pool.query(sql, params)).rows as T[],
     async transaction(fn) {
       const client = await pool.connect();
+      let connectionError: Error | undefined;
+      const onError = (error: Error) => { connectionError = error; };
+      // The pool removes its idle error listener when a client is checked out.
+      // A broken transport rejects its queries and also emits an error event.
+      client.on("error", onError);
       try {
         // After waiting for a row lock, later statements must see the preceding
         // holder's commits. In particular, retention verifies chunks after locking.
@@ -46,10 +51,11 @@ async function openPg(url: string): Promise<Db> {
         await client.query("COMMIT");
         return result;
       } catch (err) {
-        await client.query("ROLLBACK").catch(() => {});
+        if (!connectionError) await client.query("ROLLBACK").catch(() => {});
         throw err;
       } finally {
-        client.release();
+        client.off("error", onError);
+        client.release(connectionError);
       }
     },
     close: () => pool.end(),

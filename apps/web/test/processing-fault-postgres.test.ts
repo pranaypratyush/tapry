@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chunkStorageKey } from "@tapry/shared";
 import { build } from "esbuild";
@@ -37,7 +38,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     if (suite) await rm(suite, { recursive: true, force: true });
   });
 
-  async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<void>) {
+  async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<void>, enqueueRerender = true) {
     const database = `processing_faults_${randomUUID().replaceAll("-", "")}`;
     const admin = new pg.Client({ connectionString: serverUrl });
     const url = new URL(serverUrl!);
@@ -45,7 +46,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     await admin.connect();
     try {
       await admin.query(`CREATE DATABASE "${database}"`);
-      const f = await prepare(url.href);
+      const f = await prepare(url.href, enqueueRerender);
       try { await run(f); }
       finally { await f.cleanup(); }
     } finally {
@@ -54,7 +55,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     }
   }
 
-  async function prepare(dbUrl: string) {
+  async function prepare(dbUrl: string, enqueueRerender: boolean) {
     const root = await mkdtemp(join(suite, "scenario-"));
     const scratch = join(root, "scratch");
     const storage = new FakeStorage();
@@ -105,7 +106,10 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
             exited.then(() => { throw new Error(`Worker exited before ${fault}: ${log}`); }),
           ]),
           resume: () => child.send("resume"),
-          success: async () => expect(await exited, log).toEqual([0, null]),
+          success: async () => {
+            expect(await exited, log).toEqual([0, null]);
+            return log;
+          },
           kill: async () => {
             await stop();
             expect(await exited, log).toEqual([null, "SIGKILL"]);
@@ -145,8 +149,8 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
       await launch().success();
       const prior = await assertPublished();
       expect(await state()).toEqual({ revision: 1, processing: "ready", processing_error: null });
-      await enqueue();
-      return { launch, files, snapshot, state, job, enqueue, expire, assertPublished, assertNoOrphans, prior, cleanup, root };
+      if (enqueueRerender) await enqueue();
+      return { launch, files, snapshot, state, job, enqueue, expire, assertPublished, assertNoOrphans, prior, cleanup, root, db: t.db, recordingId: t.recordingId };
     } catch (err) {
       await cleanup();
       throw err;
@@ -211,6 +215,65 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     await f.assertPublished();
     await f.assertNoOrphans();
   }), 40_000);
+
+  it.each(["socket-commit", "socket-rollback"] as const)("reconciles an actual PostgreSQL disconnect at %s", (fault) => fixture(async (f) => {
+    const active = f.launch(fault);
+    await active.paused();
+    expect(await f.files()).toHaveLength(4);
+    if (fault === "socket-commit") {
+      // The SQL client has paused reads. A separate connection must see the
+      // committed revision before the worker's transport is dropped.
+      const deadline = Date.now() + 5000;
+      while ((await f.job()).status === "running" && Date.now() < deadline) await delay(25);
+      expect(await f.job()).toMatchObject({ status: "done", attempts: 1 });
+    } else {
+      expect(await f.job()).toMatchObject({ status: "running", attempts: 1 });
+    }
+    const settled = await f.snapshot();
+    if (fault === "socket-commit") {
+      expect(settled.map((row) => row.storage_key)).not.toEqual(f.prior.map((row) => row.storage_key));
+    } else {
+      expect(settled).toEqual(f.prior);
+    }
+
+    active.resume();
+    const log = await active.success();
+    expect(log).toContain("publication outcome ambiguous");
+    expect(log).toContain("Test disconnected the PostgreSQL COMMIT socket");
+    expect(await f.snapshot()).toEqual(settled);
+
+    if (fault === "socket-rollback") {
+      expect(await f.job()).toMatchObject({ status: "queued", attempts: 1, error: expect.stringContaining("COMMIT socket") });
+      await f.db.query("UPDATE jobs SET run_after = now() WHERE status = 'queued'");
+      await f.launch().success();
+    }
+    expect(await f.job()).toMatchObject({ status: "done", attempts: fault === "socket-commit" ? 1 : 2, error: null });
+    expect(await f.state()).toEqual({ revision: 2, processing: "ready", processing_error: null });
+    await f.assertPublished();
+    await f.assertNoOrphans();
+
+    // Finish the retirement window without sleeping a day.
+    await f.db.query("UPDATE processing_output_cleanup SET retired_at = now() - interval '25 hours', run_after = now()");
+    await f.launch().success();
+    expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup")).toEqual([]);
+    await f.assertNoOrphans();
+  }), 40_000);
+
+  it("keeps referenced keys even when a due cleanup row names a different recording", () => fixture(async (f) => {
+    const [sameRecording, differentRecording] = f.prior;
+    const orphan = sameRecording!.storage_key + ".orphan";
+    await writeFile(join(f.root, orphan), sameRecording!.data);
+    await f.db.query(
+      `INSERT INTO processing_output_cleanup (storage_key, recording_id) VALUES ($1, $4), ($2, 'other_recording'), ($3, $4)`,
+      [sameRecording!.storage_key, differentRecording!.storage_key, orphan, f.recordingId],
+    );
+
+    // Run the actual sweep, with no queued render to change the manifest.
+    await f.launch().success();
+    expect(await f.snapshot()).toEqual(f.prior);
+    await f.assertNoOrphans();
+    expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup")).toEqual([]);
+  }, false), 40_000);
 
   it.each(["scratch-full", "publication-full"] as const)("reports %s ENOSPC, preserves prior bytes and processes again after space returns", (fault) => fixture(async (f) => {
     await f.launch(fault).success();
