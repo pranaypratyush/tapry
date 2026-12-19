@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 
 export class FfmpegError extends Error {
   constructor(
@@ -149,9 +149,32 @@ export function run(
       }
     });
     const stallMs = opts.watchProgress ? progressTimeoutMs() : undefined;
+    // Faststart rewrites its MP4 in place after muxing stops reporting timestamps.
+    // Find that output even when a direct render writes other files or a null sink.
+    const faststartFlag = args.findIndex((arg, i) => arg === "-movflags" && args[i + 1] === "+faststart");
+    const faststartIndex = stallMs !== undefined && opts.timeoutMs && faststartFlag >= 0
+      ? (indices ?? [firstOutput]).find((index) => index > faststartFlag + 1)
+      : undefined;
+    const faststartPath = faststartIndex === undefined ? undefined : args[faststartIndex];
     let watchdog: NodeJS.Timeout | undefined;
+    let windowStartedAt = 0;
     let pendingLine = "";
     let latestOutputTime = 0;
+    const checkStall = async () => {
+      if (faststartPath) {
+        const outputTime = latestOutputTime;
+        const checkedAt = Date.now();
+        const file = await stat(faststartPath).catch(() => undefined);
+        // Progress, exit or cancellation can arrive during the stat.
+        if (settled || failure || cancel?.aborted || latestOutputTime !== outputTime) return;
+        if (file?.isFile() && file.mtimeMs > windowStartedAt && Math.floor(file.mtimeMs) <= Date.now()) {
+          windowStartedAt = Math.max(checkedAt, file.mtimeMs);
+          watchdog?.refresh();
+          return;
+        }
+      }
+      fail(`${bin} output time did not advance for ${stallMs} ms`);
+    };
     // FFmpeg is chatty and only the last lines explain a failure.
     const keepStderr = (chunk: string) => { stderr = (stderr + chunk).slice(-8000); };
     child.stderr!.on("data", (d: Buffer) => {
@@ -171,8 +194,9 @@ export function run(
           latestOutputTime = outputTime;
           // Seeking and filter startup may precede output by minutes. Keep the overall
           // deadline in charge until the encoder has actually moved past time zero.
+          if (faststartPath) windowStartedAt = Date.now();
           if (watchdog) watchdog.refresh();
-          else watchdog = setTimeout(() => fail(`${bin} output time did not advance for ${stallMs} ms`), stallMs);
+          else watchdog = setTimeout(checkStall, stallMs);
           try {
             opts.onOutputTime?.(outputTime);
           } catch (err) {
