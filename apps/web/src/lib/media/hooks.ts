@@ -102,8 +102,9 @@ export function useLocalMedia(constraints: MediaStreamConstraints) {
   const reopened = useRef(0);
 
   /** Take over the live stream: the hook will no longer stop it when it unmounts. */
-  const handOff = useCallback(() => {
+  const handOff = useCallback((expected: MediaStream) => {
     const s = owned.current;
+    if (s !== expected || s.getTracks().some((track) => track.readyState !== "live")) return null;
     owned.current = null;
     return s;
   }, []);
