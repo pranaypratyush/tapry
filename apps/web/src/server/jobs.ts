@@ -1569,6 +1569,18 @@ export class JobRunner {
           const id = newId("out");
           const key = `outputs/${rec.session_id}/${rec.id}/${id}.${ext}`;
           throwIfCancelled();
+          // Reserve the key before storage can receive bytes. The sweep can
+          // reclaim it if this worker exits before publication commits.
+          const reserved = await this.db.transaction(async (tx) => {
+            if (!await this.lockClipClaim(tx, job)) return false;
+            await tx.query(
+              "INSERT INTO processing_output_cleanup (storage_key, recording_id, job_id, claimed_at) VALUES ($1, $2, $3, $4)",
+              [key, rec.id, job.id, job.claimedAt],
+            );
+            return true;
+          });
+          if (!reserved) return;
+          throwIfCancelled();
           const bytes = await this.storage.uploadFrom(key, out, type, currentCancelSignal());
           throwIfCancelled();
           const publication = await this.db.transaction(async (tx) => {
@@ -1579,6 +1591,7 @@ export class JobRunner {
             if (!still) return "discard";
             await insertOutput(tx, rec.id, { id, key, bytes, kind: "clip", fileName: clipFileName({ startMs: Number(clip.start_ms), endMs: Number(clip.end_ms), title: clip.title, shape }, ext), contentType: type, durationMs: Number(clip.end_ms) - Number(clip.start_ms) });
             await tx.query("UPDATE clips SET status = 'ready', output_id = $2 WHERE id = $1", [clip.id, id]);
+            await tx.query("DELETE FROM processing_output_cleanup WHERE storage_key = $1", [key]);
             throwIfCancelled();
             return "kept";
           });

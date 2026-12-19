@@ -130,6 +130,9 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
         "SELECT id, status, attempts, error FROM jobs WHERE recording_id = $1 AND type = 'process_recording' ORDER BY created_at DESC LIMIT 1", [t.recordingId],
       ))[0]!;
       const enqueue = () => expectOk(t.hostBrowser.post(`/studios/${t.studio.id}/recordings/${t.recordingId}/process`));
+      const enqueueClip = (title: string) => expectOk(t.hostBrowser.post(
+        `/studios/${t.studio.id}/recordings/${t.recordingId}/clips`, { startMs: 0, endMs: 1000, title },
+      ));
       const expire = () => t.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE status = 'running'");
       const assertPublished = async () => {
         const current = await snapshot();
@@ -150,7 +153,7 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
       const prior = await assertPublished();
       expect(await state()).toEqual({ revision: 1, processing: "ready", processing_error: null });
       if (enqueueRerender) await enqueue();
-      return { launch, files, snapshot, state, job, enqueue, expire, assertPublished, assertNoOrphans, prior, cleanup, root, db: t.db, recordingId: t.recordingId };
+      return { launch, files, snapshot, state, job, enqueue, enqueueClip, expire, assertPublished, assertNoOrphans, prior, cleanup, root, db: t.db, recordingId: t.recordingId };
     } catch (err) {
       await cleanup();
       throw err;
@@ -178,6 +181,36 @@ describe.skipIf(!serverUrl)("processing faults on disposable PostgreSQL", () => 
     await f.assertPublished();
     await f.assertNoOrphans();
   }), 40_000);
+
+  it("reclaims a partial clip upload after SIGKILL while preserving the published clip", () => fixture(async (f) => {
+    await f.enqueueClip("First");
+    await f.enqueueClip("Second");
+    const active = f.launch("upload");
+    const { key } = await active.paused();
+    const partial = await readFile(join(f.root, key!));
+    const prior = (await f.snapshot()).filter((row) => row.kind === "clip");
+    expect(prior).toHaveLength(1);
+    expect(partial.byteLength).toBeGreaterThan(0);
+    expect(partial.byteLength).toBeLessThan(prior[0]!.bytes);
+
+    await active.kill();
+    await f.launch().success();
+    expect(await readFile(join(f.root, key!))).toEqual(partial); // The original lease is still live.
+    await f.expire();
+    await f.launch().success();
+    const clips = (await f.snapshot()).filter((row) => row.kind === "clip");
+    expect(clips).toHaveLength(2);
+    expect(clips).toEqual(expect.arrayContaining(prior));
+    expect(await f.db.query("SELECT status FROM clips WHERE recording_id = $1", [f.recordingId]))
+      .toEqual([{ status: "ready" }, { status: "ready" }]);
+    await f.assertNoOrphans();
+    expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup")).toEqual([{ storage_key: key }]);
+
+    await f.db.query("UPDATE processing_output_cleanup SET retired_at = now() - interval '25 hours', run_after = now()");
+    await f.launch().success();
+    expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup")).toEqual([]);
+    await f.assertNoOrphans();
+  }, false), 40_000);
 
   it("fences a stale worker resumed after a replacement claim publishes", () => fixture(async (f) => {
     const stale = f.launch("upload");

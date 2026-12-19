@@ -174,4 +174,65 @@ describe.skipIf(!serverUrl)("clip worker on disposable PostgreSQL", () => {
       vi.useRealTimers();
     }
   }));
+
+  it.each(["an aborted upload", "a lost claim with a failed delete"] as const)(
+    "reclaims the unpublished object after %s", (fault) => fixture(async (f) => {
+      const first = new JobRunner(f.db, f.storage, { ffmpeg, ffprobe });
+      const staged = pause<string>();
+      const upload = f.storage.uploadFrom.bind(f.storage);
+      vi.spyOn(f.storage, "uploadFrom").mockImplementationOnce(async (...args) => {
+        const bytes = await upload(...args);
+        await staged.hold(args[0]);
+        return bytes;
+      });
+      const remove = f.storage.delete.bind(f.storage);
+      let failedDeletes = 0;
+      let blockedKey: string | undefined;
+      vi.spyOn(f.storage, "delete").mockImplementation(async (keys) => {
+        if (blockedKey && keys.includes(blockedKey)) {
+          failedDeletes += 1;
+          throw new Error("Test storage delete failure");
+        }
+        return remove(keys);
+      });
+
+      const run = first.drain();
+      let shutdown: Promise<string | null> | undefined;
+      try {
+        const staleKey = await staged.wait(run);
+        const original = await f.job();
+        expect(original).toMatchObject({ status: "running", attempts: 1 });
+        expect(f.storage.objects.has(staleKey)).toBe(true);
+        if (fault === "an aborted upload") {
+          shutdown = first.shutdown();
+        } else {
+          first.stop();
+          blockedKey = staleKey;
+          await f.db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [original.id]);
+        }
+        staged.resume();
+        await run;
+        if (shutdown) expect(await shutdown).toBe(original.id);
+        expect(await f.clip()).toEqual({ status: "queued", storage_key: null });
+        expect(f.storage.objects.has(staleKey)).toBe(true);
+
+        await f.replacement.drain();
+        if (blockedKey) {
+          expect(f.storage.objects.has(staleKey)).toBe(true);
+          blockedKey = undefined;
+          await f.db.query("UPDATE processing_output_cleanup SET run_after = now() WHERE storage_key = $1", [staleKey]);
+          await f.replacement.drain();
+        }
+        const clip = await f.clip();
+        expect(clip.status).toBe("ready");
+        expect([...f.storage.objects.keys()].sort()).toEqual([f.source, clip.storage_key].sort());
+        if (fault === "a lost claim with a failed delete") expect(failedDeletes).toBe(2);
+        expect(await f.db.query("SELECT storage_key FROM processing_output_cleanup"))
+          .toEqual([{ storage_key: staleKey }]);
+      } finally {
+        staged.resume();
+        await Promise.allSettled([run, shutdown]);
+      }
+    }),
+  );
 });
