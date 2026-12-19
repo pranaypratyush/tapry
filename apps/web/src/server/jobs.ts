@@ -1536,6 +1536,14 @@ export class JobRunner {
     });
   }
 
+  private async failClip(job: JobRow, clipId: string) {
+    return this.db.transaction(async (tx) => {
+      if (!await this.lockClipClaim(tx, job)) return false;
+      await tx.query("UPDATE clips SET status = 'failed' WHERE id = $1 AND status = 'queued'", [clipId]);
+      return true;
+    });
+  }
+
   /** Cut every waiting clip of a recording out of its combined file (or its mix, without video). */
   private async cutClips(job: JobRow) {
     const [rec] = await this.db.query<{ id: string; session_id: string }>("SELECT id, session_id FROM recordings WHERE id = $1 AND deleted_at IS NULL", [job.recording_id]);
@@ -1566,7 +1574,7 @@ export class JobRunner {
           people.push(path);
         }
       }
-      let cues: Cue[] = [];
+      let cues: Cue[] | null = null;
       if (kind === "video" && clips.some((c) => c.captions)) {
         const [vtt] = await this.db.query<{ storage_key: string }>("SELECT storage_key FROM outputs WHERE recording_id = $1 AND kind = 'transcript' AND file_name = 'Transcript.vtt'", [rec.id]);
         if (vtt) {
@@ -1578,13 +1586,17 @@ export class JobRunner {
       const [studio] = await this.db.query<{ settings: unknown }>("SELECT st.settings FROM studios st JOIN sessions s ON s.studio_id = st.id WHERE s.id = $1", [rec.session_id]);
       const fps = ffmpegFrameRate(studioSettings.parse(studio?.settings ?? {}).frameRate);
       for (const clip of clips) {
+        const { shape } = clip;
+        // A missing transcript is different from a transcript with no speech.
+        if ((clip.captions && cues === null) || (shape !== "wide" && people.length === 0)) {
+          if (!await this.failClip(job, clip.id)) return;
+          continue;
+        }
         const out = join(work, `${clip.id}.${ext}`);
         try {
           const [from, to] = [Number(clip.start_ms), Number(clip.end_ms)];
-          // A shape that can't be built here (no cameras after all) is cut wide; captions that can't be read are left off.
-          const shape: ClipShape = kind === "video" && clip.shape !== "wide" && people.length > 0 ? clip.shape : "wide";
           let ass: string | null = null;
-          if (kind === "video" && clip.captions && cues.length > 0) {
+          if (clip.captions && cues?.length) {
             ass = join(work, `${clip.id}.ass`);
             await writeFile(ass, captionsAss(cues, from, to, shape));
           }
@@ -1624,12 +1636,7 @@ export class JobRunner {
         } catch (err) {
           if (!(err instanceof FfmpegError) || isStorageFailure(err)) throw err;
           console.error(`[worker] clip ${clip.id} of ${rec.id} failed: ${err.message}`);
-          const owned = await this.db.transaction(async (tx) => {
-            if (!await this.lockClipClaim(tx, job)) return false;
-            await tx.query("UPDATE clips SET status = 'failed' WHERE id = $1 AND status = 'queued'", [clip.id]);
-            return true;
-          });
-          if (!owned) return;
+          if (!await this.failClip(job, clip.id)) return;
         }
       }
       await this.finishClipBatch(job);
